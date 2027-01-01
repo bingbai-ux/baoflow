@@ -256,6 +256,16 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
 // Only the dedicated print snapshot can call the pinned POST with the
 // review resolver. Keep the original sales submission in the other modes.
 if(printing){
+  const suspension='  await ok(audit(staff,2,site))'
+  replaceOnce(suspension,`${suspension}
+  const {checkFactorySuspension}=await import('../hq-factory-fit.mjs')
+  const verifyFactoryFit=await checkFactorySuspension({staff,client,dealId,companyId:company,
+    factoryId:supplier,quoteId:quote.id,variantId:save.variantId,productId:save.productId,
+    specRevision:restored.spec_revision,invitationId:created.invitations[0].invitationId,
+    confirmationId:(await state()).latestId,agreement:contract.snapshot})`)
+  const assessed="  await image('factory-review')"
+  replaceOnce(assessed,`${assessed}
+  await verifyFactoryFit(await ok(inspector(staff)))`)
   const issued="  const inv={packet_id:invoice.id}"
   replaceOnce(issued,`${issued}
   const {verifyInstalments}=await import('../hq-instalments.mjs')

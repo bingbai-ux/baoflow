@@ -2,8 +2,7 @@
 // licence are synthetic. No value is added to the order or the variant.
 import {isDeepStrictEqual as same} from 'node:util'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
-import {openProofMaterials} from '../src/lib/product/material-proof.ts'
-import {readCupMaterialCheck} from '../src/lib/product/packing-check.ts'
+import {openProofMaterials,readProofMaterialCheck} from '../src/lib/product/material-proof.ts'
 
 /** @typedef {import('../src/lib/product/material-proof.ts').CupMaterialSource} Source */
 /** @typedef {import('@supabase/supabase-js').SupabaseClient} Db */
@@ -32,9 +31,9 @@ export async function verifyMaterials(staff,client,key,source){
     requests.count++
     return source.read(selected)
   }
-  check(same(await readCupMaterialCheck(client,page,{catalog,read}),held)&&!requests.count,'no customer access')
+  check(same(await readProofMaterialCheck(client,page,{catalog,read}),held)&&!requests.count,'no customer access')
   let missing=false
-  check(same(await readCupMaterialCheck(staff,page,{catalog,async read(selected){
+  check(same(await readProofMaterialCheck(staff,page,{catalog,async read(selected){
     missing=same(selected,key)
     return null
   }}),held)&&missing,'drawing alone gives no packaging right')
@@ -51,7 +50,7 @@ export async function verifyMaterials(staff,client,key,source){
   const use=await openProofMaterials(source,key,proof)
   check(use?.valid()&&use.changes.surface==='same'&&use.changes.design==='same'&&
     use.changes.lighting==='unknown'&&!use.complete,'matched V2 before approval')
-  check(same(await readCupMaterialCheck(staff,page,{catalog,read}),held)&&requests.count===2,
+  check(same(await readProofMaterialCheck(staff,page,{catalog,read}),held)&&requests.count===2,
     'assigned sales rechecked the grant but the order lacks printing terms')
   const expired={...entry,current:{...entry.current,validUntil:proof.history[0].at}}
   const ended=await openProofMaterials({catalog,read:async()=>expired},key,proof)
