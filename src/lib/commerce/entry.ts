@@ -20,10 +20,13 @@ function matches(viewer: ClientScope, shop: Shop) {
   const spec = product.specification
   if (spec?.schema_version !== 1 || !Object.hasOwn(SPEC_TEMPLATES,spec.template) ||
       !spec.fields || !Array.isArray(spec.extra) || specIssues(spec).length) return false
-  return text(product.sku) && text(product.specRevision) && product.basis?.kind === 'synthetic' &&
-    (!packing || (fitsProduct(product,packing) && packing.basis?.kind === 'synthetic')) &&
+  const kind=product.basis?.kind
+  if(kind!=='synthetic' && (kind!=='approved' || !packing || !text(product.basis.reference) ||
+    !text(packing.basis?.reference) || price && !text(price.basis?.reference)))return false
+  return text(product.sku) && text(product.specRevision) &&
+    (!packing || (fitsProduct(product,packing) && packing.basis?.kind === kind)) &&
     (!price || (price.clientId === viewer.clientId && sameProduct(product,price) &&
-      price.packingRevision === packing?.packingRevision && price.unit === product.unit && price.basis?.kind === 'synthetic'))
+      price.packingRevision === packing?.packingRevision && price.unit === product.unit && price.basis?.kind === kind))
 }
 
 // This checks consistency of the separate screen inputs. A trusted recipient
@@ -32,6 +35,7 @@ export function checkoutEntry(input: QuoteEntry | ApprovedEntry) {
   const {viewer,shop,mode} = input
   if (!text(viewer?.actorId) || !text(viewer.clientId) || !matches(viewer,shop)) return null
   if (mode === 'quote') {
+    if(shop.offer.product.basis.kind!=='synthetic')return null
     const {product,design} = input
     if (!product || !sameProduct(shop.offer.product,product) ||
         ('specification' in product && stableStamp([product.specification]) !== stableStamp([shop.offer.product.specification])))

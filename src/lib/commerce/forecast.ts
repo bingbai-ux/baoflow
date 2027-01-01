@@ -45,7 +45,8 @@ export function quantityFor(input: Usage, length: number, period: Period = 'mont
 
 export function cartonTotals(product: Product, packing: Packing | null, quantity: number) {
   if (!packing || !validQuantity(quantity) || !fitsProduct(product, packing) ||
-      packing.basis?.kind !== 'synthetic' || !packing.basis.reference.trim()) return null
+      !['synthetic','approved'].includes(product.basis?.kind) || packing.basis?.kind!==product.basis.kind ||
+      !product.basis.reference?.trim() || !packing.basis.reference?.trim()) return null
   const cartons = Math.ceil(quantity / packing.unitsPerCarton)
   const { length, width, height } = packing.outerMm
   const grams = packing.grossGrams * cartons

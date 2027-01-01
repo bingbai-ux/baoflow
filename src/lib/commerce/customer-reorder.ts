@@ -3,9 +3,9 @@ import { conditions } from '../process/contract-terms'
 import type { PackageSpec } from '../process/package-spec'
 import { sameBuyer, stableStamp } from './checkout'
 import { confirmedReorderLine, type ReorderRecords } from './confirmed-line'
-import { beginDelivery } from './delivered-source'
-import type { DraftReceipt } from './draft'
-import { HistoryChanged, recoverCaseHistory, type HistoryTransaction, type HistoryTransact, type IssuedReceipt } from './history'
+import { beginDelivery, customerHistorySource } from './delivered-source'
+import { requestNumber, type DraftReceipt } from './draft'
+import { HistoryChanged, cancelCaseHistory, recoverCaseHistory, type HistoryTransaction, type HistoryTransact, type IssuedReceipt } from './history'
 import { bindReorder, type ReorderPort } from './reorder'
 
 type Database=Parameters<typeof beginDelivery>[0]
@@ -23,7 +23,7 @@ type Originals=ReorderRecords & {
   }}
 }
 type CustomerTransaction=Omit<HistoryTransaction,
-  'workspace'|'agreement'|'deliveryEdition'|'confirmDelivery'|'issueWithDraft'|'readIssued'|'save'> & {
+  'workspace'|'agreement'|'deliveryEdition'|'confirmDelivery'|'issueWithDraft'|'readIssued'|'save'|'recordDelivery'> & {
   readonly isolatedDraftRecovery?:never
   readonly issueWithDraft:true
   readIssued:NonNullable<HistoryTransaction['readIssued']>
@@ -37,6 +37,24 @@ type CustomerTransaction=Omit<HistoryTransaction,
 export type CustomerReorderTransact=<T>(owner:ClientScope,sourceId:string,
   run:(tx:CustomerTransaction)=>Promise<T>)=>Promise<T>
 
+// #9 owns the authenticated inspection, withdrawal and issuance records.
+// Acquire their locks before returning the projection, in the same transaction
+// as save/cancel, retain them through commit, and roll back on any rejection.
+// Derive the stamp independently using the locked delivery, never from input.
+export type CustomerReorderTransaction=Omit<CustomerTransaction,'source'|'readIssued'> & {
+  readonly source:'record'
+  lockDelivery():Promise<(Pick<Delivery,'owner'|'stamp'|'orderId'> & {sourceId:string})|null>
+  // Count by original case, including cancellations. Changing the draft's
+  // target must never make a second issuance look like the first one.
+  readIssued(scope:ClientScope,sourceId:string):ReturnType<CustomerTransaction['readIssued']>
+  cancelIssued(expected:IssuedReceipt):Promise<boolean>
+}
+export interface CustomerReorderAdapter {
+  transact<T>(owner:ClientScope,sourceId:string,run:(tx:CustomerReorderTransaction)=>Promise<T>):Promise<T>
+}
+type Connection=CustomerReorderTransact|CustomerReorderAdapter
+type Transaction=CustomerTransaction|CustomerReorderTransaction
+const held={state:'held'} as const
 const blocked={state:'blocked',reason:'納品済みの注文と承認済みの明細を再確認してください'} as const
 const same=(a:unknown,b:unknown)=>stableStamp([a])===stableStamp([b])
 function requireMatch(ok:unknown):asserts ok {
@@ -62,15 +80,21 @@ function checkedCarton({variant,quote,purchase}:Originals){
 // #9 does not publish manufacturing or reuse permissions in the customer
 // documents. Compare the selected private variant and actual purchase with
 // the public records; the existing history reader still checks rights and price.
-function match(tx:CustomerTransaction,visible:Delivery,sourceId:string){
+function match(tx:Transaction,visible:Delivery,sourceId:string,official:boolean){
   const {records,source}=tx
   const {owner,line,orderId}=visible
   // Every operation, including receipt-only lookup, requires the same paired
   // writer and issuer. The draft-only exercise is never a customer adapter.
   const {readIssued,save}=tx
-  const paired=()=>tx.issueWithDraft===true && tx.isolatedDraftRecovery===undefined &&
-    typeof readIssued==='function' && tx.readIssued===readIssued && typeof save==='function' && tx.save===save
-  requireMatch(source==='synthetic' && records && paired())
+  const record=tx.source==='record'?tx:null
+  const cancel=record?.cancelIssued,lock=record?.lockDelivery
+  const paired=()=>tx.source===source && tx.issueWithDraft===true && tx.isolatedDraftRecovery===undefined &&
+    typeof readIssued==='function' && tx.readIssued===readIssued && typeof save==='function' && tx.save===save &&
+    (!record || (typeof cancel==='function' && record.cancelIssued===cancel &&
+      typeof lock==='function' && record.lockDelivery===lock))
+  requireMatch(source===(official?'record':'synthetic') && records && paired())
+  const read:CustomerTransaction['readIssued']=tx.source==='record'
+    ?(scope,origin)=>tx.readIssued(scope,origin):tx.readIssued.bind(tx)
   const {agreement,offer,variant}=records
   const ref={clientId:owner.clientId,dealId:sourceId,agreementId:line.agreement,
     seq:agreement.seq,offerId:offer.id,round:offer.round}
@@ -89,9 +113,15 @@ function match(tx:CustomerTransaction,visible:Delivery,sourceId:string){
   const deliveryEdition=stableStamp([visible.edition,offeredUntil,agreementUntil])
   const txHistory:HistoryTransaction={
     ...tx,isolatedDraftRecovery:undefined,issueWithDraft:tx.issueWithDraft,deliveryEdition,workspace:async()=>visible.workspace,
-    readIssued:async(...args)=>{
+    recordDelivery:record && cancel?{owner,sourceId,cancelIssued:async expected=>{
       requireMatch(paired())
-      return readIssued.call(tx,...args)
+      return cancel.call(record,expected)
+    }}:undefined,
+    current:()=>tx.current(),offer:(...args)=>tx.offer(...args),factoryNow:tx.factoryNow?.bind(tx),
+    byRequest:id=>tx.byRequest(id),bySelection:(id,key)=>tx.bySelection(id,key),
+    readIssued:async(...args)=>{
+      requireMatch(paired() && sameBuyer(args[0],owner) && args[1]===sourceId)
+      return read(...args)
     },
     save:async(draft,issued)=>{
       requireMatch(paired() && issued)
@@ -121,25 +151,39 @@ function match(tx:CustomerTransaction,visible:Delivery,sourceId:string){
       return prior
     },
   }
-  return {txHistory,paired,offeredUntil:Date.parse(offeredUntil),agreementUntil:Date.parse(agreementUntil),
+  const confirmLocked=async()=>{
+    requireMatch(paired())
+    if(!record)return
+    const current=await record.lockDelivery()
+    requireMatch(current && sameBuyer(current.owner,owner) && current.sourceId===sourceId &&
+      current.orderId===orderId && current.stamp===visible.stamp && paired())
+  }
+  return {txHistory,paired,confirmLocked,offeredUntil:Date.parse(offeredUntil),agreementUntil:Date.parse(agreementUntil),
     originals:stableStamp([signed,variant.specification,carton])}
 }
 
-function assignedSession(client:()=>Database,sourceId:string,transact:CustomerReorderTransact,first:Delivery){
+function assignedSession(client:()=>Database,sourceId:string,connection:Connection,first:Delivery){
   const {owner,stamp}=first
+  const adapter=typeof connection==='function'?null:connection
+  const original=adapter?.transact
+  const sameAdapter=()=>!adapter || (typeof original==='function' && adapter.transact===original)
   // The initial batch that identified the viewer also supplies inspect (or
   // recover). Never cache a successful read across actions.
   let opening:Delivery|undefined=first
-  const guarded:HistoryTransact=async run=>{
+  const guarded:HistoryTransact=async <T>(run:(tx:HistoryTransaction)=>Promise<T>)=>{
     let visible:Delivery
     try{
       visible=opening??await beginDelivery(client(),sourceId)
       opening=undefined
       requireMatch(stamp===visible.stamp && sameBuyer(owner,visible.owner))
     }catch{throw new HistoryChanged(blocked)}
-    return transact({...owner},sourceId,async tx=>{
+    const inside=async(tx:Transaction)=>{
       let linked:ReturnType<typeof match>
-      try{linked=match(tx,visible,sourceId)}catch{throw new HistoryChanged(blocked)}
+      try{
+        requireMatch(sameAdapter())
+        linked=match(tx,visible,sourceId,!!adapter)
+        await linked.confirmLocked()
+      }catch{throw new HistoryChanged(blocked)}
       const {txHistory,agreementUntil,offeredUntil}=linked
       const before=tx.factoryNow?.()
       requireMatch(before!==undefined && Number.isSafeInteger(before) && before<agreementUntil)
@@ -147,73 +191,112 @@ function assignedSession(client:()=>Database,sourceId:string,transact:CustomerRe
       // Keep the normal check at transaction exit for all other operations.
       let confirmed=false
       txHistory.confirmDelivery=async()=>{
-        try{await visible.confirm(client)}catch{throw new HistoryChanged(blocked)}
+        try{
+          await visible.confirm(client)
+          await linked.confirmLocked()
+        }catch{throw new HistoryChanged(blocked)}
         confirmed=true
       }
       // Do not map an unknown save outcome to a refusal. The issuer must
       // remain available for receipt lookup if the response is lost.
       const result=await run(txHistory)
       try{
-        if(!confirmed)await visible.confirm(client)
-        requireMatch(linked.paired() && match(tx,visible,sourceId).originals===linked.originals)
+        if(!confirmed)await txHistory.confirmDelivery()
+        requireMatch(sameAdapter() && linked.paired() && match(tx,visible,sourceId,!!adapter).originals===linked.originals)
         const now=tx.factoryNow?.()
         requireMatch(now!==undefined && Number.isSafeInteger(now) && now>=before && now<agreementUntil &&
           (before>=offeredUntil || now<offeredUntil))
       }catch{throw new HistoryChanged(blocked)}
       return result
-    })
+    }
+    requireMatch(sameAdapter())
+    return typeof connection==='function'
+      ?connection({...owner},sourceId,inside)
+      :connection.transact({...owner},sourceId,inside)
   }
   return guarded
 }
 
-// No request ID, issuer or local cart supplied by the buyer. A held lookup
-// never means a draft was not received, and cannot authorize another save.
-export async function readCustomerReorderReceipt(client:()=>Database,sourceId:string,transact:CustomerReorderTransact)
-  :Promise<DraftReceipt|{state:'held'}>{
-  const held={state:'held'} as const
-  if(typeof window!=='undefined')return held
-  try{
-    const first=await beginDelivery(client(),sourceId)
-    const guarded=assignedSession(client,sourceId,transact,first)
-    return await recoverCaseHistory(guarded,first.owner,sourceId)??held
-  }catch{return held}
+// Compatibility for receipt-only server readers. Keep one authenticated entry.
+export function readCustomerReorderReceipt(client:()=>Database,sourceId:string,connection?:Connection|null){
+  return bindIssuedCustomerReorder(client,sourceId,connection).receipt()
 }
 
-// Server-only candidate for synthetic signed-in journeys. No ordinary route
-// until #9 owns the inspection, issuance and cancellation contract.
-export function bindIssuedCustomerReorder(client:()=>Database,sourceId:string,transact:CustomerReorderTransact):ReorderPort {
-  let port:ReorderPort|undefined
-  let loading=false,lookupOnly=false
+type CustomerPort=ReorderPort & {
+  history():Promise<Awaited<ReturnType<typeof customerHistorySource>>['history']|typeof held>
+  receipt():Promise<DraftReceipt|typeof held>
+  cancel(requestId:string):Promise<{state:'cancelled';requestId:string}|typeof held>
+}
+
+// No adapter means history only. The existing function adapter remains
+// synthetic-only. Only the server's object adapter can supply recorded facts.
+export function bindIssuedCustomerReorder(client:()=>Database,sourceId:string,connection?:Connection|null):CustomerPort {
+  let session:{port:ReorderPort;guarded:HistoryTransact;owner:ClientScope}|undefined
+  let pin:Pick<Delivery,'owner'|'stamp'>|undefined
+  let loading=false,lookupOnly=false,multiple=false
+  function remember({owner,stamp}:Pick<Delivery,'owner'|'stamp'>){
+    requireMatch(!pin || (stamp===pin.stamp && sameBuyer(owner,pin.owner)))
+    pin={owner:{...owner},stamp}
+  }
   async function open(){
-    if(typeof window!=='undefined')return null
-    if(port)return port
+    if(typeof window!=='undefined' || !connection || multiple)return null
+    if(session)return session
     if(loading)return null
     loading=true
     try{
       const first=await beginDelivery(client(),sourceId)
-      port=bindReorder(assignedSession(client,sourceId,transact,first),first.owner,sourceId)
-      return port
+      remember(first)
+      const guarded=assignedSession(client,sourceId,connection,first)
+      const owner=first.owner
+      session={port:bindReorder(guarded,owner,sourceId),guarded,owner}
+      return session
     }finally{loading=false}
   }
   return {
     get sourceId(){return sourceId},
-    async inspect(){
-      if(lookupOnly && !port)return blocked
-      try{return await (await open())?.inspect()??blocked}catch{return blocked}
+    async history(){
+      if(typeof window!=='undefined')return held
+      try{
+        const result=await customerHistorySource(client(),sourceId)
+        remember(result)
+        multiple='scope' in result.history
+        return result.history
+      }catch{return held}
     },
-    async verify(quantity){return port && !lookupOnly?port.verify(quantity):blocked},
-    async prepareRecovery(requestId,fingerprint){return port && !lookupOnly?port.prepareRecovery(requestId,fingerprint):null},
+    async receipt(){
+      try{
+        const s=await open()
+        return s?await recoverCaseHistory(s.guarded,s.owner,sourceId)??held:held
+      }catch{return held}
+    },
+    async cancel(requestId){
+      if(lookupOnly || !connection || typeof connection==='function' || !requestNumber(requestId))return held
+      lookupOnly=true
+      try{
+        const s=await open()
+        return s?await cancelCaseHistory(s.guarded,s.owner,sourceId,requestId)??held:held
+      }catch{return held}
+    },
+    async inspect(){
+      if(lookupOnly && !session)return blocked
+      try{return await (await open())?.port.inspect()??blocked}catch{return blocked}
+    },
+    async verify(quantity){return session && !lookupOnly?session.port.verify(quantity):blocked},
+    async prepareRecovery(requestId,fingerprint){return session && !lookupOnly?session.port.prepareRecovery(requestId,fingerprint):null},
     async accept(intent,confirmation){
-      if(!port || lookupOnly)return blocked
-      try{return await port.accept(intent,confirmation)}
-      catch{throw new Error('受付結果を確認できません。再送せず控えを確認してください')}
+      if(!session || lookupOnly)return blocked
+      try{return await session.port.accept(intent,confirmation)}
+      catch{
+        lookupOnly=true
+        throw new Error('受付結果を確認できません。再送せず控えを確認してください')
+      }
     },
     async status(requestId){
-      try{return await port?.status(requestId)??null}catch{return null}
+      try{return await session?.port.status(requestId)??null}catch{return null}
     },
     async recover(pending){
       lookupOnly=true
-      try{return await (await open())?.recover(pending)??null}catch{return null}
+      try{return await (await open())?.port.recover(pending)??null}catch{return null}
     },
   }
 }

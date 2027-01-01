@@ -31,7 +31,10 @@ export type Shop = Readonly<{
 const quote = (reason: string, changeDelivery = false) => ({ state: 'quote', reason, changeDelivery } as const)
 
 function standardTier(shop: Shop, quantity: number) {
-  const row = reviewTier(shop.offer, shop.scope.clientId, quantity, shop.nowMs, 'exercise')
+  // The catalog checks all three bases against the same mode. The displayed
+  // basis is never a substitute for the recipient's own assigned records.
+  const mode=shop.offer.product.basis?.kind==='approved'?'approved':'exercise'
+  const row = reviewTier(shop.offer, shop.scope.clientId, quantity, shop.nowMs, mode)
   if (row.state === 'review' && !matchesDisplayedUnit(quantity,row.tier.unitJpy,row.tier.netJpy))
     return quote('数量・単価と税抜小計を確認してください')
   if (row.state === 'review' && shop.deliveryPriceRevision !== shop.offer.price?.priceRevision)
@@ -108,6 +111,7 @@ export function selectLine(shop: Shop, quantity: number, planId: string | null) 
   // A new contract may produce an identical amount after monthly rounding.
   const contract = fees.estimate && shop.storage
   const stamp = stableStamp([lineKey(selection), product.catalogId, product.name, product.material, product.specification,
+    ...(product.basis.kind==='approved' ? ['approved'] : []),
     product.basis.reference, packing.basis.reference, price.basis.reference,
     packing.outerMm, packing.unitsPerCarton, packing.grossGrams, price.expiresAt,
     quoteId, unitJpy, netJpy, grossJpy, fees, rates.taxPercent,
@@ -137,8 +141,10 @@ export function sameBuyer(a: ClientScope, b: ClientScope) {
 // Designs and destinations can differ. A single SKU and specification revision
 // must always resolve to the same product, including after a fresh catalog read.
 export function consistentProducts(shops: readonly Shop[]) {
+  const kind=shops[0]?.offer.product.basis?.kind
   const originals = new Map<string,Shop['offer']['product']>()
   for (const {offer:{product}} of shops) {
+    if (product.basis?.kind!==kind) return false
     const key = JSON.stringify([product.sku,product.specRevision])
     const original = originals.get(key)
     if (!original) originals.set(key,product)

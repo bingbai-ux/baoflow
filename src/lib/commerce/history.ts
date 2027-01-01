@@ -43,6 +43,12 @@ export interface HistoryTransaction extends Omit<DraftTransaction,'byRequest'|'s
   // Authenticated sessions also bind the approved customer documents to
   // the receipt. Older isolated readers keep their existing proof format.
   readonly deliveryEdition?:string
+  // Bound only by the authenticated, locked #9 transaction. In this mode
+  // readIssued includes all issuance attempts for the source, even cancelled.
+  readonly recordDelivery?:{
+    owner:ClientScope; sourceId:string
+    cancelIssued(expected:IssuedReceipt):Promise<boolean>
+  }
   readonly isolatedDraftRecovery?:true
   // Opt in only when save and readIssued use the same locked transaction.
   readonly issueWithDraft?:true
@@ -101,13 +107,23 @@ async function resolveHistory(tx:HistoryTransaction, sourceId:string, owner?:Cli
   const {clientId,dealId,agreementId,seq}=ref
   const prior=await tx.agreement(scope,{clientId,dealId,agreementId,seq})
   let order
-  try { order=requireAgreement(prior,ref,'synthetic') } catch { return denied }
+  const record=tx.recordDelivery
+  if(record && (!owner || !sameBuyer(record.owner,owner) || record.sourceId!==sourceId ||
+    !tx.deliveryEdition || !tx.confirmDelivery || !tx.readIssued || !tx.issueWithDraft || tx.isolatedDraftRecovery))return denied
+  try { order=requireAgreement(prior,ref,record?'record':'synthetic') } catch { return denied }
+  if(record && inspect){
+    // A fresh visit cannot reopen another target for an accepted or cancelled
+    // issue. The actual save repeats this check inside the same locked write.
+    const previous=await tx.readIssued!({...scope},sourceId,ctx.deal.id)
+    if(previous?.count!==0 || !Array.isArray(previous.rows) || previous.rows.length)return denied
+  }
   if(order.offerId!==ref.offerId || order.round!==ref.round) return denied
   const signed=await tx.agreedLine(scope,{clientId,dealId,agreementId,seq,offerId:order.offerId,round:order.round})
   if(!signed || !same(signed.ref,ref) || !same(signed.line,line) ||
     !validSelection(line,scope.clientId) || !line.design || line.delivery.kind!=='bulk') return denied
   if(!same([signed.product,signed.factory,signed.rates],[product,factory,basis.rates])) return changed
-  if(!choices.length || !choices.every(c=>sameBuyer(scope,c.scope))) return denied
+  const kind=record?'approved':'synthetic'
+  if(!choices.length || !choices.every(c=>sameBuyer(scope,c.scope) && c.offer.product.basis?.kind===kind)) return denied
   const current=await tx.offer(scope,{sku:line.sku,specRevision:line.specRevision})
   const nowMs=tx.factoryNow?.()
   if(nowMs===undefined || !Number.isSafeInteger(nowMs) || nowMs<choices[0].nowMs ||
@@ -162,7 +178,7 @@ function priceQuantity(latest:Ready,quantity:number){
 }
 
 export type ReorderRecovery = Readonly<{requestId:string;fingerprint:string;selection:string;proof:string}>
-const digest=(value:unknown)=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value)
+const digest=(value:unknown):value is string=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value)
 
 // Keep the random issuer in the existing private draft. This comparison
 // alone cannot authorize a read or be substituted for a new login.
@@ -229,9 +245,9 @@ export function recoverCaseHistory(transact:HistoryTransact,owner:ClientScope,so
 function receiptFromSource(transact:HistoryTransact,owner:ClientScope,sourceId:string,
   pending:ReorderRecovery|null):Promise<DraftReceipt|null>{
   return transact(async tx=>{
-    const row=await matchingDraft(tx,owner,sourceId,pending)
-    if(!row)return null
-    const {requestId,dealId,fingerprint}=row
+    const matched=await matchingDraft(tx,owner,sourceId,pending)
+    if(!matched)return null
+    const {requestId,dealId,fingerprint}=matched.row
     return {state:'review',requestId,dealId,fingerprint}
   })
 }
@@ -284,7 +300,28 @@ async function matchingDraft(tx:HistoryTransaction,owner:ClientScope,sourceId:st
   const now=tx.factoryNow?.()
   if(!until || now===undefined || !Number.isSafeInteger(now) ||
     now<latest.ctx.choices[0].nowMs || now>=Date.parse(until))return null
-  return row
+  return {row,issued,binding:viewed.binding}
+}
+
+// Cancel an existing draft receipt only. No action on the delivered original,
+// shipments, purchase orders, or the customer's local cart. A mismatched
+// cancellation must roll back before the adapter can return a result.
+export function cancelCaseHistory(transact:HistoryTransact,owner:ClientScope,sourceId:string,requestId:string){
+  return transact(async tx=>{
+    if(!tx.recordDelivery || !tx.readIssued || !tx.confirmDelivery || !requestNumber(requestId))return null
+    const match=await matchingDraft(tx,owner,sourceId,null)
+    if(!match || match.row.requestId!==requestId)return null
+    const {row,issued}=match
+    const expected:IssuedReceipt={actorId:owner.actorId,clientId:owner.clientId,sourceId,
+      dealId:row.dealId,requestId,proof:issued.proof,status:'accepted'}
+    if(await tx.recordDelivery.cancelIssued({...expected})!==true)throw new HistoryChanged(denied)
+    await tx.confirmDelivery()
+    const latest=await resolveHistory(tx,sourceId,owner)
+    const current=await tx.readIssued({...owner},sourceId,row.dealId)
+    if(latest.state!=='ready' || latest.binding!==match.binding || current?.count!==1 || !same(current.rows,[{...expected,status:'cancelled'}]) ||
+      !same(row,await tx.byRequest(requestId)))throw new HistoryChanged(denied)
+    return {state:'cancelled' as const,requestId}
+  })
 }
 
 // Isolated server-side review. A ready selection is not a saved draft.
@@ -329,7 +366,7 @@ export async function reviewHistory(transact:HistoryTransact, sourceId:string, p
       factoryNow:tx.factoryNow?.bind(tx),factoryVersions:tx.factoryVersions?.bind(tx),
       byRequest:async id=>{
         const row=mode==='receipt' && !isolatedDraftOnly(tx)
-          ?await matchingDraft(tx,owner,sourceId,null,{requestId:id,binding})
+          ?(await matchingDraft(tx,owner,sourceId,null,{requestId:id,binding}))?.row??null
           :await tx.byRequest(id)
         if(mode!=='receipt' || !row)return row
         if(row.historyReview!==historyReview || row.target!==null || row.selectionKey!==selectionKey(lines) ||
