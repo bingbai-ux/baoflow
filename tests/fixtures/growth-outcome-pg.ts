@@ -9,12 +9,13 @@ import { createCaseOutcome,readCampaignPosting } from '../../src/lib/growth/case
 import { databaseTime } from '../../src/lib/growth/clock'
 import type { CrmTarget } from '../../src/lib/growth/crm'
 import { adviseGrowth } from '../../src/lib/growth/director'
+import type { Outcome } from '../../src/lib/growth/outcome'
 import { connectOutcomeRecords, type OutcomeRecords } from '../../src/lib/growth/outcome-records'
 import { createSalesPartner,type SalesPartnerSource } from '../../src/lib/growth/partner-orders'
 import type { SalesQuota } from '../../src/lib/growth/sales-quota'
 import { dateInJapan } from '../../src/lib/leads/lead'
 import type { Ledger, Reconcile, Work } from '../../src/lib/operations/records'
-import { director, reviewer } from './growth'
+import { director, referralRecord, reviewer } from './growth'
 import type { ExerciseDB } from './growth-archive'
 import { withCreativeDocuments } from './growth-partner-postgres'
 import { order100, sales } from './standard-cup'
@@ -414,25 +415,26 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
       posting.confirm()
       const access=production.campaign(crm)
       const reads={media:0,links:0,drafts:0,measures:0}
-      const {costRevision}=signed.conversion.media
-      const records:CampaignOutcomeSource['records']={
+      const forEdition=(costRevision:number,facts:Outcome,terms:typeof conditions,signal:AbortSignal):
+        CampaignOutcomeSource['records']=>({
         ...audience(costRevision,reads),
         async drafts(...args){
           const prior=await access.usage(...args)
           assert.ok(prior&&!prior.allocation)
           assert.deepEqual(prior.entries.map(e=>e.expense),[revised,initial])
           reads.drafts++
-          return {...prior,allocation:{execution,ref:signed.conversion.ref,costRevision}}
+          return {...prior,allocation:{execution,ref,costRevision}}
         },
         async expenses(actor,deal,id){
           assert.deepEqual([actor,deal,id],[director,dealId,evidenceId])
-          return {execution,ref,invalidated:issue.signal,costs:{revision:()=>costRevision,read(){
+          return {execution,ref,invalidated:signal,costs:{revision:()=>costRevision,read(){
             reads.measures++
             return {job:access.job,day:period.through,period:{executedAt,observedAt},
-              revision:costRevision,invalidated:issue.signal,facts:sale,conditions,expenses}
+              revision:costRevision,invalidated:signal,facts,conditions:terms,expenses}
           }}}
         },
-      }
+      })
+      const records=forEdition(signed.conversion.media.costRevision,sale,conditions,issue.signal)
       const hidden={state:'hold',observation:null,costs:null,
         canPublish:false,canContact:false,canSpend:false,canOrder:false,canApprove:false}
       async function consult({store,assets,login:identify}:Viewer,actorId:string){
@@ -455,6 +457,99 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
       assert.throws(posting.confirm)
       await assert.rejects(read(login))
       assert.deepEqual([bills,ledgers,issues,usage],[7,7,4,1])
+
+      // HQ only. A fresh synthetic edition of the SAME sale after the
+      // unresolved read. No CRM edit, real signature, fee or appointment.
+      // Require the isolated #19 projection even for the zero-fee example.
+      if(publisher){
+        const independent=await access.independent.login()
+        assert.ok(independent&&independent.actor===reviewer.actorId)
+        assert.equal(new Set([independent.actor,ownerId,directorId]).size,3)
+        const review={kind:'none' as const,evidenceId:randomUUID(),lead:structuredClone(lead),ref:structuredClone(ref)}
+        const exclusion={kind:review.kind,evidenceId:review.evidenceId,reviewRevision:1,
+          reviewerId:independent.actor,appointmentId:randomUUID(),appointmentRevision:1}
+        const active=new AbortController(),appointment=new AbortController()
+        const live=AbortSignal.any([production.invalidated,active.signal])
+        const revisedSale={...sale,...referralRecord(review)}
+        const statementRevision=3,saleRevision=3,costRevision=3
+        const currentScope={...scope,statementRevision}
+        const currentCosts={...costIssue,revision:costIssue.revision+1,saleRevision,costRevision}
+        const currentStatement={...report,revision:statementRevision,saleRevision,
+          costIssue:currentCosts,exclusion:structuredClone(exclusion),invalidated:live}
+        const currentSales={...posted,invalidated:live,cases:[{...posted.cases[0],outcome:revisedSale,
+          edition:{invoiceRevision,saleRevision}}]}
+        const signature={...signed,statementRevision,costIssue:structuredClone(currentCosts),
+          conversion:structuredClone({...selection,media:{...selection.media,costRevision}}),
+          exclusion:structuredClone(exclusion),invalidated:live}
+        const selected={...currentScope,directorId,ownerId,target,saleRevision,operationRevision:report.operationRevision,
+          costEvidenceId:currentCosts.evidenceId,costRevision:currentCosts.revision}
+        const approval={...structuredClone({scope:selected,posting:exclusion,review}),invalidated:live}
+        const duty={...structuredClone({scope:selected,posting:exclusion}),active:true,invalidated:appointment.signal}
+        const example={...issued,statementRevision,saleRevision,revision:currentCosts.revision,invalidated:live}
+        let approvals=0,appointments=0,projected=0,agreements=0
+        const current:OutcomeRecords={
+          writer,ownerDb:partner.ownerDb,
+          async history(actor,owner,key){
+            assert.deepEqual([actor,owner,key],[director,sales,target])
+            return currentSales
+          },
+          accounting:{
+            async revision(actor,id,range){
+              assert.deepEqual([actor,id,range],[director,dealId,period])
+              return statementRevision
+            },
+            async statement(actor,id,range){
+              assert.deepEqual([actor,id,range],[director,dealId,period])
+              return currentStatement
+            },
+          },
+          async attribution(actor,order,id){
+            assert.deepEqual([actor,order,id],[director,ref,evidenceId])
+            return signature
+          },
+          exclusion:{
+            async review(actor,order){
+              assert.deepEqual([actor,order],[director,ref])
+              approvals++
+              return approval
+            },
+            async appointment(actor,order){
+              assert.deepEqual([actor,order],[director,ref])
+              assert.equal((await access.independent.login())?.actor,independent.actor)
+              appointments++
+              return duty
+            },
+          },
+          async issuedCosts(actor,key){
+            assert.deepEqual([actor,key],[director,currentScope])
+            projected++
+            const client=await publicationClient(db,manager,dealId,()=>{agreements++})
+            return publisher(client,example)(actor,key)
+          },
+        }
+        const latest=forEdition(costRevision,revisedSale,{...conditions,version:String(statementRevision)},live)
+        const display=({store,assets,login:identify}:Viewer)=>readCampaignDisplay(dealId,{
+          store,assets,approval:access.approval,scope:currentScope,records:latest,outcome:current,
+        },identify)
+        try{
+          assert.deepEqual(await display(access.owner),hidden)
+          assert.deepEqual(await display(access.independent),hidden)
+          assert.deepEqual([approvals,appointments,projected,agreements],[0,0,0,0])
+          const viewer={...access.director,login}
+          const acquisitionJpy=ad.jpy+productionJpy
+          assert.deepEqual(await display(viewer),{state:'matched',companyId,period,
+            attribution:{basis:'signed',medium:execution.medium,wonOn},estimate:null,
+            measurement:{executedOn:period.from,observedOn:period.through,impressions:18,clicks:2,visits:2,discussions:1},
+            actual:{bookedJpy:2533,returnedNetJpy:0,caseMinutes:18,grossProfitJpy:733,
+              acquisitionJpy,contributionJpy:733-acquisitionJpy},
+            costs:{media:{additionalJpy:ad.jpy,inGrossJpy:0},production:{additionalJpy:productionJpy,inGrossJpy:0},
+              referral:{additionalJpy:0,inGrossJpy:0}}})
+          assert.deepEqual([approvals,appointments,projected,agreements],[1,1,1,2])
+          appointment.abort()
+          assert.deepEqual(await display(viewer),hidden)
+          assert.deepEqual([approvals,appointments,projected,agreements],[2,2,1,2])
+        }finally{appointment.abort();active.abort()}
+      }
     })
     salesRead=false
 
