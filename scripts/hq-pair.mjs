@@ -216,7 +216,7 @@ ${lines(604,608)}
   expect(await readCustomerDocumentTotals(foreign,dealId)).toEqual(held)
   expect(await readCustomerDocumentHistory(foreign,dealId)).toEqual(held)
   const lines=[350,400].map(capacity=>({
-    name:'紙カップ / '+capacity+'ml / 紙 / 1色',variant:'標準',quantity:100,unit:'個',
+    name:'紙カップ / '+capacity+'ml入り / 紙 / 1色',variant:'標準',quantity:100,unit:'個',
   }))
   expect(await history()).toEqual({state:'read',scope:'documents',lines,subtotalJpy,taxJpy,totalJpy,canReorder:false})
   console.log('PASS HQ pair history / 350 ml and 400 ml in issued order. No per-line allocation, no reorder.')

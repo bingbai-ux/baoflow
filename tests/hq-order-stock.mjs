@@ -159,10 +159,10 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
   held(await view(opened,client))
   held(await view(opened,staff,{...ref,seq:seq+1}))
   held(await view({...opened,quantity:41}))
-  async function requestUnits(...quantities){
+  async function requestUnits(desired_date,...quantities){
     const items=quantities.map(quantity=>({item_id:item,quantity}))
     const request=await read(client.rpc('phase1_request_shipment',{p_request_id:uuid(),p_input:{
-      client_id:company,destination_name:'合成店舗',items}}),'request stock')
+      client_id:company,destination_name:'合成店舗',desired_date,items}}),'request stock')
     return read(staff.from('shipment_requests').select('id,status,shipment_request_items(id,item_id,quantity)')
       .eq('client_id',company).eq('request_no',request.requestNo).single(),'request header')
   }
@@ -170,7 +170,7 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
     const p_lines=r.shipment_request_items.map(l=>[l.id,l.item_id,l.quantity])
     await read(staff.rpc('phase1_confirm_shipment',{p_id:r.id,p_lines}),'confirm shipment')
   }
-  const header=await requestUnits(4,6)
+  const header=await requestUnits(null,4,6)
   check(header.status==='requested' && same(await paired(),expected(0)),'request is not a hold')
   await reserve(header)
   check(same(opened,await snapshot()) && same(await paired(),expected(10)),'reserve exactly once')
@@ -217,14 +217,20 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
       same(review.missingInputs,{counted:true,history:true,arrivals:'missing',
         leadDays:['approval','artwork','production','inspection','freight','customs','local','buffer']}),
     'the previous factory quote is not a new production date or a stock count')
+    const dated=await supply()
+    const timing=dated.stock?.dispatchReview?.timing
+    const firstDatedGap=requested?{desiredDate:plus(cutoff,2),requestedThrough:requested,bookShortfall,
+      arrivingLater:0}:null
+    check(same(timing,{undatedUnits:0,firstDatedGap}) && dated.stock.available===balance.available &&
+      dated.stock.dispatchReview.usage.quantity===null,'requested dates are not reservations, consumption or arrivals')
     const {reason}=review.usage
     check(reason.includes(today+'～'+review.through) && /実棚.*使用量.*所要日数.*入荷予定/.test(reason) &&
       reason.includes('帳簿上の残数が不足')===(bookShortfall>0),'distinguish missing evidence from a shortfall')
   }
-  const first=await requestUnits(4)
+  const first=await requestUnits(null,4)
   await reserve(first)
-  const nextRequest=await requestUnits(5,10)
-  const lastRequest=await requestUnits(16)
+  const nextRequest=await requestUnits(plus(cutoff,1),5,10)
+  const lastRequest=await requestUnits(plus(cutoff,2),16)
   await demand(4,2,31,5)
   await reserve(nextRequest)
   await demand(19,1,16,5)
@@ -279,6 +285,7 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
   console.log('PASS HQ current storage / 1 then 2 verified cartons, JPY 125 then 250 reference only. Unknown after dispatch. No current bill.')
   console.log('PASS HQ company bill / selected purchase, issued JPY 407. No allocation or mail. Correction history, planned and paid unknown.')
   console.log('PASS HQ usage / previous quote 20 days. Count, actual usage, arrivals and all new lead times missing. One next check.')
+  console.log('PASS HQ timing / dated gap on the second request only, cleared by cancellation. No extra stock.')
   console.log('PASS HQ demand / 30 on hand, 4 held, 31 requested, gap 5. Reserving 15 keeps gap 5. Withdrawing 16 clears gap. Reorder and consumption unknown.')
   held(await view())
   console.log('PASS HQ supply / 20 posted, 20 pending with missing, due and overdue dates. Both received once. No usage or reorder.')
