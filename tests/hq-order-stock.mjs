@@ -164,6 +164,14 @@ export async function verifyOrderStock({staff,client,foreign,orderId,company,dea
   }}),'one isolated monthly original')
   check(original.client_id===company && original.status==='invoiced' && original.total_amount===407 &&
     original.invoice_document_id && original.billing_month===month,'company invoice issued in fixture only')
+  // This fixture issues and reads across two machines. Never make a
+  // future record eligible. Start the check after the database timestamp,
+  // stopping the test if the isolated clocks have drifted by over a second.
+  const issued=Date.parse(original.created_at)
+  const wait=issued+1-Date.now()
+  check(Number.isFinite(wait) && wait<=1000,'isolated invoice clock')
+  if(wait>0)await new Promise(resolve=>setTimeout(resolve,wait))
+  check(Date.now()>issued,'issued instant reached')
   const shown=await billFor(staff)
   check(same(shown,{state:'read',scope:'company',month,method:'end_of_month',cartons:2,storageJpy:250,
     inboundJpy:50,outboundJpy:70,taxJpy:37,totalJpy:407}),'month and private document must agree')
