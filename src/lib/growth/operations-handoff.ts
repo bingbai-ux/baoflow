@@ -19,6 +19,10 @@ export type HandoffAuthority=Scope & Readonly<{revision:string;requestId:string}
   | {state:'absent';operatorId:string;transfer:Transfer}
 )
 type Authority=HandoffAuthority
+type Replacement=Readonly<{
+  absent:Extract<Authority,{state:'absent'}>
+  recipient:Extract<Authority,{state:'pending'}>
+}>
 type Session=NonNullable<Awaited<ReturnType<typeof staffForLeads>>>
 type Snapshot={version:string;details:HandoffDetails;rows:Followup[]}
 type Read=(session:Session,deal:string,salesId:string)=>Promise<Snapshot|null>
@@ -27,6 +31,12 @@ export type HandoffSource={
   // Resolve one authorized assignment, not a fallback or a browser selection.
   // Invalidate on any change, including withdrawal followed by restoration.
   read(actor:string,deal:string):Promise<{record:Authority;revoked:AbortSignal}|'result-unknown'|null>
+  // Independent history under the current reader's authority. The owner
+  // must retain the original transfer and recipient appointment together,
+  // even after the recipient takes the task. Never resolve by newest task.
+  replacement?(actor:string,dealId:string):Promise<{
+    link:Replacement;revoked:AbortSignal
+  }|'result-unknown'|null>
   // The owning service must compare the active #9 task, login, authority and
   // receipt under the same transaction. Consume requestId just once. For
   // transfer use exactly #9's transfer input, preserving the task thread.
@@ -51,6 +61,27 @@ function previous(d:HandoffDetails,t:Task){
   const p=matches[0]
   return matches.length===1&&p.id!==t.id&&p.subject===t.subject&&p.subjectId===t.subjectId&&
     (p.outcome==='transfer'||p.outcome==='return')?p:null
+}
+
+// #9 uses the transfer request ID for the new task. It is distinct from
+// the recipient's personal receipt. Check the actual closed predecessor,
+// not a delivery notice, response time or the latest task in the deal.
+function transferred({absent:a,recipient:r}:Replacement,current:Authority,details:HandoffDetails){
+  const p=a.transfer
+  const active=details.tasks.filter(t=>t.threadId===a.threadId)
+  const t=active[0],prior=t&&previous(details,t)
+  const appointment=current.state==='taken'?
+    {...r,state:'taken',takenBy:r.ownerId,takenAt:current.takenAt}:r
+  return a.state==='absent'&&r.state==='pending'&&same(current,appointment)&&
+    a.dealId===r.dealId&&a.clientId===r.clientId&&a.salesId===r.salesId&&a.threadId===r.threadId&&
+    !!a.revision?.trim()&&[a.taskId,a.ownerId,a.operatorId].every(canonicalId)&&
+    a.ownerId!==a.operatorId&&a.ownerId!==r.ownerId&&a.taskId!==r.taskId&&a.requestId===r.taskId&&
+    p.kind==='transfer'&&p.party==='us'&&!('source' in p)&&p.taskId===a.taskId&&p.ownerId===r.ownerId&&
+    active.length===1&&t.id===r.taskId&&t.ownerId===p.ownerId&&t.party==='us'&&
+    t.action===p.action.trim()&&t.importance===p.importance&&time(t.dueAt)===time(p.dueAt)&&
+    prior?.id===a.taskId&&prior.outcome==='transfer'&&prior.party==='us'&&prior.ownerId===a.ownerId&&
+    prior.dueAt===a.dueAt&&time(prior.openedAt)<=time(t.openedAt)&&
+    !!p.evidence?.trim()&&p.evidence.trim()===prior.evidence
 }
 
 function inspect(actor:string,a:Authority,s:Snapshot,now:number){
@@ -103,8 +134,9 @@ function inspect(actor:string,a:Authority,s:Snapshot,now:number){
 }
 
 export function bindHandoff(source:HandoffSource|undefined,identify:typeof staffForLeads,read:Read){
-  async function run(dealId:string,decision?:Decision){
-    if(!source||!canonicalId(dealId))return hold('unavailable')
+  async function run(dealId:string,decision?:Decision|'lookup'){
+    const lookup=decision==='lookup'
+    if(!source||!canonicalId(dealId)||(lookup&&!source.replacement))return hold('unavailable')
     let writing=false
     try{
       const session=await identify()
@@ -117,6 +149,12 @@ export function bindHandoff(source:HandoffSource|undefined,identify:typeof staff
       if(a.dealId!==dealId||!a.revision?.trim()||a.taskId===a.requestId||
         ![a.clientId,a.salesId,a.taskId,a.threadId,a.ownerId,a.requestId].every(canonicalId)||
         (actor!==a.ownerId&&actor!==a.salesId&&!(a.state==='absent'&&actor===a.operatorId)))return hold('access')
+      if(lookup&&a.state==='absent')return hold('access')
+      const origin=lookup&&await source.replacement?.(actor,dealId)
+      if(origin==='result-unknown')return hold('result-unknown')
+      if(lookup&&(!origin||!(origin.revoked instanceof AbortSignal)||
+        origin.revoked.aborted||origin.link.absent.ownerId===actor))return hold('access')
+      const link=origin&&structuredClone(origin.link)
       const initial=await read(session,dealId,a.salesId)
       if(!initial)return hold('access')
       const latest=await identify()
@@ -126,6 +164,16 @@ export function bindHandoff(source:HandoffSource|undefined,identify:typeof staff
           grant.revoked.aborted||!same(grant.record,a))return hold('changed')
       const view=inspect(actor,a,current,Date.now())
       if(!view)return hold('changed')
+      if(lookup){
+        if(!origin||!link||!view.next.reassigned||!transferred(link,a,initial.details)||
+          !transferred(link,a,current.details))return hold('changed')
+        const fresh=await source.read(actor,dealId)
+        if(fresh==='result-unknown')return hold('result-unknown')
+        if(!fresh||!(fresh.revoked instanceof AbortSignal)||(await identify())?.actor!==actor||
+          fresh.revoked.aborted||grant.revoked.aborted||origin.revoked.aborted||
+          !same(fresh.record,a)||!same(grant.record,a)||!same(origin.link,link))return hold('changed')
+        return view
+      }
       if(!decision)return view
       if(a.state==='taken'||!('version' in view)||view.status!==decision.kind||view.version!==decision.version)return hold('changed')
       writing=true
@@ -162,5 +210,6 @@ export function bindHandoff(source:HandoffSource|undefined,identify:typeof staff
       return {...internal,status:a.state==='absent'?'reassigned':'received',next:null} as const
     }catch{return hold(writing?'result-unknown':'unavailable')}
   }
-  return {handoff:(dealId:string)=>run(dealId),confirmHandoff:(dealId:string,decision:Decision)=>run(dealId,decision)}
+  return {handoff:(dealId:string)=>run(dealId),lookupReplacement:(dealId:string)=>run(dealId,'lookup'),
+    confirmHandoff:(dealId:string,decision:Decision)=>run(dealId,decision)}
 }

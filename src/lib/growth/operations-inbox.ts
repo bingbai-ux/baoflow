@@ -94,6 +94,9 @@ export interface OperationsHandoffOwner {
   // The current personnel assignment and its one personal receipt come from
   // the owning service. Never infer non-receipt from a missing reply.
   current(actor:string,dealId:string):Promise<Assignment|null>
+  // A server-owned absence record linked to the exact new appointment.
+  // Its lookup grant is independent of the retired operator's authority.
+  replacement?:HandoffSource['replacement']
   // Same authenticated transaction, pin #9's case, work, permissions and
   // assignment until commit. Save once by requestId using the owner's clock.
   // Roll back on error, invalidation or a different login. No transfer here.
@@ -104,6 +107,7 @@ export interface OperationsHandoffOwner {
 
 export function connectOperationsHandoff(owner:OperationsHandoffOwner,identify:typeof staffForLeads=staffForLeads){
   const handoff:HandoffSource={
+    replacement:owner.replacement?.bind(owner),
     async read(actor,dealId){
       const current=await owner.current(actor,dealId)
       if(!current)return null
@@ -141,7 +145,7 @@ export function connectOperationsHandoff(owner:OperationsHandoffOwner,identify:t
     },
   }
   const inbox=createOperationsInbox({handoff},identify)
-  return {handoff:inbox.handoff,confirmHandoff:inbox.confirmHandoff}
+  return {handoff:inbox.handoff,lookupReplacement:inbox.lookupReplacement,confirmHandoff:inbox.confirmHandoff}
 }
 
 export function createOperationsInbox(services:Services={},identify:typeof staffForLeads=staffForLeads){

@@ -132,3 +132,59 @@ test('保存応答が消えたら元の引取記録を再照会し、記録不�
   assert.equal((await f.read()).status,'hold')
   assert.equal(f.state.writes,1)
 })
+
+test('不在の元依頼から営業と新担当が同じ移管結果を確認する。移管と受領は別',async()=>{
+  const f=fixture()
+  const {state,assignment}=f
+  const old=state.details.recent[0]
+  old.ownerId=id(8)
+  old.owner='前任者'
+  const revoked=new AbortController()
+  const absent={...assignment,state:'absent',ownerId:id(8),taskId:threadId,requestId:taskId,
+    operatorId:salesId,revision:'absence-1',transfer:{kind:'transfer',taskId:threadId,evidence:'非公開',
+      party:'us',ownerId,action:state.task.action,dueAt,importance:state.task.importance}} as const
+  const link={absent,recipient:assignment}
+  let unknown=false
+  const provider:OperationsHandoffOwner={...f.owner,async replacement(actor,deal){
+    assert.equal(deal,dealId)
+    assert.ok(actor===salesId||actor===ownerId)
+    return unknown?'result-unknown':{link,revoked:revoked.signal}
+  }}
+  const read=()=>f.desk(provider).lookupReplacement(dealId)
+  const unavailable=await f.desk().lookupReplacement(dealId)
+  assert.ok(unavailable.status==='hold'&&unavailable.reason==='unavailable')
+  state.actor=id(8)
+  assert.equal((await read()).status,'hold')
+  state.actor=salesId
+  const pending=await read()
+  assert.equal(pending.status,'pending')
+  assert.ok(pending.next.reassigned&&pending.next.takenAt===null&&pending.next.firstResponseMinutes===3)
+  assert.doesNotMatch(JSON.stringify(pending),/非公開|前任者|検収資料/)
+  state.actor=ownerId
+  const ready=await read()
+  assert.equal(ready.status,'take')
+  assert.equal(state.writes,0)
+  state.lost=true
+  const saved=await f.save(ready.version,provider)
+  assert.ok(saved.status==='hold'&&saved.reason==='result-unknown')
+  state.actor=salesId
+  const result=await read()
+  assert.equal(result.status,'taken')
+  assert.ok(result.next.takenAt&&result.next.reassigned)
+  assert.doesNotMatch(JSON.stringify(result),/非公開|前任者|検収資料/)
+  unknown=true
+  const blocked=await read()
+  assert.ok(blocked.status==='hold'&&blocked.reason==='result-unknown')
+  unknown=false
+  for(const changed of [{...link,recipient:{...assignment,requestId:id(15)}},
+    {...link,absent:{...absent,requestId:id(16)}}]){
+    const desk=f.desk({...provider,replacement:async()=>({link:changed,revoked:revoked.signal})})
+    assert.equal((await desk.lookupReplacement(dealId)).status,'hold')
+  }
+  old.evidence='他の理由'
+  assert.equal((await read()).status,'hold')
+  old.evidence='非公開'
+  revoked.abort()
+  assert.equal((await read()).status,'hold')
+  assert.equal(state.writes,1)
+})
