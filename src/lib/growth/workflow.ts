@@ -1,0 +1,149 @@
+import { staffForLeads } from '../leads/repository'
+import { stableRecord, type GrowthArchive } from './archive'
+import { createCaseInbox, type CaseDrafts } from './case-inbox'
+import { readCrmFields, type CrmTarget } from './crm'
+import { assignedCrmTarget } from './crm-account'
+import { createCrmArchive, type CrmArchiveStore } from './crm-archive'
+import { createSalesDesk, hold, type DeskServices } from './desk'
+import type { DraftLease } from './engine'
+import { readSalesIntake } from './intake'
+import { createDraftJobs, type DraftAssignment } from './job-store'
+import { canonicalId } from './lead'
+
+type Database=Parameters<typeof createDraftJobs>[0] & Parameters<typeof createCrmArchive>[0] &
+  Parameters<typeof readCrmFields>[0]
+type Materials=Pick<NonNullable<Awaited<ReturnType<DeskServices['resolve']>>>,
+  'current'|'research'|'authorizationStamp'> & {assignment:DraftAssignment;occurredAt:string}
+
+// Provided once per server request. The caller of a case operation supplies
+// only the deal and, when applicable, the version they saw and their decision.
+// Neither the actor nor a claim, a reviewer or a model comes from a form.
+export type SalesRuntime=Pick<DeskServices,'planner'|'policy'> & {
+  ownerDb:(owner:string)=>Promise<Database|null>
+  storage:CrmArchiveStore
+  reviewRequest:NonNullable<DeskServices['reviewRequest']>
+  // Return the same private assignment and receipt on a retry. This lookup
+  // must not reserve usage or generate a draft.
+  proposed:(owner:string,target:CrmTarget)=>Promise<DraftAssignment|null>
+  materials:(actor:string,requestId:string)=>Promise<Materials|null>
+}
+
+const limits={canContact:false,canOrder:false} as const
+const unknown={...limits,state:'hold',reason:'result-unknown',action:'lookup'} as const
+const same=(left:unknown,right:unknown)=>stableRecord(left)===stableRecord(right)
+
+// Scope the archive to this request and its current server connection. A
+// reused request number must never acquire another person's stored decision.
+function connect(runtime:SalesRuntime):CaseDrafts{
+  const archives=new Map<string,{db:Database;stamp:string;archive:GrowthArchive}>()
+  return {
+    policy:runtime.policy,planner:runtime.planner,ownerDb:actor=>runtime.ownerDb(actor),
+    reviewRequest:(...args)=>runtime.reviewRequest(...args),
+    async resolve(request,actor){
+      if(!canonicalId(request)||!canonicalId(actor))return null
+      const material=await runtime.materials(actor,request)
+      if(!material)return null
+      const saved=structuredClone(material.assignment)
+      const {target,ownerId,reviewerId,requestId}=saved
+      if(requestId!==request||ownerId===reviewerId||(actor!==ownerId&&actor!==reviewerId)||
+        !Number.isFinite(Date.parse(material.occurredAt)))return null
+      const db=await runtime.ownerDb(ownerId)
+      if(!db)return null
+      const jobs=createDraftJobs(db,runtime.storage.registry,{actorId:ownerId,role:'sales'})
+      const active=await jobs.status(target.dealId)
+      if(!active||!same(active.assignment,saved)||
+        await runtime.reviewRequest(reviewerId,target.dealId)!==request)return null
+      const stamp=stableRecord([saved,material.occurredAt])
+      const existing=archives.get(request)
+      if(existing&&(existing.db!==db||existing.stamp!==stamp))return null
+      const archive=existing?.archive??createCrmArchive(db,runtime.storage,saved)
+      archives.set(request,{db,stamp,archive})
+      const lead=target.lead
+      return {
+        target,ownerDb:db,archive,
+        event:{kind:'lead.review',eventId:request,sourceId:lead.leadId,revision:lead.version,
+          occurredAt:material.occurredAt,lead},
+        current:()=>material.current(),authorizationStamp:()=>material.authorizationStamp(),
+        research:material.research?.bind(material),
+      }
+    },
+  }
+}
+
+// Without the assigned storage, the existing authenticated consultation and
+// company checks remain available. An unavailable receipt is never a new job.
+export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:typeof staffForLeads=staffForLeads){
+  if(typeof window!=='undefined')throw Error('営業処理はサーバー専用です')
+  const services=runtime?connect(runtime):null
+  const inbox=createCaseInbox(services,identify)
+  async function context(dealId:string){
+    if(!runtime||!canonicalId(dealId))return null
+    const staff=await identify()
+    if(!staff||!canonicalId(staff.actor))return null
+    const actor={actorId:staff.actor,role:'sales'} as const
+    const db=await runtime.ownerDb(actor.actorId)
+    if(!db)return null
+    const target=await assignedCrmTarget(db,actor.actorId,dealId)
+    const intake=await readSalesIntake(target,async()=>{
+      const current=await identify()
+      return current?.actor===actor.actorId?current:null
+    })
+    if(intake.status!=='checked'||intake.permission!=='allowed')return null
+    await readCrmFields(db,actor,target)
+    return {actor,target,jobs:createDraftJobs(db,runtime.storage.registry,actor)}
+  }
+
+  async function request(dealId:string){
+    let writing=false
+    try{
+      if(!runtime)return hold('unavailable')
+      const contextNow=await context(dealId)
+      if(!contextNow)return hold('access')
+      const {actor,target,jobs}=contextNow
+      const prior=await jobs.status(dealId)
+      if(prior)return same(prior.assignment.target,target)?lookup(dealId):hold('verification')
+      const proposal=await runtime.proposed(actor.actorId,structuredClone(target))
+      if(!proposal)return hold('verification')
+      const assignment=structuredClone(proposal)
+      if(!same(target,assignment.target)||assignment.ownerId!==actor.actorId||
+         assignment.ownerId===assignment.reviewerId||!canonicalId(assignment.reviewerId)||
+         !canonicalId(assignment.requestId)||assignment.requestId===target.requestId||
+         await runtime.reviewRequest(assignment.reviewerId,dealId)!==assignment.requestId||
+         (await identify())?.actor!==actor.actorId)return hold('verification')
+      writing=true
+      await jobs.enqueue(assignment)
+      return await lookup(dealId)
+    }catch{return writing?unknown:hold('unavailable')}
+  }
+
+  async function lookup(dealId:string){
+    try{
+      const current=await context(dealId)
+      if(!current)return hold(runtime?'access':'unavailable')
+      const receipt=await current.jobs.status(dealId)
+      if(!receipt||!same(receipt.assignment.target,current.target))return hold('verification')
+      if((await identify())?.actor!==current.actor.actorId)return hold('access')
+      if(receipt.lease.status==='queued')return {...limits,state:'queued',action:'lookup'} as const
+      return await inbox.draftTask(dealId)
+    }catch{return unknown}
+  }
+
+  // For the existing worker only. The common dispatcher has already acquired
+  // the lease. A browser request or a result lookup cannot claim or rerun it.
+  async function processClaim(dealId:string,lease:DraftLease){
+    try{
+      if(!services||lease?.kind!=='draft'||lease.status!=='running')return hold('verification')
+      const claimed=structuredClone(lease)
+      const current=await context(dealId)
+      if(!current||current.actor.actorId!==claimed.owner_id)return hold('access')
+      const {jobs,target}=current
+      const receipt=await jobs.status(dealId)
+      if(!receipt||!same(receipt.assignment.target,target)||
+        receipt.assignment.requestId!==claimed.request_id)return hold('verification')
+      const assigned=await jobs.claim(receipt.assignment,claimed)
+      const worker=createSalesDesk({...services,claimed:assigned},identify)
+      return await worker.prepareAssigned(claimed.request_id)
+    }catch{return unknown}
+  }
+  return {inbox,request,lookup,processClaim}
+}

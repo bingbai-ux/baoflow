@@ -10,8 +10,8 @@ type Amount={sen:number|null;permission:string;brand:typeof brands[number];site:
 
 // No draft or #11 job is necessary. Derive the initial receipt and versions
 // from the selected project, then use the same checked target on both reads.
-async function project(db:Reader,actorId:string,dealId:string):Promise<CrmTarget>{
-  if(!canonicalId(actorId)||!canonicalId(dealId))throw new CrmReadError('mismatch')
+export async function assignedCrmTarget(db:Reader,actorId:string,dealId:string):Promise<CrmTarget>{
+  if(typeof window!=='undefined'||!canonicalId(actorId)||!canonicalId(dealId))throw new CrmReadError('mismatch')
   let result
   try{
     result=await db.query<Omit<CrmTarget,'dealId'>>(`
@@ -66,7 +66,7 @@ async function inspect(db:Reader,actor:StaffScope,target:CrmTarget|string,refres
   if(typeof window!=='undefined'||actor.role!=='sales')throw new CrmReadError('mismatch')
   requireTool('sales','read-lead')
   const scope={...actor}
-  const pinned=typeof target==='string'?await project(db,scope.actorId,target):structuredClone(target)
+  const pinned=typeof target==='string'?await assignedCrmTarget(db,scope.actorId,target):structuredClone(target)
   async function read(connection:Reader){
     const {source}=await readCrmFields(connection,scope,pinned)
     const {owner,leadId,clientId,dealId,contactId,version,evidenceVersion}=source

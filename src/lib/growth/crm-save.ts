@@ -8,14 +8,18 @@ import type { StaffScope } from '../contracts/work'
 
 // Private server connection, bound to the sales owner by the authenticated
 // host. None of these methods switch roles or establish a session.
-type Transaction={query<T>(sql:string,params?:unknown[]):Promise<{rows:T[]}>}
-type Database={transaction<T>(run:(tx:Transaction)=>Promise<T>):Promise<T>}
-type Storage={
-  // Private writer coordination key. The storage adapter cannot supply SQL.
-  initialReceipt:readonly [number,number]
+export type Transaction={query<T>(sql:string,params?:unknown[]):Promise<{rows:T[]}>}
+export type Database={transaction<T>(run:(tx:Transaction)=>Promise<T>):Promise<T>}
+// The legacy exercise uses an advisory key and a table barrier. The server
+// port must pin the affected records in the order owned by the writers.
+type Storage=({mode?:'exercise';initialReceipt:readonly [number,number]}|{
+  mode:'scoped'
+  lockScope(tx:Transaction):Promise<AbortSignal>
+  pinReceipt(tx:Transaction):Promise<AbortSignal>
+}) & {
   // Lock the reservation and stage the exact charge, draft and #11 result
   // together. Commit belongs to guarded(), not to this storage operation.
-  finish(tx:Transaction,entry:Reservation,draft:Draft,used:number):Promise<void>
+  finish(tx:Transaction,entry:Reservation,draft:Draft,used:number):Promise<void|string>
   // Lock and verify the original bindingRecord digest, draft, prior verdict and any hold.
   load(tx:Transaction,b:Binding):Promise<Saved|null>
   reread(tx:Transaction,b:Binding):Promise<Saved|null>
@@ -78,7 +82,7 @@ function timedTransaction(connection:Transaction,remaining:()=>number){
   return {tx,aborted:()=>aborted}
 }
 
-async function permitted(tx:Transaction,b:Binding,target:CrmTarget,row:Saved,submitted?:Assessment){
+async function permitted(tx:Transaction,b:Binding,target:CrmTarget,row:Saved,scoped:boolean,submitted?:Assessment){
   const {job,reviewerId}=b
   const {leadId,clientId,contactId,version}=target.lead
   if(!b.crmTarget||stableRecord(b.crmTarget)!==stableRecord(target)||
@@ -106,12 +110,12 @@ async function permitted(tx:Transaction,b:Binding,target:CrmTarget,row:Saved,sub
     join public.profiles writer on writer.id=l.owner_id and writer.id=auth.uid() and writer.role='sales'
     join public.profiles reviewer on reviewer.id=$6 and reviewer.role='admin'
     where l.id=$1 and l.client_id=$2 and l.owner_id=$5 and l.version=$7
-    for share of l,recipient,d,writer,reviewer for update of company`,
+    ${scoped?'':'for share of l,recipient,d,writer,reviewer for update of company'}`,
     [leadId,clientId,contactId,target.dealId,job.owner_id,reviewerId,version])
   if(match.rows.length!==1)throw new CrmReadError('mismatch')
 
   // A brand/address removal can invalidate a previously verified contact.
-  for(const [table,field] of [['brands','brand_id'],['client_addresses','address_id']]){
+  if(!scoped)for(const [table,field] of [['brands','brand_id'],['client_addresses','address_id']]){
     await tx.query(`select id from public.${table} where client_id=$2
       and id=(public.phase1_lead_evidence($1,$2,null,null)#>>'{history,0,data,${field}}')::uuid for share`,
       [leadId,clientId])
@@ -152,17 +156,29 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
       return ms
     }
     const pin=initial?.check??assignment
-    const receiptKey=initial?[...storage.initialReceipt]:null
+    const scoped=storage.mode==='scoped'
+    if(!scoped&&!storage.initialReceipt)throw new CrmReadError('unavailable')
+    const receiptKey=initial&&!scoped?[...storage.initialReceipt]:null
     if(receiptKey&&(receiptKey.length!==2||receiptKey.some(n=>!Number.isInteger(n)||n< -2147483648||n>2147483647)))
       throw new CrmReadError('unavailable')
     let revoked:AbortSignal|undefined
+    const guards:AbortSignal[]=[]
     const requireAssigned=()=>{
-      if(pin&&(!(revoked instanceof AbortSignal)||revoked.aborted))
+      if((pin&&(!(revoked instanceof AbortSignal)||revoked.aborted))||
+        guards.some(signal=>!(signal instanceof AbortSignal)||signal.aborted))
         throw Error('審査担当の割当を確認できません')
     }
     const outcome=await db.transaction(async connection=>{
       const {tx,aborted}=timedTransaction(connection,remaining)
-      if(initial)await storage.finish(tx,initial.entry,initial.draft,initial.used)
+      if(scoped){
+        // Writers acquire #9 scope, assignment, work and receipt in that order.
+        for(const pin of [storage.lockScope,storage.pinReceipt]){
+          const signal=await pin(tx)
+          if(!(signal instanceof AbortSignal)||signal.aborted)throw new CrmReadError('unavailable')
+          guards.push(signal)
+        }
+      }
+      const untilLease=initial?await storage.finish(tx,initial.entry,initial.draft,initial.used):undefined
       const row=initial?await storage.reread(tx,b):await storage.load(tx,b)
       if(!row)throw Error('保存済みの下書きを確認してください')
       if(initial){
@@ -172,7 +188,8 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
       const hold=async(error:unknown)=>{
         // Roll back the entire attempt. A fresh read of the same receipt
         // is required; neither the old decision nor the hold is changed.
-        if(aborted() || interrupted(error))throw new CrmReadError('unavailable')
+        if(aborted() || interrupted(error)||(scoped&&error instanceof CrmReadError&&error.reason==='unavailable'))
+          throw new CrmReadError('unavailable')
         // No prior receipt exists on creation. Roll back the draft, charge
         // and job completion. SalesFlow then holds the original reservation.
         if(initial)throw error
@@ -185,7 +202,7 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
       let checked,until
       try{
         until=boundExpiry(b)
-        checked=await permitted(tx,b,fixed,row,submitted)
+        checked=await permitted(tx,b,fixed,row,scoped,submitted)
         if(!withinRights(until,checked.times.read))throw new CrmReadError('permission')
       }catch(error){return hold(error)}
       let value:T
@@ -203,7 +220,7 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
         // #9 can suppress another company through a shared phone/address.
         // No shared contact key exists. No business callback, draft write
         // or storage adapter call while holding the permission barrier.
-        await tx.query('lock table only bao_evidence.entries in share mode')
+        if(!scoped)await tx.query('lock table only bao_evidence.entries in share mode')
         await readCrmFields(tx,{actorId:b.job.owner_id,role:'sales'},fixed)
         if(receiptKey){
           // Take the short, nonblocking registration guard last. A separate
@@ -211,6 +228,8 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
           const lock=await tx.query<{pinned:boolean}>(
             'select pg_try_advisory_xact_lock_shared($1::integer,$2::integer) as pinned',receiptKey)
           if(lock.rows.length!==1||lock.rows[0]?.pinned!==true)throw new CrmReadError('unavailable')
+        }
+        if(receiptKey||scoped){
           const {owner_id,source_id,revision,request_id}=b.job
           const {rows}=await tx.query<{request_id:string}>(`select request_id from bao_jobs.work
             where owner_id=$1 and source_id=$2 and revision=$3 and kind='draft' limit 2`,
@@ -218,6 +237,8 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
           if(rows.length!==1||rows[0]?.request_id!==request_id)throw new CrmReadError('mismatch')
         }
         const at=await databaseTime(tx)
+        if(scoped&&initial&&!(typeof untilLease==='string'&&Date.parse(untilLease)>at))
+          throw new CrmReadError('unavailable')
         if(at<checked.times.read)throw new CrmReadError('chronology')
         if(!withinRights(until,at))throw new CrmReadError('permission')
         // read() returns this fresh projection, with the post-wait sample.
@@ -248,6 +269,10 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
       if(!saved?.times||!receiptInOrder(saved)||saved.times.read<checked.times.read||
          stableRecord(saved.assessment)!==stableRecord(submitted??checked.assessment))
         throw new CrmReadError('chronology')
+      if(storage.mode==='scoped'&&(saved.attempt!==checked.attempt||
+        stableRecord(saved.draft)!==stableRecord(checked.draft)||saved.times.started!==checked.times.started||
+        saved.times.finished!==checked.times.finished||(!submitted&&saved.times.recorded!==checked.times.recorded)))
+        throw new CrmReadError('mismatch')
       const storedAt=submitted?saved.times.recorded:saved.times.handed
       if(storedAt===null||(checked.times.handed===null?storedAt<checked.times.read:storedAt!==checked.times.handed))
         throw new CrmReadError('chronology')

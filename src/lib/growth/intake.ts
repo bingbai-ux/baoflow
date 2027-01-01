@@ -1,5 +1,5 @@
 import type { GrowthDecision, NextTask } from '../contracts/work'
-import { decisions } from '../leads/evidence'
+import { decisions, type EvidenceState, type Reference } from '../leads/evidence'
 import { nextLeadTask, referralCheck, type LinkedDeal, type Phase } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
 import type { CrmTarget } from './crm'
@@ -19,11 +19,13 @@ function decision(value:unknown):GrowthDecision{
 
 // The #9 staff grant includes administrators and other salespeople. Narrow it to
 // the current salesperson before looking up activity or the scope of consent.
-async function assigned({actor,db}:Staff,leadId:string,clientId:string,expected?:number){
+async function assigned({actor,db}:Staff,leadId:string,clientId:string,expected?:number,account=false){
+  const leads=db.from('sales_lead_queue')
+  const selected=account?leads.select('owner_id,client_id,version,phase,due_on,company_key,case_count'):
+    leads.select('owner_id,client_id,version,phase,due_on')
   const [profile,queue]=await Promise.all([
     db.from('profiles').select('role').eq('id',actor).maybeSingle(),
-    db.from('sales_lead_queue').select('owner_id,client_id,version,phase,due_on')
-      .eq('id',leadId).eq('owner_id',actor).maybeSingle(),
+    selected.eq('id',leadId).eq('owner_id',actor).maybeSingle(),
   ])
   if(profile.error||queue.error)throw new Hold('unavailable')
   const q=queue.data
@@ -34,7 +36,10 @@ async function assigned({actor,db}:Staff,leadId:string,clientId:string,expected?
   const due=q.due_on
   if(due!==null&&(typeof due!=='string'||!/^\d{4}-\d\d-\d\d$/.test(due)||
     new Date(due+'T00:00:00Z').toISOString().slice(0,10)!==due))throw new Hold('unavailable')
-  return {phase:q.phase as Phase,dueOn:due as string|null,leadVersion:q.version as number}
+  const companyKey=account&&'company_key' in q?q.company_key:null
+  if(account&&(!('case_count' in q)||q.case_count!==1||typeof companyKey!=='string'||!companyKey))
+    throw new Hold('mismatch')
+  return {phase:q.phase as Phase,dueOn:due as string|null,leadVersion:q.version as number,companyKey}
 }
 
 // Fetch only the opening, qualification and project markers. The newest row
@@ -102,7 +107,43 @@ export async function readSalesTask(dealId:string,identify:typeof staffForLeads=
   return (await readSalesBrief(dealId,identify)).next
 }
 
-async function inspect(target:CrmTarget|string,identify:typeof staffForLeads){
+// The standard login can compare the current directory with the selected
+// project. It cannot confirm an annual amount or an actual shipping address.
+export async function readSalesAccountTask(dealId:string,identify:typeof staffForLeads){
+  if(!canonicalId(dealId))return {...restricted,status:'hold',next:null,reason:'mismatch'} as const
+  const view=await inspect(dealId,identify,true)
+  if('account' in view&&view.account)return view.account
+  return {...restricted,status:'hold',next:null,
+    reason:view.intake.status==='hold'?view.intake.reason:'permission'} as const
+}
+
+function directory(first:EvidenceState,last:EvidenceState,contactId:string,project:string|null){
+  const latest=last.history?.[0],data=latest?.data
+  const contact=last.contacts.find(c=>c.id===contactId)
+  if(latest?.revision!==last.revision||latest.stopped!==false||data?.contact_id!==contactId||
+    !contact?.tag||data.contact_tag!==contact.tag||first.contacts.find(c=>c.id===contactId)?.tag!==contact.tag)
+    throw new Hold('mismatch')
+  function check(id:string|null,before:Reference[],after:Reference[]){
+    if(id===null)return
+    const item=after.find(row=>row.id===id)
+    if(!canonicalId(id)||!item)throw new Hold('mismatch')
+    if(before.find(row=>row.id===id)?.name!==item.name)throw new Hold('stale')
+  }
+  const {brand_id:brandId,address_id:site}=data
+  check(project,first.brands,last.brands)
+  check(brandId,first.brands,last.brands)
+  check(site,first.addresses,last.addresses)
+  const base={...restricted,status:'hold'} as const
+  if(project&&brandId&&project!==brandId)
+    return {...base,brand:'different',next:'案件と許諾記録のブランドを照合する'} as const
+  return {...base,companyNameMatched:true,contact:'matched',
+    brand:project?brandId?'matched':'projectOnly':brandId?'evidenceOnly':'unspecified',
+    site:site?'evidenceOnly':'unspecified',
+    next:!project&&brandId?'許諾に記録したブランドが今回の案件に当てはまるか確認する':
+      site?'許諾に記録した拠点が今回の届け先か確認する':'法人番号を確認する'} as const
+}
+
+async function inspect(target:CrmTarget|string,identify:typeof staffForLeads,account=false){
   try{
     requireTool('sales','read-lead')
     if(typeof window!=='undefined')throw new Hold('unassigned')
@@ -129,22 +170,34 @@ async function inspect(target:CrmTarget|string,identify:typeof staffForLeads){
     const contactId=pinned?pinned.lead.contactId:origin?.data?.contact_id
     if(!link.data||![leadId,clientId,contactId].every(canonicalId)||
       (pinned&&leadId!==pinned.lead.leadId))throw new Hold('mismatch')
-    const before=await assigned(staff,leadId,clientId,pinned?.lead.version)
+    const before=await assigned(staff,leadId,clientId,pinned?.lead.version,account)
     const {leadVersion:version}=before
     const {opened,linked}=await project(staff,leadId,dealId,version,link.data,pinned?.requestId)
-    const current=await identify()
+    const current=account?staff:await identify()
     if(!current||current.actor!==actor)throw new Hold('unassigned')
-    const {db}=current
-    const readCase=()=>db.from('sales_lead_cases')
+    type Db=Staff['db']
+    const readCase=(db:Db)=>db.from('sales_lead_cases')
       .select('archived,mismatched,missing_evidence,linked_at,quoted,agreed,term_revision,referral_check')
       .eq('lead_id',leadId).eq('deal_id',dealId).maybeSingle()
-    const readDeal=()=>db.from('deals').select('id,sales_user_id').eq('id',dealId)
-      .eq('client_id',clientId).eq('contact_id',contactId).gte('created_at',opened).lte('created_at',linked).maybeSingle()
+    const readDeal=(db:Db)=>{
+      const deals=db.from('deals')
+      const selected=account?deals.select('id,sales_user_id,brand_id'):deals.select('id,sales_user_id')
+      return selected.eq('id',dealId).eq('client_id',clientId).eq('contact_id',contactId)
+        .gte('created_at',opened).lte('created_at',linked).maybeSingle()
+    }
+    async function company(db:Db){
+      if(!account)return
+      // Match #9's normalized name to the selected ID. Do not fetch names or addresses.
+      const match=await db.rpc('sales_lead_companies_v1',{p_name:before.companyKey}).select('id')
+        .eq('id',clientId).maybeSingle()
+      if(match.error)throw new Hold('unavailable')
+      if(match.data?.id!==clientId)throw new Hold('mismatch')
+    }
     const [after,deal,record]=await Promise.all([
-      assigned(current,leadId,clientId,version),readDeal(),
-      readCase(),
+      assigned(current,leadId,clientId,version,account),readDeal(current.db),
+      readCase(current.db),company(current.db),
     ])
-    if(before.phase!==after.phase||before.dueOn!==after.dueOn)throw new Hold('stale')
+    if(before.phase!==after.phase||before.dueOn!==after.dueOn||before.companyKey!==after.companyKey)throw new Hold('stale')
     if(deal.error||record.error)throw new Hold('unavailable')
     const c=record.data
     if(deal.data?.id!==dealId||c?.archived!==false||c.mismatched!==false||
@@ -165,21 +218,29 @@ async function inspect(target:CrmTarget|string,identify:typeof staffForLeads){
     const scope={p_lead_id:leadId,p_client_id:clientId}
     // Consent can move to a different contact without changing the lead or
     // the summary label. Compare revisions around the contact-specific read.
-    async function consent(){
-      const evidence=await db.rpc('phase1_lead_evidence',{...scope,p_before:1,p_request_id:null})
+    async function consent(db:Db,includeScope=false){
+      const evidence=await db.rpc('phase1_lead_evidence',{...scope,p_before:includeScope?null:1,p_request_id:null})
       const state=evidence.data
       if(evidence.error||!Number.isSafeInteger(state?.revision)||state.revision<0||
         !Number.isSafeInteger(state?.leadVersion)||!Array.isArray(state.contacts))throw new Hold('unavailable')
       if(state.leadVersion!==version)throw new Hold('stale')
       if(!state.contacts.some((contact:{id:string})=>contact.id===contactId))throw new Hold('mismatch')
-      return {revision:state.revision as number,latest:decision(state.decision)}
+      return {revision:state.revision as number,latest:decision(state.decision),state:state as EvidenceState}
     }
-    const evidenceVersion=pinned?pinned.evidenceVersion:(await consent()).revision
-    const result=await db.rpc('phase1_lead_growth',{...scope,p_contact_id:contactId})
+    const first=pinned?null:await consent(current.db)
+    const evidenceVersion=first?.revision??pinned?.evidenceVersion
+    if(evidenceVersion===undefined)throw new Hold('mismatch')
+    const result=await current.db.rpc('phase1_lead_growth',{...scope,p_contact_id:contactId})
     if(result.error)throw new Hold('unavailable')
     const permission=decision(result.data)
-    const [{revision,latest},confirmed,entry,final]=await Promise.all([
-      consent(),readDeal(),readCase(),assigned(current,leadId,clientId,version),
+    const session=account?await identify():current
+    if(!session||session.actor!==actor)throw new Hold('unassigned')
+    // Only an explicit, permitted account check needs #9's newest evidence
+    // entry. Ordinary intake, brief and follow-up reads never request history.
+    const includeScope=account&&permission==='allowed'&&first?.latest==='allowed'
+    const [{revision,latest,state},confirmed,entry,final]=await Promise.all([
+      consent(session.db,includeScope),readDeal(session.db),readCase(session.db),
+      assigned(session,leadId,clientId,version,account),company(session.db),
     ])
     if(revision!==evidenceVersion)throw new Hold('stale')
     if(confirmed.error||entry.error)throw new Hold('unavailable')
@@ -193,15 +254,22 @@ async function inspect(target:CrmTarget|string,identify:typeof staffForLeads){
     if(!last||last.archived!==c.archived||last.mismatched!==c.mismatched||
       last.missing_evidence!==c.missing_evidence||last.linked_at!==c.linked_at||
       last.quoted!==c.quoted||last.agreed!==c.agreed||last.term_revision!==term||last.referral_check!==check||
-      final.phase!==after.phase||final.dueOn!==after.dueOn)throw new Hold('stale')
-    const intake={...restricted,status:'checked',permission,...after,evidenceVersion} as const
+      final.phase!==after.phase||final.dueOn!==after.dueOn||final.companyKey!==after.companyKey)throw new Hold('stale')
+    const intake={...restricted,status:'checked',permission,phase:after.phase,dueOn:after.dueOn,
+      leadVersion:version,evidenceVersion} as const
     if(permission!=='allowed')
       return {intake,projectPhase:null,referral:null,next:{action:null,reason:decisions[permission]}} as const
     // The follow-up date and private instruction are set together. Do not
     // request the instruction or infer a permission to contact the customer.
     const action=after.dueOn===null?nextLeadTask({phase:projectPhase,next_action:null}):'相談に記録した次の対応を確認'
     const referral=term===null?null:{revision:term,check}
-    return {intake,projectPhase,referral,next:{action,reason:null}} as const
+    const brief={intake,projectPhase,referral,next:{action,reason:null}} as const
+    if(!account)return brief
+    if(!first||!includeScope||!('brand_id' in deal.data)||!('brand_id' in confirmed.data)||
+      deal.data.brand_id!==confirmed.data.brand_id)throw new Hold('stale')
+    const brand=confirmed.data.brand_id
+    if(brand!==null&&typeof brand!=='string')throw new Hold('unavailable')
+    return {...brief,account:directory(first.state,state,contactId,brand)}
   }catch(error){
     return withheld(error instanceof Hold?error.reason:'unavailable')
   }

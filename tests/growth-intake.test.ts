@@ -17,7 +17,7 @@ import { paperCup, sales } from './fixtures/standard-cup'
 // entirely: only selected #9 reads, using the authenticated in-memory role.
 function transport(pg:PGlite){
   const calls:string[]=[],errors:unknown[]=[]
-  const controls={fail:'',noCount:false,afterGrowth:undefined as (()=>Promise<void>)|undefined}
+  const controls={fail:'',noCount:false,account:false,afterGrowth:undefined as (()=>Promise<void>)|undefined}
   const fetch:typeof globalThis.fetch=async(input,init)=>{
     try{
       const url=new URL(String(input)), params=url.searchParams
@@ -27,9 +27,18 @@ function transport(pg:PGlite){
       if(source.startsWith('rpc/')){
         assert.equal(init?.method,'POST')
         const p=JSON.parse(String(init.body))
+        if(source==='rpc/sales_lead_companies_v1'){
+          assert.ok(controls.account)
+          assert.equal(params.get('select'),'id')
+          const filter=params.get('id')!
+          assert.match(filter,/^eq\.[a-f0-9-]+$/)
+          const {rows}=await pg.query('select id from sales_lead_companies_v1($1) where id=$2',[p.p_name,filter.slice(3)])
+          return Response.json(rows[0]??null)
+        }
         const evidence=source==='rpc/phase1_lead_evidence'
         if(evidence){
-          assert.equal(p.p_before,1)
+          if(controls.account&&p.p_before===null)calls.push('directory')
+          else assert.equal(p.p_before,1)
           assert.equal(p.p_request_id,null)
         }else assert.equal(source,'rpc/phase1_lead_growth')
         const {rows}=await pg.query<{value:unknown}>(evidence?
@@ -44,6 +53,8 @@ function transport(pg:PGlite){
       const fields=params.get('select')!
       assert.match(fields,/^[a-z_,]+$/)
       assert.doesNotMatch(fields,/\b(request|note|next_action|title|contact_name|email|company_name)\b/)
+      assert.doesNotMatch(fields,/potential|acquisition|address|phone/)
+      if(!controls.account)assert.doesNotMatch(fields,/company_key|brand_id/)
       const bindings:string[]=[]
       const clauses:string[]=[]
       for(const [key,value] of params){
@@ -77,6 +88,7 @@ function transport(pg:PGlite){
 
 const restricted={canContact:false,canOrder:false}
 const held=(reason:string)=>({...restricted,status:'hold',permission:null,reason})
+const noAccount=(reason:string)=>({...restricted,status:'hold',next:null,reason})
 const noTask=(reason:string)=>({action:null,reason})
 const checked=(permission:string,evidenceVersion:number,leadVersion=3,dueOn:string|null=null)=>({
   ...restricted,status:'checked',permission,phase:'deal',dueOn,leadVersion,evidenceVersion,
@@ -98,6 +110,10 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
         assert.deepEqual(await read({...ids,lead,evidenceVersion:0}),checked('unknown',0))
         assert.deepEqual(await inbox.intake(ids.dealId),checked('unknown',0))
         assert.deepEqual(await inbox.next(ids.dealId),noTask('営業案内は保留'))
+        controls.account=true
+        assert.deepEqual(await inbox.accountTask(ids.dealId),noAccount('permission'))
+        assert.ok(!calls.includes('directory'))
+        controls.account=false
         assert.deepEqual(await read({...ids,lead,evidenceVersion:1}),held('stale'))
       })
       return crm.record(lead,revision,data)
@@ -109,12 +125,89 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
     async function variant(run:()=>Promise<void>){
       await pg.exec('begin')
       try{await run()}finally{
-        controls.fail='';controls.noCount=false;controls.afterGrowth=undefined
+        controls.fail='';controls.noCount=false;controls.account=false;controls.afterGrowth=undefined
         await pg.exec('rollback')
       }
     }
     const follow=(version:number,owner:string=sales.actorId)=>crm.save({action:'follow',lead_id:leadId,
       version:String(version),...nextFollow,owner_id:owner,note:'合成の対応・非公開'})
+
+    const accountTask=()=>inbox.accountTask(target.dealId)
+    const update=async(sql:string,values:string[])=>{
+      await pg.exec('reset role')
+      try{await pg.query(sql,values)}finally{await pg.exec('set role authenticated')}
+    }
+    await t.test('企業確認 | #9の営業本人と案件だけ。金額・住所・宛先・原稿を返さない',()=>variant(async()=>{
+      controls.account=true
+      calls.length=0
+      const ok={...restricted,status:'hold',companyNameMatched:true,contact:'matched'}
+      assert.deepEqual(await accountTask(),{...ok,brand:'unspecified',site:'unspecified',next:'法人番号を確認する'})
+      assert.equal(calls.filter(c=>c==='directory').length,1)
+      assert.equal(calls.filter(c=>c==='rpc/phase1_lead_growth').length,1)
+      assert.deepEqual(await crm.evidence(leadId,clientId),before)
+      const brand=id(731),other=id(732),site=id(734)
+      await update("insert into brands(id,client_id,name) values ($1,$3,'店舗A'),($2,$3,'店舗B')",[brand,other,clientId])
+      await update("insert into client_addresses values ($1,$2,'非公開の住所')",[site,clientId])
+      await crm.record(lead,1,{...evidence,brand_id:brand,address_id:site})
+      assert.deepEqual(await accountTask(),{...ok,brand:'evidenceOnly',site:'evidenceOnly',
+        next:'許諾に記録したブランドが今回の案件に当てはまるか確認する'})
+      const setBrand=(value:string)=>update('update deals set brand_id=$1 where id=$2',[value,target.dealId])
+      await setBrand(brand)
+      assert.deepEqual(await accountTask(),{...ok,brand:'matched',site:'evidenceOnly',
+        next:'許諾に記録した拠点が今回の届け先か確認する'})
+      controls.afterGrowth=()=>setBrand(other)
+      assert.deepEqual(await accountTask(),noAccount('stale'))
+      controls.afterGrowth=undefined
+      assert.deepEqual(await accountTask(),{...restricted,status:'hold',brand:'different',
+        next:'案件と許諾記録のブランドを照合する'})
+      await setBrand(brand)
+      controls.afterGrowth=()=>update("update client_addresses set label='差替え' where id=$1",[site])
+      assert.deepEqual(await accountTask(),noAccount('stale'))
+    }))
+    await t.test('企業確認 | 失権・本人変更・名寄せ不能・提供済み接続の障害で確認先を切り替えない',()=>variant(async()=>{
+      controls.account=true
+      const other=async()=>({actor:reviewer.actorId,db})
+      assert.deepEqual(await createCaseInbox(null,other).accountTask(target.dealId),noAccount('unassigned'))
+      let loggedIn=true
+      controls.afterGrowth=async()=>{loggedIn=false}
+      const expired=createCaseInbox(null,()=>loggedIn?signIn():other())
+      assert.deepEqual(await expired.accountTask(target.dealId),noAccount('unassigned'))
+      controls.afterGrowth=undefined
+      const count=calls.length
+      assert.deepEqual(await createCaseInbox({ownerDb:async()=>null},signIn).accountTask(target.dealId),
+        noAccount('unavailable'))
+      assert.equal(calls.length,count)
+      controls.fail='rpc/sales_lead_companies_v1'
+      assert.deepEqual(await accountTask(),noAccount('unavailable'))
+      controls.fail=''
+      controls.afterGrowth=()=>update("update clients set company_name='別組織' where id=$1",[clientId])
+      assert.deepEqual(await accountTask(),noAccount('mismatch'))
+    }))
+    await t.test('企業確認 | 参照中の停止・許諾更新・担当移管・失権で次の操作を出さない',async()=>{
+      for(const change of ['停止','同じ許可の新版','移管','役割変更'])await variant(async()=>{
+        controls.account=true
+        controls.afterGrowth=async()=>{
+          if(change==='移管')await follow(lead.version,reviewer.actorId)
+          else if(change==='役割変更')await update("update profiles set role='admin' where id=$1",[sales.actorId])
+          else await crm.record(lead,1,{...evidence,stopped:change==='停止'})
+        }
+        // A transfer increments the lead version and removes the old owner.
+        // Either simultaneous guard may fail first. Both must hide the task.
+        const result=await accountTask()
+        if(change==='移管'){
+          assert.ok('reason' in result&&(result.reason==='stale'||result.reason==='unassigned'))
+          assert.deepEqual(result,noAccount(result.reason))
+          controls.afterGrowth=undefined
+          assert.deepEqual(await accountTask(),noAccount('unassigned'))
+        }else assert.deepEqual(result,noAccount(change==='役割変更'?'unassigned':'stale'))
+        if(change==='停止'){
+          controls.afterGrowth=undefined
+          calls.length=0
+          assert.deepEqual(await accountTask(),noAccount('permission'))
+          assert.ok(!calls.includes('directory'))
+        }
+      })
+    })
 
     await t.test('同じ新規案件は現在の営業許可と段階だけを返す',async()=>{
       assert.deepEqual(await read(target),checked('allowed',1))
@@ -182,6 +275,10 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
         next:{action:'案件で次の工程を確認',reason:null}})
       assert.deepEqual(await inbox.next(target.dealId),{action:'案件で次の工程を確認',reason:null})
       assert.deepEqual(await inbox.next(other.deal_id),{action:'見積への回答を確認',reason:null})
+      controls.account=true
+      assert.deepEqual(await accountTask(),noAccount('mismatch'))
+      assert.deepEqual(await inbox.accountTask(other.deal_id),noAccount('mismatch'))
+      controls.account=false
       await pg.exec('reset role')
       await pg.query("insert into order_agreements(id,deal_id,status,agreed_at,seq) values($1,$2,'agreed',now(),1)",
         [id(828),target.dealId])

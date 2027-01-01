@@ -37,7 +37,7 @@ test('G02 | #9の担当相談で名簿と年間購買の申告額を照合。年
       assert.deepEqual(await inbox.draftTask(initial),
         {state:'hold',reason:'unavailable',action:null,next:null,canContact:false,canOrder:false})
       assert.deepEqual(await inbox.accountTask(target.requestId),blocked('mismatch'))
-      assert.deepEqual(await createCaseInbox(null,login).accountTask(initial),blocked('unavailable'))
+      assert.deepEqual(await createCaseInbox({ownerDb:async()=>null},login).accountTask(initial),blocked('unavailable'))
       assert.deepEqual(await createCaseInbox(access,async()=>null).accountTask(initial),blocked('unassigned'))
       assert.deepEqual(await createCaseInbox({ownerDb:async()=>db},
         async()=>({actor:reviewer.actorId,db:client})).accountTask(initial),blocked('mismatch'))

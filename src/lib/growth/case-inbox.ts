@@ -5,7 +5,7 @@ import { readCrmAccountTask } from './crm-account'
 import { readCrmReferral } from './crm-referral'
 import { assignedCaseDraft, createSalesDesk, hold, matchesIntake,
   type DeskServices, type DeskReceipt, type DeskStatus, type DeskView } from './desk'
-import { readSalesBrief, readSalesIntake, readSalesTask } from './intake'
+import { readSalesAccountTask, readSalesBrief, readSalesIntake, readSalesTask } from './intake'
 import { canonicalId } from './lead'
 import type { Review } from './review'
 
@@ -66,6 +66,8 @@ export function createCaseInbox(services:CaseDrafts|Pick<CaseDrafts,'ownerDb'>|n
   }
 
   async function accountTask(dealId:string){
+    // No fallback from a failed dedicated check to a less detailed result.
+    if(!services)return readSalesAccountTask(dealId,identify)
     const checked=await ownerRead(dealId,readCrmAccountTask)
     if(!('result' in checked))return checked
     const {result}=checked
