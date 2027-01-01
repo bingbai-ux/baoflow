@@ -250,10 +250,10 @@ async function runJourney(ctx,after){
   const initial=projection(first,buyer)
   await checkPayments(ctx,initial.signed.ref)
   await checkDeliveries(ctx,initial.signed.ref)
-  const db=new PGlite()
+  let db=new PGlite()
   after(()=>db.close())
   await prepareCase(db,buyer)
-  const saved=async()=>(await db.query('select draft from exercise_review')).rows
+  const saved=async()=>(await db.query('select draft,issued from exercise_review')).rows
   const current=async()=>{
     const identity=await active.auth.getUser()
     if(identity.error || identity.data.user?.id!==buyer.actorId)return null
@@ -304,19 +304,16 @@ async function runJourney(ctx,after){
   verify(absent.length===0,'no proof disclosed to another company')
   console.log('PASS HQ customer proof / latest client proof matched both reads. Prior production started. No upload or manufacture. Other company 0 rows.')
   const verifyOriginal=async()=>verify(same(first,await originals(ctx)),'prior order changed')
-  // The exercise's private receipt commits in PGlite. Recheck the separate
-  // authenticated projection before the isolated transaction commits. This is not cross-DB atomicity.
-  // The issuing host has no agreed storage yet. Keep only a synthetic
-  // confirmation in this process, separate from browser storage. Stage it
-  // with the matching save and expose it only after the transaction returns.
-  let pending,issued,issuer
+  // The private exercise receipt and draft share one transaction. The #9
+  // authenticated source is only read and rechecked, not part of that commit.
+  let issuer,interrupted=false
   let available=true,lookups=0,saves=0
   let joined=0,clockReads=0
   let connected=true,cancelAt=null
   const customer=()=>{
     if(cancelAt!==null && lookups===cancelAt){
       cancelAt=null
-      issued.status='cancelled'
+      interrupted=true
     }
     return active
   }
@@ -326,25 +323,25 @@ async function runJourney(ctx,after){
     const record=await originals(ctx)
     const {d,a,o,q,v,f}=record
     const {signed,shop}=projection(record,buyer)
-    const inCase=caseTransaction(db,{scope:owner,catalog:()=>[shop],factoryNow:()=>Date.now()})
-    let staged
-    const outcome=await inCase(async tx=>{
+    const inCase=caseTransaction(db,{scope:owner,catalog:()=>[shop],factoryNow:()=>Date.now(),issueWithDraft:true})
+    return inCase(async tx=>{
       joined++
       const result=await run({...tx,source:'synthetic',
         factoryNow:()=>{clockReads++;return tx.factoryNow()},
-        async save(draft){
-          verify(!staged && !issued && pending && draft.requestId===pending.requestId &&
-            draft.fingerprint===pending.fingerprint && draft.dealId===caseId,'one matching server confirmation')
-          await tx.save(draft)
-          staged={actorId:owner.actorId,clientId:owner.clientId,sourceId,dealId:caseId,status:'accepted',
-            requestId:pending.requestId,proof:pending.proof}
+        async save(draft,issued){
+          verify(saves===0 && draft.dealId===caseId && issued?.requestId===draft.requestId &&
+            issued.sourceId===dealId && issued.status==='accepted','one paired server confirmation')
+          await tx.save(draft,issued)
           saves++
         },
         readIssued:connected?async(scope,id,target)=>{
           verify(same(scope,buyer) && id===dealId && target===caseId,'server receipt assignment')
           lookups++
           if(!available)return null
-          return issued?{count:1,rows:[{...issued}]}:{count:0,rows:[]}
+          const found=await tx.readIssued(scope,id,target)
+          // Simulate an independent revocation signal before the second
+          // read. Persist the actual cancellation in its own transaction below.
+          return interrupted && found?{...found,rows:found.rows.map(row=>({...row,status:'cancelled'}))}:found
         }:undefined,
         records:{deal:d,agreement:a,offer:o,quote:q,variant:v,purchase:f},
         basis:async(scope,id)=>same(scope,buyer) && id===dealId?structuredClone(initial.basis):null,
@@ -358,17 +355,14 @@ async function runJourney(ctx,after){
       verify(last && same(last.deals,account.deals) && same(last.dates,account.dates),'last authenticated workspace')
       return result
     })
-    if(staged)issued=staged
-    return outcome
   }
   const session={after}
   const bind=(id=dealId)=>{
     const port=bindCustomerReorder(customer,id,transact)
     return {...port,async prepareRecovery(requestId,fingerprint){
       const proof=await port.prepareRecovery(requestId,fingerprint)
-      verify(proof && !pending && !issuer && id===dealId,'fresh server confirmation')
+      verify(proof && !issuer && id===dealId,'fresh server confirmation')
       issuer=port
-      pending={requestId,fingerprint,proof}
       return proof
     }}
   }
@@ -376,8 +370,8 @@ async function runJourney(ctx,after){
     // Same approved price and supplier line, but the signed cup requested a
     // different carton. Reject before consulting the current price or saving.
     const stopped=await bind().inspect()
-    verify(stopped.state==='blocked' && joined===1 && clockReads===0 && !saves && !pending &&
-      !issued && !(await saved()).length,'mismatched carton must stop at original records')
+    verify(stopped.state==='blocked' && joined===1 && clockReads===0 && !saves && !issuer &&
+      !(await saved()).length,'mismatched carton must stop at original records')
     await verifyOriginal()
     verify(!((await active.auth.signOut({scope:'local'})).error),'end original synthetic session')
     console.log('PASS HQ reorder stopped / requested 100 per carton, supplier and order 20. One assigned original, no cart or new receipt.')
@@ -421,8 +415,16 @@ async function runJourney(ctx,after){
   verify(held && held.requestId===before[0].draft.requestId && held.proof,'held selection')
   const {requestId,fingerprint,selection,proof}=held
   const inquiry={requestId,fingerprint,selection,proof}
+  const [{issued,draft}]=before
+  verify(same(issued,{actorId:buyer.actorId,clientId:buyer.clientId,sourceId:dealId,dealId:caseId,
+    status:'accepted',requestId,proof}),'independent server issue matches held selection')
   const leave=await active.auth.signOut({scope:'local'})
   verify(!leave.error && !await current(),'logout')
+  // Reload only the isolated case, without a process-level issue cache.
+  const image=await db.dumpDataDir('none')
+  await db.close()
+  db=new PGlite({loadDataDir:image})
+  verify(same(await saved(),before),'paired receipt and draft survive reopening')
   const other=await customerWorkspace(foreign)
   verify(other.companyId!==buyer.clientId && !other.deals.some(d=>d.id===dealId),'other company scope')
   await checkAccount(foreign,scope,false)
@@ -461,11 +463,16 @@ async function runJourney(ctx,after){
   // the customer's connection after first seeing an accepted receipt.
   const initialReads=lookups
   cancelAt=initialReads+1
-  verify(!await bind().recover(inquiry) && cancelAt===null && issued.status==='cancelled' &&
-    lookups===initialReads+2,'cancelled during the last customer check')
+  verify(!await bind().recover(inquiry) && cancelAt===null && interrupted &&
+    lookups===initialReads+2,'cancellation observed during the last customer check')
+  interrupted=false
+  const cancelled={...issued,status:'cancelled'}
+  const update=await db.query('update exercise_review set issued=$1 where request_id=$2 returning request_id',[cancelled,requestId])
+  verify(same(update.rows,[{request_id:requestId}]),'issuer cancellation recorded')
   verify(same(await lookup(),{state:'held'}) && !await bind().recover(inquiry) &&
     !await issuer.status(requestId),'cancellation holds all receipt routes')
-  verify(saves===1 && same(before,await saved()),'no retransmission or draft change after cancellation')
+  verify(saves===1 && same(await saved(),[{draft,issued:cancelled}]),'no retransmission or draft change after cancellation')
+  console.log('PASS HQ paired receipt / server issued with draft. PGlite reopened before fresh login. Cancellation persisted separately.')
   console.log('PASS HQ receipts / fresh login by original case. Missing issuer service and cancellation held all 3 routes. Cancellation during final customer read detected. Synthetic issuer, 1 save, 0 resends.')
   await verifyOriginal()
   verify(!((await active.auth.signOut({scope:'local'})).error),'end synthetic session')

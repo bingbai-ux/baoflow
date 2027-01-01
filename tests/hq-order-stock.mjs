@@ -30,39 +30,50 @@ export async function verifyOrderStock({staff,client,foreign,orderId,company,dea
   const {seq}=await read(staff.from('order_agreements').select('seq').eq('id',agreementId).eq('deal_id',dealId)
     .eq('status','agreed').single(),'current agreement')
   const ref={clientId:company,dealId,agreementId,seq}
-  const inbound=(q)=>staff.rpc('create_inbound_shipment_atomic',{
+  const inbound=(q,item_id)=>staff.rpc('create_inbound_shipment_atomic',{
     p_input:{purchase_order_id:orderId,deal_id:dealId,client_id:company,request_key:uuid(),
-      lines:[{item_name:'合成カップ',quantity_unit:'個',expected_quantity:q,expected_cartons:2}]},
+      lines:[{item_name:'合成カップ',quantity_unit:'個',item_id,expected_quantity:q,expected_cartons:q===20?1:2}]},
     p_shipment_no:'TEST-'+uuid()})
   // Direct plans already consume 60 approved units. A second allocation
   // to stock must fit the remaining 40, including concurrent receipts.
   const rejected=await inbound(41)
   check(rejected.error?.message==='Allocation exceeds QC approved cumulative quantity' && !rejected.data,'direct and stored units counted twice')
-  const {shipmentId}=await read(inbound(40),'book remainder')
-  const receipt=()=>read(staff.from('inbound_shipment_items')
-    .select('id,item_id,expected_quantity,quantity_unit,received_quantity').eq('shipment_id',shipmentId).single(),'receive line')
-  const line=await receipt()
-  check(line.expected_quantity===40 && line.quantity_unit==='個' && line.received_quantity===null,'expected receipt')
-  const posted=await read(staff.rpc('receive_inbound_shipment_atomic',{p_shipment_id:shipmentId,
-    p_received:[{line_id:line.id,quantity_unit:'個',received_quantity:40,received_cartons:2}]}),'book inbound')
-  const {item_id:item}=await receipt()
-  check(posted.success && item,'posted receipt')
+  const selected=(actor=staff,order=orderId,asOf=today,from)=>readOrderStockByPurchase(actor,dealId,order,asOf,from)
+  const held=result=>check(same(result,{state:'held'}),'unverified or changed evidence')
+  // #9 may book the second consignment against an item created by the
+  // first receipt. Neither a missing plan nor a booked plan is an arrival.
+  async function receive(itemId){
+    const {shipmentId}=await read(inbound(20,itemId),'book consignment')
+    const receipt=()=>read(staff.from('inbound_shipment_items')
+      .select('id,item_id,expected_quantity,quantity_unit,received_quantity').eq('shipment_id',shipmentId).single(),'receive line')
+    const line=await receipt()
+    check(line.expected_quantity===20 && line.quantity_unit==='個' && line.received_quantity===null &&
+      line.item_id===(itemId??null),'planned receipt')
+    held(await selected())
+    const post=()=>read(staff.rpc('receive_inbound_shipment_atomic',{p_shipment_id:shipmentId,
+      p_received:[{line_id:line.id,quantity_unit:'個',received_quantity:20,received_cartons:1}]}),'book inbound')
+    check((await post()).success && (await post()).success,'idempotent inbound confirmation')
+    const arrived=await receipt()
+    check(arrived.item_id && arrived.received_quantity===20,'posted receipt')
+    return arrived.item_id
+  }
+  const item=await receive()
+  held(await selected())
+  check(await receive(item)===item,'both receipts use the dedicated item')
   const snapshot=async()=>stockVersion(await read(staff.from('inventory_items').select(
     'id,client_id,deal_id,unit,quantity_on_hand,cartons_on_hand,updated_at').eq('id',item).single(),'stock version'))
   const opened=await snapshot()
   const view=(version=opened,actor=staff,source=ref)=>readOrderStock(actor,source,today,version)
-  const selected=(actor=staff,order=orderId,asOf=today,from)=>readOrderStockByPurchase(actor,dealId,order,asOf,from)
   const paired=async (version=opened,asOf=today,from)=>{
     const direct=await readOrderStock(staff,ref,asOf,version,from)
     const result=await selected(staff,orderId,asOf,from)
     check(direct.state==='read' && same(direct,result),'purchase selection agrees with explicit inventory version')
     return result
   }
-  const held=result=>check(same(result,{state:'held'}),'unverified or changed evidence')
   const expected=(reserved,shipped=false)=>({state:'read',unit:'個',ordered:100,
     direct:{planned:60,accepted:60,openDefects:0,resolvedDefects:1,planCount:3,receivedCount:3},
     stock:{received:40,outbound:shipped?10:0,onHand:shipped?30:40,reserved,available:(shipped?30:40)-reserved,
-      consumed:null,counted:null,cartons:shipped?null:2,movementCount:shipped?2:1}})
+      consumed:null,counted:null,cartons:shipped?null:2,movementCount:shipped?3:2}})
   check(same(await paired(),expected(0)),'current stock and reinspected unit')
   held(await selected(foreign))
   held(await selected(client))
@@ -106,6 +117,7 @@ export async function verifyOrderStock({staff,client,foreign,orderId,company,dea
     await dispatch(next,today,plus(today,-1),null,0)
   }
   held(await view())
+  console.log('PASS HQ two receipts / pending and partial held, twice 20 posted once each to the same item')
   console.log('PASS HQ stock by purchase / assigned deal and PO matched versioned stock; wrong PO, foreign and customer held')
   console.log('PASS HQ dispatch / 0 held-as-shipped, 10 posted once after close, earlier count unknown. Physical count, usage and reorder quantity unknown.')
   console.log('PASS HQ split stock / 100 ordered, direct 60 including 1 reinspected, warehouse 40, held 10, outbound 10 once, 30 left. No consumption, no actual count.')
