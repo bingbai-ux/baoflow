@@ -9,7 +9,7 @@ import { createCaseCreativeHandoff } from '../../src/lib/growth/creative-handoff
 import { createCreativeLibrary, type CreativeLibraryRecords } from '../../src/lib/growth/creative-library'
 import { connectCreativeService, type AssignedCreative } from '../../src/lib/growth/creative-owner'
 import { creativeTicket } from '../../src/lib/growth/creative-receipt'
-import { caseRecheck, createIssuedReviewSource } from '../../src/lib/growth/creative-recheck'
+import { connectCaseRecheck } from '../../src/lib/growth/creative-recheck'
 import type { RecoveryRoster } from '../../src/lib/growth/creative-recovery'
 import { checkCreativeCommit, type CreativeSession } from '../../src/lib/growth/creative-transaction'
 import { assignedCrmTarget } from '../../src/lib/growth/crm-account'
@@ -62,6 +62,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
     reviewerId:reviewer.actorId,directorId:director.actorId,attempt:1} as const
   const task=new AbortController()
   let switched=false,loseLookup=false,loseFinish=false,discarded=0
+  let holdCommit=false,holdWrites=0
   let transfer:AbortController|undefined
   function connection(identify:Identify,expected:StaffScope,edition=initial,assets?:AssignedCreative['assets'],
     crm?:Pick<ExerciseDB,'query'>){
@@ -112,6 +113,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         }
         const result=await db.query<T>(sql,args)
         if(sql.includes('bao_jobs.finish('))finished=true
+        if(holdCommit&&sql.includes('bao_jobs.write_creative('))holdWrites++
         return result
       },
       async exec(command){
@@ -120,6 +122,10 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         active=command==='begin isolation level read committed'
         committed=command==='commit'
         if(active){observed.clear();transaction=undefined}
+        if(command==='commit'&&holdCommit&&holdWrites){
+          holdCommit=false
+          throw Error('模擬保留の応答喪失')
+        }
         if(command==='commit'&&loseLookup){
           loseLookup=false
           throw Error('照会の応答喪失')
@@ -189,14 +195,9 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
     if(!revise||edition===initial||expected.actorId!==reviewer.actorId)return worker
     const issuer=host.quota&&appointment?
       appointment.bind({dealId,invalidated,service:{...host,quota:host.quota}}):null
-    const source=createIssuedReviewSource(async(login,selected)=>
+    const commands=connectCaseRecheck(dealId,reviewer.actorId,async(login,selected)=>
       login.actor===reviewer.actorId&&selected===dealId?{session,read:()=>issuer}:null,identify)
-    const route=caseRecheck(dealId,reviewer.actorId,source,identify)
-    const desk:typeof worker.desk={...worker.desk,
-      recheck(selected){assert.equal(selected,dealId);return route.lookup()},
-      decideRevision(selected,...args){assert.equal(selected,dealId);return route.submit(...args)},
-    }
-    return {...worker,desk}
+    return {...worker,desk:{...worker.desk,...commands}}
   }
 
   const writer=()=>connection(writerLogin,sales)
@@ -240,7 +241,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
     // The caller completes the ordinary #9 follow-up, signs in again and
     // admits its own next sales request. Do not edit an old scope in place.
     return {requestId,async resume(next:DraftAssignment,operator:Identify,admin:Identify,manager:Identify,
-      docsDb:ExerciseDB,exercise?:(id:string,desk:()=>ReturnType<typeof connectCreativeService>['desk'])=>Promise<'held'|'adopted'>){
+      docsDb:ExerciseDB,exercise?:'held'|((id:string,desk:()=>ReturnType<typeof connectCreativeService>['desk'])=>Promise<'held'|'adopted'>)){
       assert.ok(docsDb&&docsDb!==db)
       const current=await assignedCrmTarget(db,sales.actorId,dealId)
       assert.deepEqual(current,{...target,lead:{...lead,version:lead.version+1}})
@@ -281,11 +282,22 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       const opened=await review().recheck(dealId)
       assert.ok(opened.state==='review'&&opened.text===pending.text&&opened.previous===pending.correction.note)
       await appointment.verify(review,opened)
-      const outcome=exercise?await exercise(dealId,review):'adopted'
-      if(!exercise)assert.deepEqual(await review().decideRevision(dealId,opened.stamp,opened.version,accepted),
+      const outcome=typeof exercise==='function'?await exercise(dealId,review):exercise??'adopted'
+      if(exercise==='held'){
+        const reason={...accepted,decision:'hold' as const,note:'商品の表示条件を確かめてから再度確認します。',
+          checks:{...accepted.checks,terms:false}}
+        assert.deepEqual(await review().recheck(randomUUID()),{state:'blocked'})
+        holdCommit=true
+        assert.deepEqual(await review().decideRevision(dealId,opened.stamp,opened.version,reason),{state:'unknown'})
+        assert.deepEqual([holdCommit,holdWrites,discarded],[false,1,2])
+        // No second write. The first action after losing the response is a
+        // new authenticated read, with both expense originals pinned again.
+        assert.deepEqual(await review().recheck(dealId),{state:'held',stamp:opened.stamp})
+        assert.deepEqual(await review().decideRevision(dealId,opened.stamp,opened.version,accepted),{state:'blocked'})
+      }else if(!exercise)assert.deepEqual(await review().decideRevision(dealId,opened.stamp,opened.version,accepted),
         {state:'adopted',stamp:opened.stamp})
       assert.ok(outcome==='held'||outcome==='adopted')
-      await appointment.saved(review,opened.stamp,outcome)
+      await appointment.saved(review,opened.stamp,outcome,exercise!=='held')
       for(const desk of [write().desk,review(),connection(manager,director,updated).desk]){
         const view=await desk.open(dealId)
         assert.ok(view.state===outcome&&view.history&&view.adoptedRevision===(outcome==='held'?null:current.lead.version)&&

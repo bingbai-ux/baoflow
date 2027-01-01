@@ -55,3 +55,20 @@ export function caseRecheck(dealId:string,actor:string,source:ReviewSource,ident
     },
   }
 }
+
+// Plug the two review operations into the existing case service together.
+// Both use the same independent appointment and the same source resolver.
+// Never fall back to the worker's general desk on a transfer or a missing
+// issuer. The operator and the selected case are fixed by the server.
+export function connectCaseRecheck(dealId:string,reviewer:string,resolve:ResolveReview,
+  identify=staffForLeads):CaseReviewDesk{
+  const route=caseRecheck(dealId,reviewer,createIssuedReviewSource(resolve,identify),identify)
+  return {
+    async recheck(selected){
+      return arguments.length===1&&selected===dealId?route.lookup():blocked
+    },
+    async decideRevision(selected,stamp,version,decision){
+      return arguments.length===4&&selected===dealId?route.submit(stamp,version,decision):blocked
+    },
+  }
+}

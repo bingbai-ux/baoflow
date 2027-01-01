@@ -12,7 +12,8 @@ import { mock } from 'node:test'
 
 const evidenceOnly=process.argv.length===3&&process.argv[2]==='--sales-evidence'
 const recoveryOnly=process.argv.length===3&&process.argv[2]==='--sales-recovery'
-const creativeRevision=process.argv.length===3&&process.argv[2]==='--creative-revision'
+const creativeHold=process.argv.length===3&&process.argv[2]==='--creative-hold'
+const creativeRevision=creativeHold||process.argv.length===3&&process.argv[2]==='--creative-revision'
 const salesAssigned=process.argv.length===3&&process.argv[2]==='--sales-assigned'
 const assignedOnly=recoveryOnly||creativeRevision||salesAssigned
 const workflowOnly=assignedOnly||(process.argv.length===3&&process.argv[2]==='--sales-workflow')
@@ -1387,8 +1388,8 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
     assert.deepEqual(await readContact(reentry),contact)
     step='case / signed-in sales owner reads the accepted receipt and exact outgoing email, no delivery or reply'
     const {withAcceptedCommunication}=require('./fixtures/growth-communication-pg.ts')
-    await withAcceptedCommunication(left,expectedKey,communication,async(read,withdraw,issued)=>{
-      const consult=createAssignedSalesCase((staff,selected)=>resolveSales(staff,selected,left,read),reentry.identify)
+    await withAcceptedCommunication(left,expectedKey,communication,async(source,withdraw,issued)=>{
+      const consult=createAssignedSalesCase((staff,selected)=>resolveSales(staff,selected,left,source()),reentry.identify)
       const observed=await consult({action:'communication',dealId})
       assert.deepEqual(observed,{state:'hold',next:'再送せず受付・到達と相手の記録を確認',
         history:{link:null,submission:'accepted',arrival:null,reply:null,manual:null},
@@ -1526,7 +1527,8 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
     const owner=createSalesWorkflow(next.runtime,fresh.identify)
     assert.deepEqual(await owner.request(dealId),admission)
     assert.deepEqual(await owner.lookup(dealId),admission)
-    step='case / revised adoption, assigned order and unverified attribution in rollback-only fixture'
+    step=creativeHold?'case / held revision after lost response with a fresh reviewer read':
+      'case / revised adoption, assigned order and unverified attribution in rollback-only fixture'
     const admin=await signInReviewer(),manager=await signInDirector()
     // Keep the rollback-only agreement, work and manager's invoice reads
     // on one backend. The private draft reader sees only committed jobs.
@@ -1537,7 +1539,7 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
       assert.ok(Number.isSafeInteger(id)&&id>0&&rows.length===1&&rows[0].id!==id)
       await documents.sql(`set request.jwt.claim.sub='${sales.actorId}'`)
       const docsDb=exerciseConnection(documents.sql)
-      revisedId=await returned.resume(proposed,fresh.identify,admin.identify,manager.identify,docsDb)
+      revisedId=await returned.resume(proposed,fresh.identify,admin.identify,manager.identify,docsDb,creativeHold?'held':undefined)
       assert.ok(revisedId&&revisedId!==creativeId)
     }finally{
       await documents.close()
@@ -2068,6 +2070,7 @@ console.log('PASS CRM desk: 3 real commits followed by synthetic late acknowledg
 if(!evidenceOnly){
 await isolated((project,seller,admin,manager)=>crmWithdrawal(project,'workflow',seller,admin,manager),'both')
 console.log(recoveryOnly?'PASS assigned recovery / two backends, one consultation and one expired attempt. Stop and transfer closed old grants. Explicit referral pending after new login. No generation or reservation.':
+  creativeHold?'PASS creative hold / original and revision, two expense records. One hold after lost acknowledgement. No adoption, publication or contact.':
   creativeRevision?'PASS creative revision / one CRM follow, next sales receipt queued only, revised copy independently adopted. Synthetic sale matched, actual cost and attribution unconfirmed, staged agreement rolled back. No publication or contact.':
   assignedOnly?'PASS assigned workflow / #9 independent assignment, #11 isolated sales and creative tickets, three logins, independent adoption after reply loss. CRM follow and new login. Synthetic evidence only.':
   'PASS case workflow / logged-in consultation, admission, shared claim, review, re-login, sales handoff, next action and stop. No live AI or contact.')

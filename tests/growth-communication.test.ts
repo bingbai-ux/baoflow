@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { bindCommunicationRecords,bindIssuedCommunication,createCommunicationInbox, type CommunicationGuard, type CommunicationIssuers, type CommunicationReader, type CommunicationSources } from '../src/lib/growth/communication'
 import { createSalesCase } from '../src/lib/growth/sales-case'
-import { connectAssignedSales, createAssignedSalesCase } from '../src/lib/growth/sales-owner'
+import { bindIssuedSales, connectAssignedSales, createAssignedSalesCase, type AssignedSales } from '../src/lib/growth/sales-owner'
 import type { staffForLeads } from '../src/lib/leads/repository'
 import { id, mockPlanner, pilot, reviewer } from './fixtures/growth'
 import { lead, sales } from './fixtures/standard-cup'
@@ -337,6 +337,46 @@ test('連絡原本 | 発行元不明は受付まで。原受付・配信番号�
   s.permission='allowed'
   revoked.abort()
   assert.deepEqual(await check(),denied)
+})
+
+test('営業受付 | 担当の発行元を直接接続。受付だけでは到達・返信は保留、停止・任命失効後は非開示',async()=>{
+  const {reader,s,ownerDb,identify}=exercise()
+  const assigned=new AbortController()
+  const assignment={ownerId:actorId,reviewerId:reviewer.actorId,target,requestId:key.draftId}
+  const forbidden=async():Promise<never>=>assert.fail('受付の照会だけ')
+  const source:AssignedSales={
+    ownerId:actorId,dealId,db:{...ownerDb,transaction:run=>run(ownerDb)},current:()=>assigned.signal,
+    policy:pilot,planner:mockPlanner,evidence:forbidden,budget:forbidden,expense:forbidden,delivery:null,
+    communication:{attribution:reader.original},
+  }
+  const {runtime}=connectAssignedSales(bindIssuedSales(assignment,()=>source))
+  const original=runtime.communication!
+  // Only the registered handoff is synthetic. Read attribution through the
+  // assigned owner's runtime and constrain the lookup to the intake edition.
+  const inbox=(login:typeof identify)=>createCommunicationInbox({...reader,original},login)
+  const desk=createSalesCase(async()=>({runtime,follow:null,
+    communication:(login,edition)=>inbox(login).review(dealId,edition)}),identify)
+  const read=()=>desk({action:'communication',dealId})
+  s.submission='accepted'
+  s.evidence={...s.evidence,attempt}
+  assert.equal(await original({...key,actorId:reviewer.actorId}),null)
+  assert.equal(s.reads,0)
+  assert.deepEqual(await read(),{...denied,next:'再送せず受付・到達と相手の記録を確認',
+    history:{...empty,submission:'accepted'}})
+  assert.equal(s.reads,2)
+  s.permission='stopped'
+  assert.deepEqual(await read(),{state:'hold',action:null})
+  assert.equal(s.reads,2)
+  s.permission='allowed'
+  const saved=await reader.salesResult(dealId)
+  assert.ok(saved.state==='recorded')
+  const guards:CommunicationGuard[]=[]
+  await inbox(identify).guidance(dealId,saved,guard=>guards.push(guard))
+  assert.equal(guards[0].current(),true)
+  assigned.abort()
+  assert.equal(guards[0].current(),false)
+  assert.deepEqual(await read(),denied)
+  assert.equal(s.reads,4)
 })
 
 test('G04/K06 | 発行元が未登録なら担当本人の受付と送信記録を照合。権限・版・登録の変更時は非開示',async()=>{

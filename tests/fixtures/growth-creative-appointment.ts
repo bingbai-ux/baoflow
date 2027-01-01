@@ -93,9 +93,10 @@ export function reviewAppointment({dealId,campaignId,reviewerId,ownerId,director
       assert.deepEqual(await review().recheck(dealId),original)
       assert.equal(committed,0)
     },
-    async saved(review:Read,stamp:string,outcome:string){
+    async saved(review:Read,stamp:string,outcome:string,acknowledged=true){
+      const acknowledgements=acknowledged?1:0
       assert.deepEqual(await review().recheck(dealId),{state:outcome,stamp})
-      assert.equal(committed,1)
+      assert.equal(committed,acknowledgements)
       for(const mode of ['transfer','rights','initial-revoked','initial-revision']){
         probe=mode
         observed=false
@@ -105,7 +106,7 @@ export function reviewAppointment({dealId,campaignId,reviewerId,ownerId,director
         }finally{probe=''}
       }
       assert.deepEqual(await review().recheck(dealId),{state:outcome,stamp})
-      assert.equal(committed,1)
+      assert.equal(committed,acknowledgements)
       console.log('PASS review appointment / one decision. Transfer or withdrawn permission hides the old decision.')
     },
   }

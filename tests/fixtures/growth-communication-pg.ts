@@ -2,14 +2,14 @@
 // and neither an address nor a notification is created.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { bindIssuedCommunication, type CommunicationReader, type CommunicationSources } from '../../src/lib/growth/communication'
+import type { CommunicationIssuers, CommunicationReader, CommunicationSources } from '../../src/lib/growth/communication'
 import type { ExerciseDB } from './growth-archive'
 
 type Original=CommunicationReader['original']
 type Attempt=NonNullable<Awaited<ReturnType<CommunicationSources['attribution']>>>['attempt']
 
 export async function withAcceptedCommunication(db:ExerciseDB,key:Parameters<Original>[0],original:Original,
-  verify:(read:Original,withdraw:()=>void,issued:{arrive():void;link():void;revokeMatch():void})=>Promise<void>){
+  verify:(source:()=>CommunicationIssuers|Pick<CommunicationIssuers,'attribution'>,withdraw:()=>void,issued:{arrive():void;link():void;revokeMatch():void})=>Promise<void>){
   const {actorId,target:{dealId,lead},receivedAt}=key
   const receipt=randomUUID(),message=randomUUID()
   const incoming=randomUUID(),mailId=randomUUID(),emailId=randomUUID()
@@ -65,15 +65,16 @@ export async function withAcceptedCommunication(db:ExerciseDB,key:Parameters<Ori
     }
     // First consult with no registered issuers. Only the explicit arrival
     // step connects the separate synthetic result and reply readers.
-    let read=bindIssuedCommunication({attribution}),linked=false
-    const registered=bindIssuedCommunication({
+    let arrived=false,linked=false
+    const registered:CommunicationIssuers={
       attribution,
       async dispatch(selected){assert.deepEqual(selected,key);return dispatch},
       async outcome(id){assert.equal(id,providerId);return outcome},
       async match(selected){assert.deepEqual(selected,key);return linked?match:null},
-    })
-    await verify(request=>read(request),()=>stop.abort(),{
-      arrive(){read=registered},link(){linked=true},revokeMatch(){reply.abort()},
+    }
+    const receipt={attribution}
+    await verify(()=>arrived?registered:receipt,()=>stop.abort(),{
+      arrive(){arrived=true},link(){linked=true},revokeMatch(){reply.abort()},
     })
   }finally{
     stop.abort()

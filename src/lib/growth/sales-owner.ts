@@ -2,7 +2,7 @@
 // the sales operator can enqueue. Never grant a browser access to these calls.
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
-import type { CommunicationEdition, CommunicationReader } from './communication'
+import { bindIssuedCommunication, type CommunicationEdition, type CommunicationReader } from './communication'
 import { CrmReadError } from './crm'
 import { transactionPins, type Transaction } from './crm-save'
 import { draftJob, draftReceipt, requireActive, type DraftAssignment, type DraftRegistry } from './job-store'
@@ -33,11 +33,25 @@ export type AssignedSales=Pick<SalesHost,'evidence'|'planner'|'brandLibrary'|'po
   delivery:((tx:Transaction,scope:Delivery,jobId:string)=>Promise<Concession|null>)|null
   // The follow-up concession above is not a record of dispatch. Only an
   // independent, current attribution can link the handed draft to #9.
-  communication?:CommunicationReader['original']
+  communication?:CommunicationReader['original']|Parameters<typeof bindIssuedCommunication>[0]
 }
 const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
 function check(value:unknown):asserts value{
   if(!value)throw new CrmReadError('unavailable')
+}
+
+// Capture the registration once for both reads. A removed or replaced
+// issuer must never reopen this assignment as a receipt-only consultation.
+function communicationReader(source:AssignedSales):CommunicationReader['original']|undefined{
+  const {communication,ownerId,dealId}=source
+  if(communication===undefined)return undefined
+  const read=typeof communication==='function'?communication:bindIssuedCommunication(communication)
+  const current=()=>source.communication===communication&&source.ownerId===ownerId&&source.dealId===dealId
+  return async key=>{
+    if(!current()||key.actorId!==ownerId||key.target.dealId!==dealId)return null
+    const record=await read.call(source,key)
+    return current()?record:null
+  }
 }
 
 // Called only after authenticating the independent administrator. The DB pins
@@ -61,8 +75,8 @@ export function bindIssuedSales(original:DraftAssignment,read:()=>AssignedSales|
   draftJob(assignment)
   const source=read()
   check(source&&source.ownerId===assignment.ownerId&&source.dealId===assignment.target.dealId)
-  const {db,ownerId,dealId,current,budget,expense,recovery,evidence,policy,planner,
-    brandLibrary,delivery,communication}=source
+  const {db,ownerId,dealId,current,budget,expense,recovery,evidence,policy,planner,brandLibrary,delivery}=source
+  const communication=communicationReader(source)
   const owners=()=>[source.current,source.budget,source.expense,source.recovery,source.evidence,
     source.delivery,source.communication,source.brandLibrary,db.query,db.transaction,planner.generate,
     'companyEvidence' in source,source.companyEvidence,source.companyEvidence?.declaration,source.companyEvidence?.company]
@@ -184,9 +198,9 @@ export function bindIssuedSales(original:DraftAssignment,read:()=>AssignedSales|
     communication:communication?async key=>{
       active()
       check(key.actorId===ownerId&&key.draftId===assignment.requestId&&same(key.target,assignment.target))
-      const value=await communication.call(source,key)
+      const value=await communication(key)
       active()
-      return value
+      return value&&{...value,invalidated:AbortSignal.any([revoked,value.invalidated])}
     }:undefined,
   }
 }
@@ -380,9 +394,8 @@ export function connectAssignedSales(source:AssignedSales){
       return result.gate
     },
   }
-  const original=source.communication
-  if(original)runtime.communication=key=>key.actorId===ownerId&&key.target.dealId===dealId&&
-    source.communication===original?original.call(source,key):Promise.resolve(null)
+  const original=communicationReader(source)
+  if(original)runtime.communication=original
   // A new workflow per read keeps the archive and the session scoped to
   // this owner. No receipt, recipient or delivery decision from the caller.
   function communication(identify=staffForLeads,expected?:CommunicationEdition){
