@@ -2,7 +2,8 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import type { OrderRef } from '../contracts/operations'
 import { readPages } from '../supabase/read-pages'
 import { amount, check, id, isoDay, stableSnapshot } from './check'
-import { readReceiptScope, readInvoicePackets } from './factory-receipts'
+import { formatUsdUnits, usdUnits } from '../factory-workflow/types'
+import { readReceiptScope, readInvoicePackets, beginReceiptCheck } from './factory-receipts'
 
 // Assigned staff, read only. The existing staff summary sees refunds across
 // authors. A staff member's own request history cannot certify the refund total.
@@ -28,6 +29,11 @@ async function invoice(db:SupabaseClient,ref:OrderRef,scope:Scope){
     // Includes the approval decision. Do not load that response again.
     db.rpc('staff_client_finance_summary',{p_deal_id:ref.dealId}),
   ])
+  return amounts({...doc,totalJpy:scope.totalJpy},summary)
+}
+
+type ApprovedInvoice=Awaited<ReturnType<typeof beginReceiptCheck>>['invoice']
+function amounts(doc:ApprovedInvoice,summary:{error:unknown;data:unknown}){
   check(!summary.error && Array.isArray(summary.data),reason)
   const active=(summary.data as Summary[]).filter(p=>p.status==='active' &&
     (p.document_type==='invoice' || p.document_type==='quotation'))
@@ -37,8 +43,8 @@ async function invoice(db:SupabaseClient,ref:OrderRef,scope:Scope){
     bill?.packet_id===doc.id && bill.current_price===true,reason)
   const totals=bill.payment_totals
   const grossJpy=yen(totals.gross_jpy),refundJpy=yen(totals.refund_jpy),netJpy=yen(totals.net_jpy)
-  check(grossJpy-refundJpy===netJpy && netJpy<=scope.totalJpy,reason)
-  return {quoteId:doc.approvalId,invoiceId:doc.id,lines:doc.lines,totalJpy:scope.totalJpy,grossJpy,refundJpy,netJpy}
+  check(grossJpy-refundJpy===netJpy && netJpy<=doc.totalJpy,reason)
+  return {quoteId:doc.approvalId,invoiceId:doc.id,lines:doc.lines,totalJpy:doc.totalJpy,grossJpy,refundJpy,netJpy}
 }
 
 async function records(db:SupabaseClient,packet:string){
@@ -55,6 +61,8 @@ async function records(db:SupabaseClient,packet:string){
 }
 
 function reconcile(bill:Awaited<ReturnType<typeof invoice>>,data:Awaited<ReturnType<typeof records>>,today:string){
+  for(const rows of [data.receipts,data.reports])
+    check(new Set(rows.map(r=>r.id)).size===rows.length,reason)
   const byReport=new Map<string,Receipt[]>()
   let gross=0
   for(const r of data.receipts){
@@ -98,4 +106,50 @@ export async function readCustomerReceipts(db:SupabaseClient,reference:OrderRef,
       !same(first,await readReceiptScope(db,ref)) || !same(ref,reference))return held()
     return result
   }catch{return held()}
+}
+
+function completeTotal(values:(string|null)[]){
+  if(!values.length || values.some(v=>v===null))return null
+  return formatUsdUnits(values.reduce((n,v)=>n+usdUnits(v!),BigInt(0)))
+}
+
+// The staff member opens one case. Both payment streams must still refer to
+// the same accepted revision. Reuse its assignment and packet reads instead
+// of performing a complete lookup independently for each currency.
+export async function readCaseReceipts(db:SupabaseClient,dealId:string,today:string){
+  try{
+    const joined=await beginReceiptCheck(db,dealId,today)
+    const current=async()=>{
+      const [summary,entries]=await Promise.all([
+        db.rpc('staff_client_finance_summary',{p_deal_id:dealId}),
+        records(db,joined.invoice.id),
+      ])
+      return {bill:amounts(joined.invoice,summary),entries}
+    }
+    const first=await current()
+    const customer=reconcile(first.bill,first.entries,today)
+    check(same(first,await current()),reason)
+    const orders=await joined.finish()
+    const reports=orders.flatMap(o=>o.reports)
+    const unconfirmed=reports.filter(r=>!r.receipts.length ||
+      r.receipts.reduce((n,p)=>n+usdUnits(p.amountUsd),BigInt(0))<usdUnits(r.amountUsd))
+    return {
+      state:'read',
+      customer:{
+        currency:customer.currency,invoiceJpy:customer.invoiceJpy,receivedJpy:customer.receivedJpy,
+        refundedJpy:customer.recordedRefundJpy,netJpy:customer.netReceivedJpy,
+        differenceJpy:customer.invoiceDifferenceJpy,pendingReports:customer.reports.filter(r=>r.status==='pending').length,
+      },
+      supplier:{
+        currency:'USD',orders:orders.length,unreportedOrders:orders.filter(o=>!o.reports.length).length,
+        reportedUsd:completeTotal(orders.map(o=>o.reportedUsd)),
+        receivedUsd:completeTotal(orders.map(o=>o.receivedUsd)),unconfirmedReports:unconfirmed.length,
+      },
+      // Source records show the counterparty's observations only. There is
+      // no bank posting, FX rate, freight invoice or independently closed book.
+      bankDebitJpy:null,peakAdvanceJpy:null,canPay:false,
+    } as const
+  }catch{
+    return {state:'held',reason:'担当・合意版と顧客および工場の入出金記録を確認してください',canPay:false} as const
+  }
 }

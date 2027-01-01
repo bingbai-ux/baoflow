@@ -19,23 +19,26 @@ const evidence = '工場発注、条件、送金報告と受取記録を確認�
 
 // Server only. Use the same signed-in #9 client for every read, with RLS in place.
 // The unique live agreement is selected by deal, never by a caller's invoice ID alone.
-export async function readReceiptScope(db:SupabaseClient, ref:OrderRef) {
-  check(id(ref?.dealId) && id(ref.clientId) && id(ref.agreementId) && amount(ref.seq,1),approval)
+async function assignedAgreement(db:SupabaseClient,dealId:string,selected:OrderRef|null){
+  check(id(dealId) && (selected===null || (selected.dealId===dealId && id(selected.clientId) &&
+    id(selected.agreementId) && amount(selected.seq,1))),approval)
   const auth=await db.auth.getUser()
   const actorId=auth.data.user?.id
   check(!auth.error && id(actorId),access)
   const profile=await db.from('profiles').select('id,role').eq('id',actorId).single()
   const role:unknown=profile.data?.role
   check(!profile.error && profile.data?.id===actorId && (role==='sales' || role==='admin'),access)
-  const deal=await db.from('deals').select('id,client_id,sales_user_id,archived_at').eq('id',ref.dealId).single()
-  check(!deal.error && deal.data?.id===ref.dealId && deal.data.client_id===ref.clientId &&
+  const deal=await db.from('deals').select('id,client_id,sales_user_id,archived_at').eq('id',dealId).single()
+  check(!deal.error && deal.data?.id===dealId && id(deal.data.client_id) &&
+    (!selected || deal.data.client_id===selected.clientId) &&
     deal.data.sales_user_id===actorId && deal.data.archived_at===null,access)
   const {data:a,error}=await db.from('order_agreements').select(
     'id,deal_id,seq,status,revision:snapshot->>revision,issuer:snapshot->issuer->>id,settlement:snapshot->>settlement,'+
     'lines:snapshot->lines,subtotal:snapshot->subtotal_jpy,tax:snapshot->tax_jpy,rate:snapshot->tax_rate,'+
     'total:snapshot->total_jpy,terms:snapshot->payment_conditions'
-  ).eq('deal_id',ref.dealId).eq('status','agreed').single<Signed>()
-  check(!error && a?.id===ref.agreementId && a.deal_id===ref.dealId && a.seq===ref.seq &&
+  ).eq('deal_id',dealId).eq('status','agreed').single<Signed>()
+  check(!error && a && id(a.id) && a.deal_id===dealId && amount(a.seq,1) &&
+    (!selected || (a.id===selected.agreementId && a.seq===selected.seq)) &&
     a.status==='agreed' && a.settlement==='portal' && id(a.revision) && id(a.issuer) &&
     Array.isArray(a.lines) && a.lines.length && amount(a.subtotal,1) && amount(a.total,1) &&
     taxOnSubtotal(a.subtotal,a.rate)===a.tax && a.subtotal+a.tax===a.total,approval)
@@ -53,7 +56,16 @@ export async function readReceiptScope(db:SupabaseClient, ref:OrderRef) {
   check(expected && a.terms.upfront_jpy===expected.upfront_jpy &&
     a.terms.shipment_required_jpy===expected.shipment_required_jpy &&
     a.terms.total_jpy===String(a.total) && a.terms.rounding==='half_upfront_ceil_yen',approval)
-  return {actorId,role,revision:a.revision,issuerId:a.issuer,totalJpy:a.total,lines,paymentConditions:a.terms}
+  const ref:OrderRef={dealId,clientId:deal.data.client_id,agreementId:a.id,seq:a.seq}
+  const scope={actorId,role,revision:a.revision,issuerId:a.issuer,totalJpy:a.total,lines,paymentConditions:a.terms}
+  return {ref,scope}
+}
+
+export async function readReceiptScope(db:SupabaseClient, ref:OrderRef){
+  const selected=structuredClone(ref)
+  const {scope}=await assignedAgreement(db,selected.dealId,selected)
+  check(stableSnapshot(ref)===stableSnapshot(selected),approval)
+  return scope
 }
 
 type Scope=Awaited<ReturnType<typeof readReceiptScope>>
@@ -221,18 +233,33 @@ function project(data:Awaited<ReturnType<typeof readEvidence>>,asOf:string){
   })
 }
 
+// Start with the authenticated employee and the deal. Do not accept a buyer or
+// agreement selected by the caller. Keep order and payment records private
+// until both sides of the observation match. This is not a write lock.
+export async function beginReceiptCheck(db:SupabaseClient,dealId:string,asOf:string,expected:OrderRef|null=null){
+  check(isoDay(asOf),evidence)
+  const {ref,scope}=await assignedAgreement(db,dealId,expected)
+  const data=await readEvidence(db,ref,scope)
+  return {
+    invoice:structuredClone({...data.invoice,totalJpy:scope.totalJpy}),
+    async finish(){
+      const orders=project(data,asOf)
+      const again=await readEvidence(db,ref,scope)
+      check(stableSnapshot(data)===stableSnapshot(again) &&
+        stableSnapshot(scope)===stableSnapshot(await readReceiptScope(db,ref)),evidence)
+      return orders
+    },
+  }
+}
+
 // A consistent observation of supplier-side USD records. It never supplies a
 // bank statement, a customer receipt or an independent CashReader.latest proof.
 export async function readFactoryReceipts(db:SupabaseClient, order:OrderRef, asOf:string){
   try{
     const ref={...order}
-    check(isoDay(asOf),evidence)
-    const scope=await readReceiptScope(db,ref)
-    const data=await readEvidence(db,ref,scope)
-    const orders=project(data,asOf)
-    const again=await readEvidence(db,ref,scope)
-    check(stableSnapshot(data)===stableSnapshot(again) &&
-      stableSnapshot(scope)===stableSnapshot(await readReceiptScope(db,ref)),evidence)
+    const request=await beginReceiptCheck(db,ref.dealId,asOf,ref)
+    const orders=await request.finish()
+    check(stableSnapshot(order)===stableSnapshot(ref),evidence)
     return {state:'read' as const,orders}
   }catch(error){
     const reason=error instanceof Error && [access,approval].includes(error.message)?error.message:evidence

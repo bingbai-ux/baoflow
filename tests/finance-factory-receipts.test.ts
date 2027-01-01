@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
+import { readCaseReceipts } from '../src/lib/finance/customer-receipts'
 import { readFactoryReceipts, readInvoicePackets, readReceiptScope, receiptLines } from '../src/lib/finance/factory-receipts'
 
 const ref={clientId:'buyer',dealId:'deal',agreementId:'signed',seq:2}
@@ -29,6 +30,18 @@ function records(){
       issuer:{id:'issuer'},subtotal_jpy:2533,tax_jpy:254,tax_rate:10,total_jpy:2787,payment_conditions:terms,lines}}],
     client_document_packets:[packet('invoice'),packet('quotation')],
     client_document_responses:[{packet_id:'quote',decision:'approved'}],
+    summary:[
+      {packet_id:'quote',status:'active',document_type:'quotation',current_price:true,decision:'approved'},
+      {packet_id:'doc',status:'active',document_type:'invoice',current_price:true,decision:null,
+        payment_totals:{gross_jpy:'1394',refund_jpy:'0',net_jpy:'1394'}},
+    ],
+    client_payment_reports:[
+      {id:'first',packet_id:'doc',paid_on:'2026-12-11',amount_jpy:1394,status:'confirmed'},
+      {id:'last',packet_id:'doc',paid_on:'2026-12-20',amount_jpy:1393,status:'pending'},
+    ],
+    client_payment_receipts:[
+      {id:'deposit',packet_id:'doc',report_id:'first',received_on:'2026-12-12',amount_jpy:1394},
+    ],
     deal_quotes:lines.map(l=>({id:l.quote_id,deal_id:'deal',status:'approved',factory_id:'f-'+l.quote_id,
       price_revision:l.price_revision,spec_revision:'spec',quantity:100,quantity_unit:'個',
       variant_id:'v-'+l.quote_id,selling_price_jpy:String(l.unit_jpy),
@@ -76,13 +89,24 @@ function local(source:Tables,visit?:(page:Page)=>void,actor:string|null='staff')
     if(!limit && data.length!==1)return new Response('{}',{status:406})
     if(limit){
       assert.equal(new Headers(init?.headers).get('prefer'),'count=exact')
-      assert.equal(params.get('order'),(table==='factory_terms_agreements'?'order_id':'id')+'.asc')
+      const order=table==='client_payment_reports'?'paid_on.asc,id':table==='client_payment_receipts'?'received_on.asc,id':
+        table==='factory_terms_agreements'?'order_id':'id'
+      assert.equal(params.get('order'),order+'.asc')
     }
     return new Response(JSON.stringify(limit?data:data[0]),{headers:{'content-range':'*/'+page.count}})
   }
   const client=createClient('https://example.invalid','synthetic',{
     auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false},global:{fetch:fake}})
   const db={auth:{getUser:async()=>({data:{user:actor?{id:actor}:null},error:null})},
+    rpc:async(name:string,args:unknown)=>{
+      assert.equal(name,'staff_client_finance_summary')
+      assert.deepEqual(args,{p_deal_id:'deal'})
+      const page:Page={table:'summary',read:requests.filter(r=>r.table==='summary').length+1,from:0,
+        rows:structuredClone(source.summary),count:source.summary.length}
+      requests.push(page)
+      visit?.(page)
+      return {data:page.rows,error:null}
+    },
     from:client.from.bind(client)} as unknown as SupabaseClient
   return {db,requests}
 }
@@ -264,4 +288,81 @@ test('途中の担当交替、同額の証拠の差替え、追加・消失、�
   }
   const failed=local(records(),p=>{if(p.table==='factory_bank_acknowledgments')throw new Error('test read failed')})
   held(await readFactoryReceipts(failed.db,ref,today))
+})
+
+test('案件の確認 | 1案件の顧客入金と2発注の工場受取を同時に読み、送金と立替は確定しない',async()=>{
+  const source=records(),before=structuredClone(source)
+  const {db,requests}=local(source)
+  const view=await readCaseReceipts(db,'deal',today)
+  assert.deepEqual(view,{
+    state:'read',customer:{currency:'JPY',invoiceJpy:2787,receivedJpy:1394,refundedJpy:0,netJpy:1394,
+      differenceJpy:1393,pendingReports:1},
+    supplier:{currency:'USD',orders:2,unreportedOrders:0,reportedUsd:'20.0000',receivedUsd:'17.0001',unconfirmedReports:1},
+    bankDebitJpy:null,peakAdvanceJpy:null,canPay:false,
+  })
+  assert.deepEqual(source,before)
+  for(const table of ['profiles','deals','order_agreements','client_document_packets','summary',
+    'client_payment_reports','client_payment_receipts','factory_purchase_orders','factory_bank_acknowledgments']){
+    assert.equal(requests.filter(p=>p.table===table).length,2,table)
+  }
+})
+
+test('案件の確認 | 返金後に請求との差が戻る。工場の記録なしは0にしない',async()=>{
+  const input=records()
+  input.summary[1].payment_totals={gross_jpy:'1394',refund_jpy:'250',net_jpy:'1144'}
+  input.factory_bank_acknowledgments.pop()
+  for(const missing of ['ack','report']){
+    if(missing==='report')input.factory_transfer_reports.pop()
+    const view=await readCaseReceipts(local(input).db,'deal',today)
+    assert.equal(view.state,'read')
+    assert.equal(view.customer.differenceJpy,1643)
+    assert.equal(view.customer.refundedJpy,250)
+    assert.equal(view.supplier.receivedUsd,null)
+    assert.equal(view.supplier.reportedUsd,missing==='report'?null:'20.0000')
+    assert.equal(view.supplier.unreportedOrders,missing==='report'?1:0)
+    assert.equal(view.supplier.unconfirmedReports,missing==='report'?1:2)
+    assert.equal(view.peakAdvanceJpy,null)
+    assert.equal(view.canPay,false)
+  }
+})
+
+test('案件の確認 | 合意の差替え、担当交代、同額の訂正、返金の不整合、旧受領は内訳も保留',async()=>{
+  const blocked=async(db:SupabaseClient,dealId='deal',asOf=today)=>{
+    const view=await readCaseReceipts(db,dealId,asOf)
+    assert.equal(view.state,'held')
+    assert.equal(view.canPay,false)
+    assert.deepEqual(Object.keys(view).sort(),['canPay','reason','state'])
+  }
+  for(const change of [
+    (s:Tables)=>{s.order_agreements[0].seq++},
+    (s:Tables)=>{s.order_agreements[0].snapshot.revision='changed'},
+    (s:Tables)=>{s.deals[0].sales_user_id='colleague'},
+    (s:Tables)=>{s.profiles[0].role='client'},
+    (s:Tables)=>{s.client_payment_receipts[0].id='correction'},
+    (s:Tables)=>{s.client_payment_reports[0].paid_on='2026-12-10'},
+    (s:Tables)=>{s.factory_bank_acknowledgments[0].id='correction'},
+  ]){
+    const input=records()
+    await blocked(local(input,row=>{
+      // The first response is already serialized when the second summary starts.
+      if(row.table==='summary' && row.read===2)change(input)
+    }).db)
+  }
+  for(const change of [
+    (s:Tables)=>{s.summary[1].payment_totals!.refund_jpy='42'},
+    (s:Tables)=>{s.summary[0].decision='declined'},
+    (s:Tables)=>{s.order_agreements.push({...s.order_agreements[0]})},
+    (s:Tables)=>{s.client_payment_receipts[0].packet_id='superseded'},
+    (s:Tables)=>{s.client_payment_reports.push({...s.client_payment_reports[1]})},
+    (s:Tables)=>{s.client_payment_receipts.push({...s.client_payment_receipts[0]})},
+    (s:Tables)=>{s.deals[0].archived_at='2026-12-15'},
+  ]){
+    const source=records()
+    change(source)
+    await blocked(local(source).db)
+  }
+  await blocked(local(records()).db,'missing')
+  await blocked(local(records()).db,'deal','2026-12-09')
+  await blocked(local(records(),undefined,null).db)
+  await blocked(local(records(),row=>{if(row.table==='summary')throw Error('unavailable')}).db)
 })
