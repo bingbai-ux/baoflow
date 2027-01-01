@@ -233,6 +233,9 @@ export async function prepareReplenishment(reader:SupplyReader,ref:Purchase,regi
   // Internal only. A second PO must not claim this item's stock or the same
   // usage evidence, even if the two sets of quantities happen to agree.
   const proof={item:ref.itemId,count:count.evidenceId,usage:signal.evidenceId,
+    // A new declaration or a second item number cannot split an all-sites rate.
+    pool:signal.source==='declared-estimate'?
+      stableSnapshot([signal.clientId,signal.sku,signal.specRevision,signal.packingRevision,signal.unit]):null,
     entries:signal.source==='declared-estimate'?[]:signal.ids}
   return {recheck,project,proof}
 }

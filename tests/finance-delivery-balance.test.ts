@@ -521,6 +521,45 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
     const {orderId,...expected}=view.orders[1]
     assert.deepEqual(await readPurchaseSupply(db,ref.dealId,orderId,received,second),expected)
     const held={state:'held'}
+    await suite.test('申告を案件に再照会。異なる商品だけ併記し、同じ全拠点合計の再発行と集計中の撤回を保留',async()=>{
+      const stopped=new AbortController()
+      function monthly(records:PurchaseSupplyRecords,item:typeof b,consentId:string):PurchaseSupplyRecords{
+        const {itemId,locationId,...subject}=item
+        const statement={...subject,source:'declared-estimate' as const,scope:'all-sites' as const,
+          period:'month' as const,quantity:120,scale:1,consentId,consentRevision:1,
+          evidenceId:consentId+'-report',revision:1,recordedAt}
+        const authority={...item,actorId:buyer.actorId,salesId:actor,purpose:'replenishment' as const,
+          scope:statement.scope,consentId,consentRevision:1,evidenceId:statement.evidenceId,active:true,
+          fromMs,untilMs,allSitesPool:true,record:structuredClone(statement)}
+        return {...records,permission:async purchase=>({purchase,invalidated,record:{buyer,stopped:false,authority}}),
+          declaration:async()=>({statement,invalidated:itemId===holding.itemId&&locationId===holding.locationId?
+            stopped.signal:invalidated})}
+      }
+      const first=monthly(a,holding,'grant')
+      const resolve=(id:string)=>id===uuid(4)?first:monthly(second,b,'grant2')
+      const distinct=await inspect(twoOrders(),undefined,actor,resolve)
+      assert.equal(distinct.state,'read')
+      assert.deepEqual(distinct.orders.map(row=>row.replenishment?.usage.estimated),[120,120])
+      const same=twoOrders()
+      function select(sku:string,specRevision:string){
+        for(const item of [b,master.product,master.packing,count])Object.assign(item,{sku,specRevision})
+        signed.specRevision=specRevision
+      }
+      try{
+        select(subject.sku,subject.specRevision)
+        for(const row of [same.order_agreements[0].snapshot.lines[1],same.deal_quotes[1],
+          same.factory_purchase_orders[0].snapshot])Object.assign(row,{spec_revision:subject.specRevision})
+        // Individually the second grant and item are valid. Both refer to
+        // the same total so neither can be assigned a share of that rate.
+        const single=await readPurchaseSupply(local(same,undefined,actor).db,ref.dealId,orderId,received,resolve(orderId))
+        assert.ok(single.state==='read'&&single.replenishment?.usage.estimated===120)
+        assert.deepEqual(await inspect(same,undefined,actor,resolve),held)
+      }finally{select('CUP-2','spec2')}
+      assert.deepEqual(await inspect(twoOrders(),(name,n)=>{
+        if(name==='inventory_transactions'&&n===4)stopped.abort()
+      },actor,resolve),held)
+      assert.equal(stopped.signal.aborted,true)
+    })
     await suite.test('O04/O11 2便の遅れ・日付未定・取消・受取不足・代替便を同一発注の残数だけに反映',async()=>{
       const s=twoOrders(),[posted,early]=s.inbound_shipments
       const late=structuredClone(early),part=late.inbound_shipment_items[0]

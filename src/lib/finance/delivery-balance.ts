@@ -395,8 +395,9 @@ export async function readCurrentCaseSupply(db:SupabaseClient,dealId:string,from
       }
       for(const key of ['item','count','usage'] as const)
         check(new Set(pending.map(p=>p.prepared.proof[key])).size===pending.length,reason)
+      const pools=pending.map(p=>p.prepared.proof.pool).filter(pool=>pool!==null)
       const entries=pending.flatMap(p=>p.prepared.proof.entries)
-      check(new Set(entries).size===entries.length,reason)
+      check(new Set(pools).size===pools.length && new Set(entries).size===entries.length,reason)
       await recheck()
       const verified=[]
       for(const {row,finish,prepared} of pending)verified.push({row,stock:await finish(),prepared})
