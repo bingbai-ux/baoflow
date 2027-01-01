@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { bindingRecord, type GrowthArchive, type Saved } from '../src/lib/growth/archive'
+import type { CaseCreativeStore } from '../src/lib/growth/case-creative'
+import { createCaseCreativeHandoff } from '../src/lib/growth/creative-handoff'
 import { AgentExercise } from '../src/lib/growth/engine'
 import { readCreativeTask, type CampaignReceipt, type CreativeChoice } from '../src/lib/growth/marketing'
 import { jobFor, SalesFlow, type SalesSource } from '../src/lib/growth/sales'
@@ -24,14 +26,30 @@ async function campaign(trial:boolean){
       evidence:{...live.record.evidence,contact_id:lead.contactId,contact_tag:'d'.repeat(64)}}
     live.lease={...live.lease!,...job}
   }
-  let binding='',cancelled=false,expenses=0
+  const {source,store,stop}=archiveFor(live)
+  const engine=new AgentExercise(pilot)
+  const flow=new SalesFlow(engine,source,mockPlanner,'marketing')
+  await flow.prepare(started,sales)
+  await flow.review(reviewer,started.eventId,accepted)
+  let expenses=0
+  const costs=measured(lead,ref,trial?2:1)
+  const receipt:CampaignReceipt={flow,owner:sales,requestId:started.eventId,ref,costs:{revision:costs.revision,read(){
+    expenses++
+    return {...costs.read(),job}
+  }}}
+  return {live,engine,receipt,original:{source,policy:pilot},store,expires:Date.parse(live.record.guide.validUntil),
+    reads:()=>expenses,stop}
+}
+
+function archiveFor(live:MockSales){
+  let binding='',cancelled=false
   const at=live.now()
   const store:{row:Saved|null}={row:null}
   const archive:GrowthArchive={
     async reserve(entry){binding=bindingRecord(entry)},
-    async finish({attempt},draft){
+    async finish({attempt,prior},draft){
       live.complete()
-      store.row={attempt,draft,assessment:null,prior:null,previous:null,
+      store.row={attempt,draft,assessment:null,prior,previous:prior?.requestId??null,
         times:{started:at,finished:at,recorded:null,handed:null,read:at}}
     },
     async observe(_,__,stamp){if(stamp===null)cancelled=true},
@@ -49,22 +67,18 @@ async function campaign(trial:boolean){
   }
   const source:SalesSource={archive,current:()=>live.current(),authorizationStamp:()=>live.authorizationStamp(),
     now:()=>at,lookup:key=>live.lookup(key),growth:()=>live.growth()}
-  const engine=new AgentExercise(pilot)
-  const flow=new SalesFlow(engine,source,mockPlanner,'marketing')
-  await flow.prepare(started,sales)
-  await flow.review(reviewer,started.eventId,accepted)
-  const outcome={...facts,ref,lead,costJpy:trial?1700:1800,
-    order:{...facts.order,...ref,offerId:trial?id(757):facts.order.offerId},
-    link:{...facts.link,lead_id:lead.leadId,client_id:lead.clientId,deal_id:ref.dealId,
+  return {source,archive,store,stop:()=>{cancelled=true}}
+}
+
+function measured(lead:typeof event.lead,ref:CampaignReceipt['ref'],index:number){
+  const outcome={...facts,ref,lead,costJpy:index===2?1700:1800,
+    order:{...facts.order,...ref,offerId:index===1?facts.order.offerId:index===2?id(757):id(763)},
+    link:{...facts.link,lead_id:lead.leadId,lead_version:lead.version,client_id:lead.clientId,deal_id:ref.dealId,
       agreement_id:ref.agreementId,term_revision:null,referral_check:null},
-    allocations:[],...referralRecord({kind:'none',evidenceId:trial?id(758):id(759),lead,ref})}
+    allocations:[],...referralRecord({kind:'none',evidenceId:index===1?id(759):index===2?id(758):id(764),lead,ref})}
   const costs=campaignCosts(outcome,{...conditions,agreementId:ref.agreementId})
-  const receipt:CampaignReceipt={flow,owner:sales,requestId:started.eventId,ref,costs:{revision:costs.revision,read(){
-    expenses++
-    return {...costs.read(),job,day:'2027-01-05',expenses:[{id:trial?2:1,basis:'additional',jpy:120}]}
-  }}}
-  return {live,engine,receipt,original:{source,policy:pilot},store,expires:Date.parse(live.record.guide.validUntil),
-    reads:()=>expenses,stop:()=>{cancelled=true}}
+  return {revision:costs.revision,read:()=>({...costs.read(),day:'2027-01-05',
+    expenses:[{id:index,basis:'additional' as const,jpy:120}]})}
 }
 
 async function pair(){
@@ -144,4 +158,113 @@ test('制作 | 期限直前は確認可能。両施策の停止・審査取消�
       assert.deepEqual(await readCreativeTask(director,left.receipt,right.receipt,choice,original),held)
     }else assert.deepEqual(await read(),held,change)
   }
+})
+
+// The original request stores the link as JSON. Only the signed-in profiles,
+// owner query results, transaction and already supplied observation are simulated.
+test('案件から依頼・差戻し・改版・独立採用を再読。費用は同期間の管理者だけ、履歴欠落や停止で保留',async()=>{
+  const {left,right,choice}=await pair()
+  const live=new MockSales()
+  const {archive,source}=archiveFor(live)
+  const at=live.now(),campaignId=id(810),dealId=id(811),intake=id(812)
+  const first={...event,eventId:id(813),revision:2,lead:{...event.lead,leadId:id(814),version:2},sourceId:id(814)}
+  const ref={...facts.ref,dealId,agreementId:id(815)}
+  const invalidated=new AbortController().signal
+  let draft=first
+  live.record={...live.record,ref:first.lead}
+  const target=()=>({lead:draft.lead,requestId:intake,dealId,evidenceVersion:1})
+  const ownerDb={async query<T>(sql:string){
+    const row=sql.includes('bao_jobs.work')?
+      {lead_id:draft.lead.leadId,client_id:ref.clientId,contact_id:draft.lead.contactId,version:draft.revision,
+        intake_id:intake,draft_id:draft.eventId,claimed:true,status:'done',attempts:1,result_id:draft.eventId,lease_until:null}:
+      {owner:sales.actorId,intakeOwner:sales.actorId,intakeOn:'2027-01-04',permission:live.decision,
+        evidenceVersion:1,recordedAt:event.occurredAt,agreed:true,agreementId:ref.agreementId,seq:ref.seq,wonOn:facts.wonOn}
+    return {rows:[row as T]}
+  }}
+  type Assignment=NonNullable<Awaited<ReturnType<CaseCreativeStore['current']>>>
+  let link:Assignment['link']=null,work:Assignment['campaign']['production']=null,version=1
+  let report:Awaited<ReturnType<NonNullable<CaseCreativeStore['report']>>>=null
+  let loseReply=false
+  const store:CaseCreativeStore={
+    async resolve(_,id){return id!==dealId?null:{ownerDb,target:target(),event:draft,source,campaignId,invalidated}},
+    async current(_,id){
+      return id!==campaignId?null:{campaign:{id,revision:1,directorId:director.actorId,invalidated,
+        baseline:left.receipt,trial:right.receipt,choice,original:left.original,production:work},
+        writerId:sales.actorId,reviewerId:reviewer.actorId,version,link:structuredClone(link)}
+    },
+    async commit(_,expected,decide){
+      assert.equal(version,expected.version)
+      const change=decide(at)
+      if(change.review)await archive.assess(change.review.binding,change.review.assessment)
+      link=JSON.parse(JSON.stringify(change.link))
+      version++
+      if(loseReply)throw Error('模擬応答喪失')
+      return change.link
+    },
+    async report(){return report},
+  }
+  function desk(actor:typeof director){
+    const profile={select(){return this},eq(){return this},async single(){return {error:null,data:{role:actor.role}}}}
+    const login=async()=>({actor:actor.actorId,db:{from:()=>profile}})
+    return createCaseCreativeHandoff(store,login as unknown as Parameters<typeof createCaseCreativeHandoff>[1])
+  }
+  async function save(actor:typeof director,command:Parameters<ReturnType<typeof desk>['save']>[2]){
+    const current=await desk(actor).open(dealId)
+    assert.ok('version' in current&&current.version,command.action)
+    const answer=await desk(actor).save(dealId,current.version,command)
+    assert.equal(answer.state,loseReply?'unconfirmed':'saved')
+    assert.equal('text' in answer,false)
+    return current.version
+  }
+  const flow=()=>new SalesFlow(new AgentExercise(pilot),source,mockPlanner,'marketing')
+  const assign=async(previous:string|null)=>{
+    const author=flow()
+    if(previous)await author.prepare(first,sales) // restore the archived return
+    draft=previous?{...first,revision:3,eventId:id(816),lead:{...first.lead,version:3}}:first
+    live.record={...live.record,ref:draft.lead}
+    live.lease={...new MockSales().lease!,...jobFor(draft,sales)}
+    await author.prepare(draft,sales)
+    return {basedOn:choice,owner:sales,event:draft,source,policy:pilot,previous,outcome:null}
+  }
+  await save(director,{action:'brief'})
+  work=await assign(null)
+  const stale=await save(sales,{action:'submit'})
+  assert.equal((await desk(sales).save(dealId,stale,{action:'adopt',review:accepted})).state,'hold')
+  await save(reviewer,{action:'return',review:{...accepted,decision:'revise'}})
+  work=await assign(first.eventId)
+  const revised=await desk(sales).open(dealId)
+  assert.ok(revised.state==='returned'&&revised.draftRevision===3&&revised.submittedRevision===2)
+  await save(sales,{action:'resubmit'})
+  loseReply=true
+  const token=await save(reviewer,{action:'adopt',review:accepted})
+  assert.equal((await desk(reviewer).save(dealId,token,{action:'adopt',review:accepted})).state,'hold')
+  assert.equal(version,6)
+  const restored=flow()
+  await restored.prepare(draft,sales)
+  const costs=measured(draft.lead,ref,3)
+  const period={executedAt:at,observedAt:at}
+  work={...work,outcome:{owner:sales,flow:restored,ref,requestId:draft.eventId,costs:{
+    revision:costs.revision,read:()=>({...costs.read(),job:jobFor(draft,sales),period})}}}
+  report={campaignId,revision:1,requestId:draft.eventId,draftRevision:3,evidenceId:id(819),...period,
+    impressions:28,clicks:2,invalidated,attribution:{target:target(),adoptedVersion:version,costRevision:1,
+      visits:2,discussions:1,wonOn:facts.wonOn}}
+  const current=await desk(director).open(dealId)
+  assert.ok(current.state==='adopted'&&current.history)
+  assert.deepEqual(current.history.map(row=>[row.stage,row.revision,row.role]),[
+    ['briefed',null,'director'],['submitted',2,'writer'],['returned',2,'reviewer'],
+    ['resubmitted',3,'writer'],['adopted',3,'reviewer']])
+  assert.equal(current.adoptedRevision,3)
+  assert.deepEqual(current.observation?.values,{grossProfitJpy:733,acquisitionJpy:120,contributionJpy:613})
+  assert.equal('text' in current,false)
+  assert.equal(JSON.stringify(current).includes(accepted.note),false)
+  const writer=await desk(sales).open(dealId)
+  assert.ok(writer.state==='adopted'&&writer.observation===null)
+  period.executedAt-- // only the cost source covers a different interval
+  assert.equal((await desk(director).open(dealId)).state,'hold')
+  const saved=(await store.current(sales,campaignId))!.link!
+  link={...saved,history:saved.history!.filter(step=>step.step.stage!=='returned')}
+  assert.equal((await desk(sales).open(dealId)).state,'hold')
+  link=saved
+  live.decision='stopped'
+  assert.equal((await desk(sales).open(dealId)).state,'hold')
 })

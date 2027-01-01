@@ -11,10 +11,14 @@ import { canonicalId } from './lead'
 import { axes, conditions, requireReview, type Review } from './review'
 
 type Edition=Readonly<{requestId:string;revision:number;series:string;seal:string}>
-type Link=Readonly<{selection:string} & (
+type Step=Readonly<(
   {stage:'briefed'}|{stage:'submitted';edition:Edition}|
   {stage:'returned'|'adopted'|'held';edition:Edition;assessment:string}
 )>
+// Part of the original case request, saved by the same commit as its latest
+// link. Only references to the existing archive, never copy or reviewer notes.
+type Entry=Readonly<{actorId:string;at:number;fromVersion:number;step:Step}>
+type Link=Readonly<{selection:string;history?:readonly Entry[]} & Step>
 type Assignment=Readonly<{
   campaign:Campaign;writerId:string;reviewerId:string;version:number;link:Link|null
 }>
@@ -25,8 +29,8 @@ export interface CreativeStore extends Pick<CampaignReader,'report'> {
   current(actor:StaffScope,id:string):Promise<Assignment|null>
   // Pin this same assignment, selection, actor grant and pending draft.
   // Execute decide once with the storage clock. Commit the original archive
-  // assessment and the G05 link together, advancing version. On any conflict
-  // roll back both. Never mark a recommendation alone as an adoption.
+  // assessment and the entire G05 link (including history) together, advancing
+  // version. Roll back both on conflict. A recommendation alone is not adoption.
   commit(actor:StaffScope,expected:Assignment,decide:(at:number)=>Change):Promise<Link>
 }
 
@@ -56,6 +60,50 @@ function reviewInput(command:Extract<Command,{review:Review}>,corrected:boolean)
   return {decision:review.decision,note:review.note.trim(),
     checks:Object.fromEntries(conditions.map(([key])=>[key,review.checks[key]])) as Review['checks'],
     scores:Object.fromEntries(axes.map(([key])=>[key,review.scores[key]])) as Review['scores']}
+}
+
+type ProductionCopy=Awaited<ReturnType<typeof inspectProduction>>
+function caseHistory(assigned:Assignment,copy:ProductionCopy|null){
+  const {campaign,link,version,writerId,reviewerId}=assigned
+  if(!link)return []
+  const {selection:key,history,...last}=link
+  // A current link alone cannot prove a previous submission or correction.
+  check(key&&Array.isArray(history)&&history.length>0&&history.length<=5&&
+    stableRecord(last)===stableRecord(history.at(-1)?.step))
+  const result=[]
+  let previous:Entry|undefined
+  for(const entry of history as readonly Entry[]){
+    const {step,actorId,at,fromVersion}=entry
+    const prior=previous?.step
+    check(validTime(at)&&Number.isSafeInteger(fromVersion)&&fromVersion>0&&fromVersion<version&&
+      (!previous||(at>=previous.at&&fromVersion>previous.fromVersion)))
+    const role=step.stage==='briefed'?'director':step.stage==='submitted'?'writer':'reviewer'
+    if(step.stage==='briefed'){
+      check(!previous&&actorId===campaign.directorId)
+    }else if(step.stage==='submitted'){
+      check(actorId===writerId&&(prior?.stage==='briefed'||prior?.stage==='returned')&&
+        canonicalId(step.edition.requestId)&&Number.isSafeInteger(step.edition.revision)&&step.edition.revision>0)
+      if(copy?.job.request_id===step.edition.requestId)check(copy.finishedAt<=at)
+      if(prior.stage==='returned')check(step.edition.series===prior.edition.series&&
+        step.edition.requestId!==prior.edition.requestId&&step.edition.revision>prior.edition.revision)
+    }else{
+      check(prior?.stage==='submitted'&&actorId===reviewerId&&sameEdition(prior.edition,step.edition)&&
+        (step.stage!=='returned'||result.length===2))
+      const assessment=step.stage==='returned'&&copy?.prior?copy.prior:copy?.assessment
+      check(assessment&&assessment.reviewerId===actorId&&assessment.requestId===step.edition.requestId&&
+        assessment.at===at&&digest(assessment)===step.assessment&&
+        assessment.decision===({adopted:'recommend',returned:'revise',held:'hold'} as const)[step.stage])
+    }
+    result.push({role,stage:prior?.stage==='returned'?'resubmitted':step.stage,at,
+      revision:step.stage==='briefed'?null:step.edition.revision} as const)
+    previous=entry
+  }
+  check(!copy?.prior||history[2]?.step.stage==='returned')
+  return result
+}
+
+function sameEdition(left:Edition,right:Edition|null){
+  return stableRecord(left)===stableRecord(right)
 }
 
 export function createCreativeHandoff(store:CreativeStore|null=null,identify=staffForLeads){
@@ -118,7 +166,8 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
       seal:digest([bindingRecord(copy.binding),copy.attempt,copy.draft,copy.prior,copy.finishedAt]),
     }:null
     if(copy)check(copy.job.owner_id===writerId&&copy.binding.reviewerId===reviewerId)
-    const unchanged=link&&'edition' in link&&digest(link.edition)===digest(edition)
+    const unchanged=link&&'edition' in link&&sameEdition(link.edition,edition)
+    const history=project?caseHistory(assigned,copy):null
     let action:'brief'|'submit'|'resubmit'|'review'|null=null
     if(!link)action='brief'
     else if(link.stage==='briefed'){
@@ -145,6 +194,8 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
     function validate(at:number){
       verified?.()
       project?.current()
+      const latest=history?.at(-1)
+      if(latest)check(latest.at<=at)
       check(validTime(at)&&withinRights(choice.validUntil,at)&&(!copy||at>=copy.finishedAt)&&
         assigned!.version===version&&assigned!.campaign===c&&c.production===work&&
         selected()===key&&digest(assigned!.link)===previous&&
@@ -154,20 +205,26 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
     const view={...limits,state:stage,action,version:action?token:null,option:choice.option,
       purpose:choice.purpose,brandVersion:choice.brandVersion,specRevision:choice.specRevision,
       rightsUntil:choice.validUntil,use:choice.use,selectedRevision:choice.revision,
-      submittedRevision:edition?.revision??null,adoptedRevision:stage==='adopted'?edition?.revision:null,
+      submittedRevision:project?(link&&'edition' in link?link.edition.revision:null):edition?.revision??null,
+      adoptedRevision:stage==='adopted'?edition?.revision:null,
       observation:stage==='adopted'&&report?.state==='production'?report.observation:null,
+      ...(history?{history,draftRevision:edition?.revision??null}:{}),
       ...(action==='review'&&copy?{text:copy.draft.text}:{})} as const
     return {actor,assigned,view,decide(command:Command,at:number):Change{
       validate(at)
-      if(action==='brief'&&command.action==='brief')return {link:{stage:'briefed',selection:key},review:null}
+      function change(step:Step,review:Change['review']=null):Change{
+        const entry={actorId:actor.actorId,fromVersion:version,at,step}
+        return {link:{...step,selection:key,...(project?{history:[...(link?.history??[]),entry]}:{})},review}
+      }
+      if(action==='brief'&&command.action==='brief')return change({stage:'briefed'})
       check(edition&&copy)
       if((action==='submit'||action==='resubmit')&&command.action===action)
-        return {link:{stage:'submitted',selection:key,edition},review:null}
+        return change({stage:'submitted',edition})
       check(action==='review'&&'review' in command&&actor.actorId===reviewerId)
       const assessment={...reviewInput(command,!!copy.prior),at,reviewerId,requestId:edition.requestId}
       const stage=command.action==='adopt'?'adopted':command.action==='return'?'returned':'held'
-      return {link:{stage,selection:key,edition,assessment:digest(assessment)},
-        review:{binding:copy.binding,assessment,attempt:copy.attempt}}
+      return change({stage,edition,assessment:digest(assessment)},
+        {binding:copy.binding,assessment,attempt:copy.attempt})
     }}
   }
 

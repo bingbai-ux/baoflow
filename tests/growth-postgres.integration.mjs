@@ -841,6 +841,7 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   const {paperCup}=require('./fixtures/standard-cup.ts')
   const {createSalesRuntime}=require('../src/lib/growth/sales-runtime.ts')
   const {createSalesWorkflow}=require('../src/lib/growth/workflow.ts')
+  const {createSalesCase}=require('../src/lib/growth/sales-case.ts')
   const before=calls
   const {target,evidence,event}=sample
   const {dealId,lead}=target
@@ -852,7 +853,7 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   const revoked=new AbortController()
   const record=currentRecord()
   for(const k of ['ownerId','reviewerId','ref','evidence','evidenceVersion'])delete record[k]
-  const runtime=createSalesRuntime({
+  const runtimeForRequest=()=>createSalesRuntime({
     ownerDb:async actor=>actor===assignment.ownerId?left:null,storage,policy:pilot,planner:model,
     async assignment(key){
       const matches='requestId' in key?key.requestId===assignment.requestId:key.dealId===dealId
@@ -863,6 +864,39 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
       return {assignment,record,product:paperCup,authorizationStamp:crm.authorizationStamp}
     },
   })
+  // Only the unsent evidence and one-use authority are simulated. This
+  // in-process fence cannot establish production writer order or recovery.
+  // #9 writes its own follow event on the existing transaction.
+  let used=null,attempts=0,receivedAt=null
+  const permit={
+    async inspect(scope){
+      assert.deepEqual(scope.assignment,assignment)
+      assert.ok(receivedAt)
+      assert.equal(scope.receivedAt,receivedAt)
+      return used===null?'unsent':'unknown'
+    },
+    async begin(tx,scope){
+      attempts++
+      assert.equal(typeof tx.query,'function')
+      assert.equal(used,null)
+      assert.deepEqual(scope.assignment,assignment)
+      assert.ok(receivedAt)
+      assert.equal(scope.receivedAt,receivedAt)
+      assert.notEqual(scope.requestId,target.requestId)
+      assert.notEqual(scope.requestId,assignment.requestId)
+      used=scope.requestId
+      return new AbortController().signal
+    },
+  }
+  // Each command gets a new server runtime and rechecks the login. Only
+  // the private storage, CRM and shared ticket survive between requests.
+  const submit=(session,command,authority=permit)=>createSalesCase(async(staff,selected)=>{
+    if(staff.actor!==assignment.ownerId||selected!==dealId)return null
+    return {runtime:runtimeForRequest(),follow:authority}
+  },session.identify)({dealId,...command})
+  const open={action:'open'},lookup={action:'lookup'}
+  const denied={state:'hold',action:null},receipt={state:'saved',action:'lookup'}
+  const runtime=runtimeForRequest()
   const operator=await signIn(),independent=await signInReviewer()
   const asSeller=createSalesWorkflow(runtime,operator.identify)
   const asReviewer=createSalesWorkflow(runtime,independent.identify)
@@ -918,11 +952,12 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   const verdict=await asReviewer.inbox.review(dealId,mark,accepted)
   phase('review',verdict)
   assert.deepEqual(verdict,saved)
+  assert.deepEqual(await submit(independent,open),denied)
   await independent.signOut()
   assert.equal((await asReviewer.inbox.openReview(dealId)).state,'hold')
   step='case / original operator signs out before reading'
   await operator.signOut()
-  assert.equal((await asSeller.inbox.salesResult(dealId)).state,'hold')
+  assert.deepEqual(await submit(operator,open),denied)
   const reentry=await signIn()
   const reopened=createSalesWorkflow(runtime,reentry.identify)
   const result=await reopened.inbox.salesResult(dealId)
@@ -933,66 +968,52 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   assert.equal((await reopened.caseTask(dealId)).note,'審査済み・引取前')
   assert.equal(result.receivedAt,null)
   assert.equal('text' in result,false)
-  const ready=version(await reopened.inbox.open(dealId),'ready')
-  assert.equal(ready.revision,mark.revision)
-  const handed=await reopened.inbox.handoff(dealId,ready)
+  const ready=await submit(reentry,open)
+  phase('open for sales',ready)
+  assert.equal(ready.state,'draft')
+  assert.deepEqual(Object.keys(ready).sort(),['state','text','version'])
+  assert.ok(ready.text)
+  assert.equal(ready.version.revision,mark.revision)
+  assert.match(ready.version.draftVersion,/^[a-f0-9]{64}$/)
+  const take={action:'handoff',version:ready.version}
+  assert.deepEqual(await submit(reentry,take,null),denied)
+  const handed=await submit(reentry,take)
   phase('handoff',handed)
-  assert.deepEqual(handed,saved)
+  assert.deepEqual(handed,receipt)
   const follow=await reopened.inbox.salesResult(dealId)
   phase('next action',follow)
   assert.equal(follow.state,'recorded')
   assert.ok(follow.receivedAt)
+  receivedAt=follow.receivedAt
   assert.deepEqual(follow,{...result,receivedAt:follow.receivedAt,action:'brief'})
   assert.equal((await reopened.inbox.brief(dealId)).intake.permission,'allowed')
   assert.deepEqual(await reopened.caseTask(dealId),{...safe,note:'社内引取済み・未送信',
     action:'相談に記録した次の対応を確認してください',dueOn:follow.dueOn})
-  assert.equal((await reopened.inbox.handoff(dealId,ready)).state,'hold')
+  assert.deepEqual(await submit(reentry,take),denied)
   assert.equal((await reopened.request(dealId)).state,'handed')
   step='case / same handoff, no injected permission to record a follow-up'
   assert.deepEqual(await reopened.inbox.salesResult(dealId),follow)
-  assert.equal((await reopened.followUp(dealId)).reason,'unavailable')
-  // Only the unsent evidence and one-use authority are simulated. This
-  // in-process fence cannot establish production writer order or recovery.
-  // #9 writes its own follow event on the existing transaction.
-  let used=null,attempts=0
-  const permit={
-    async inspect(scope){
-      assert.deepEqual(scope.assignment,assignment)
-      assert.equal(scope.receivedAt,follow.receivedAt)
-      return used===null?'unsent':'unknown'
-    },
-    async begin(tx,scope){
-      attempts++
-      assert.equal(typeof tx.query,'function')
-      assert.equal(used,null)
-      assert.deepEqual(scope.assignment,assignment)
-      assert.equal(scope.receivedAt,follow.receivedAt)
-      assert.notEqual(scope.requestId,target.requestId)
-      assert.notEqual(scope.requestId,assignment.requestId)
-      used=scope.requestId
-      return new AbortController().signal
-    },
-  }
+  assert.deepEqual(await submit(reentry,lookup,null),denied)
   step='case / record one #9 follow-up after internal handoff'
-  const assigned=createSalesWorkflow(runtime,reentry.identify,permit)
-  const editable=await assigned.followUp(dealId)
-  assert.equal(editable.state,'ready')
-  const form={version:editable.version,nextAction:'納品予定の根拠を社内で照合',dueOn:'2027-01-08'}
+  const editable=await submit(reentry,lookup)
+  assert.equal(editable.state,'follow')
+  assert.deepEqual(Object.keys(editable).sort(),['dueOn','state','version'])
+  const form={action:'record',version:editable.version,nextAction:'納品予定の根拠を社内で照合',dueOn:'2027-01-08'}
   const revision=lead.version+1
-  const response=await assigned.recordFollowUp(dealId,form)
+  assert.deepEqual(await submit(reentry,form,null),denied)
+  const response=await submit(reentry,form)
   phase('follow-up receipt',response)
-  assert.deepEqual(response,{...safe,canSend:false,state:'saved',revision,action:'followUp'})
+  assert.deepEqual(response,receipt)
   assert.ok(used)
   await reentry.signOut()
-  assert.equal((await assigned.followUp(dealId)).state,'hold')
+  assert.deepEqual(await submit(reentry,lookup),denied)
   step='case / new login recovers the same #9 event, old draft stays closed'
   const fresh=await signIn()
-  const readOnly=createSalesWorkflow(runtime,fresh.identify)
   const resumed=createSalesWorkflow(runtime,fresh.identify,permit)
-  const entry={...safe,canSend:false,state:'recorded',revision,nextAction:form.nextAction,dueOn:form.dueOn}
-  assert.deepEqual(await readOnly.followUp(dealId),entry)
-  assert.equal((await resumed.recordFollowUp(dealId,form)).state,'hold')
-  assert.equal((await resumed.inbox.open(dealId)).state,'hold')
+  const entry={state:'recorded',nextAction:form.nextAction,dueOn:form.dueOn}
+  assert.deepEqual(await submit(fresh,lookup,null),entry)
+  assert.deepEqual(await submit(fresh,form),denied)
+  assert.deepEqual(await submit(fresh,open),denied)
   assert.equal((await resumed.caseTask(dealId)).note,'次の対応を記録済み')
   const staff=await fresh.identify()
   const history=await staff.db.from('sales_lead_events')
@@ -1002,14 +1023,14 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   assert.equal(history.count,1)
   assert.deepEqual(history.data,[{request_id:used,actor_id:sales.actorId,owner_id:sales.actorId,
     deal_id:null,version:revision,next_action:form.nextAction,due_on:form.dueOn}])
-  assert.deepEqual(await resumed.followUp(dealId),entry)
+  assert.deepEqual(await submit(fresh,lookup),entry)
   step='case / stop on the shared contact hides the follow-up and blocks resubmission'
   assert.equal(await writer.record(another,0,{...evidence,stopped:true}),1)
   assert.equal((await resumed.inbox.brief(dealId)).intake.permission,'stopped')
-  assert.equal((await resumed.followUp(dealId)).state,'hold')
-  assert.equal((await resumed.recordFollowUp(dealId,form)).state,'hold')
-  assert.equal((await resumed.inbox.salesResult(dealId)).state,'hold')
-  assert.equal((await resumed.inbox.open(dealId)).state,'hold')
+  assert.deepEqual(await submit(fresh,lookup),denied)
+  assert.deepEqual(await submit(fresh,form),denied)
+  assert.deepEqual(await submit(fresh,take),denied)
+  assert.deepEqual(await submit(fresh,open),denied)
   assert.equal((await resumed.request(dealId)).state,'hold')
   assert.equal((await resumed.caseTask(dealId)).note,'受付内容を確認できません')
   assert.equal((await createPartnerDesk(null,fresh.identify)(dealId)).status,'hold')

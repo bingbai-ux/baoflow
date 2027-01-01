@@ -5,9 +5,15 @@ import { createClient } from '@supabase/supabase-js'
 import type { CrmTarget } from '../src/lib/growth/crm'
 import { createCaseInbox, type CaseDrafts } from '../src/lib/growth/case-inbox'
 import { readSalesIntake } from '../src/lib/growth/intake'
+import { createSalesCase, type SalesCaseCommand, type SalesCaseFactory } from '../src/lib/growth/sales-case'
+import type { DraftLease } from '../src/lib/growth/engine'
+import type { FollowAuthority } from '../src/lib/growth/sales-follow'
+import { createSalesRuntime } from '../src/lib/growth/sales-runtime'
+import { createSalesWorkflow } from '../src/lib/growth/workflow'
 import { pageSize } from '../src/lib/leads/lead'
 import { archiveFor, currentRecord, setupArchive } from './fixtures/growth-archive'
-import { id, mockPlanner, pilot, reviewer } from './fixtures/growth'
+import { accepted, id, mockPlanner, pilot, reviewer } from './fixtures/growth'
+import { workflowStore } from './fixtures/growth-workflow'
 import { prepareGrowthCrm } from './fixtures/growth-crm'
 import { referralCase } from './fixtures/growth-crm-referral'
 import { nextFollow, openCrmDraft } from './fixtures/growth-crm-save'
@@ -92,6 +98,108 @@ const noAccount=(reason:string)=>({...restricted,status:'hold',next:null,reason}
 const noTask=(reason:string)=>({action:null,reason})
 const checked=(permission:string,evidenceVersion:number,leadVersion=3,dueOn:string|null=null)=>({
   ...restricted,status:'checked',permission,phase:'deal',dueOn,leadVersion,evidenceVersion,
+})
+
+// The existing workflowStore is gated to isolated runs. Its temporary table
+// survives these independent request handlers only on this in-memory database.
+test('営業相談 | 新しい認証ごとに開く、引取、次の対応、応答不明後の照会と停止・移管',
+  {skip:process.env.BAO_TEST_STACK!=='isolated'},async()=>{
+  const pg=new PGlite()
+  try{
+    const crm=await prepareGrowthCrm(pg),record=currentRecord()
+    const {target,event,evidence}=await openCrmDraft(crm,record.guide.validUntil)
+    const {lead,dealId}=target
+    const assignment={target,ownerId:sales.actorId,reviewerId:reviewer.actorId,requestId:event.eventId}
+    await pg.exec('reset role')
+    await setupArchive(pg,pilot)
+    const storage=await workflowStore(pg,assignment,pilot)
+    const revoked=new AbortController()
+    const runtime=()=>createSalesRuntime({
+      ownerDb:async actor=>actor===sales.actorId?pg:null,storage,policy:pilot,planner:mockPlanner,
+      async assignment(key){
+        return ('requestId' in key?key.requestId===event.eventId:key.dealId===dealId)?
+          {assignment,revoked:revoked.signal}:null
+      },
+      async evidence(){return {assignment,record,product:paperCup,authorizationStamp:crm.authorizationStamp}},
+    })
+    // The separate worker and reviewer prepare one ticket. None of these
+    // commands is available on the sales endpoint.
+    const setup=transport(pg)
+    const work=createSalesWorkflow(runtime(),async()=>({actor:sales.actorId,db:setup.db}))
+    assert.equal((await work.request(dealId)).state,'queued')
+    const claim=await crm.one<DraftLease>('select owner_id,request_id,kind,source_id,revision,status,attempts,lease_until::text,result_id from bao_jobs.claim()')
+    assert.equal((await work.processClaim(dealId,claim)).state,'saved')
+    const reviewDb=createClient('https://review.invalid','local-only',{accessToken:async()=>null,
+      global:{async fetch(input){
+        assert.equal(new URL(String(input)).pathname,'/rest/v1/rpc/phase1_lead_growth')
+        return Response.json(await crm.growth(reviewer,lead))
+      }}})
+    const independent=createSalesWorkflow(runtime(),async()=>({actor:reviewer.actorId,db:reviewDb}))
+    const review=await independent.inbox.openReview(dealId)
+    assert.ok('draftVersion' in review)
+    assert.equal((await independent.inbox.review(dealId,{draftVersion:review.draftVersion,
+      revision:review.revision},accepted)).state,'saved')
+    let writes=0,uncertain=false
+    const follow:FollowAuthority={
+      async inspect(){return uncertain||writes?'unknown':'unsent'},
+      async begin(){writes++;return new AbortController().signal},
+    }
+    const factory:SalesCaseFactory=async staff=>staff.actor===sales.actorId?{runtime:runtime(),follow}:null
+    async function request(input:SalesCaseCommand,actor:string=sales.actorId,loseResponse=false,
+      connect:SalesCaseFactory|null=factory){
+      const before=writes
+      const session=transport(pg)
+      const handle=createSalesCase(connect,async()=>loseResponse&&writes>before?null:{actor,db:session.db})
+      const result=await handle(input)
+      assert.deepEqual(session.errors,[])
+      return result
+    }
+    const open={dealId,action:'open'} as const,lookup={dealId,action:'lookup'} as const
+    const hold={state:'hold',action:null},unknown={state:'unknown',action:'lookup'}
+    assert.deepEqual(await request(open,reviewer.actorId),hold)
+    assert.deepEqual(await request(lookup),{state:'ready',action:'open'})
+    const view=await request(open)
+    assert.equal(view.state,'draft')
+    assert.deepEqual(Object.keys(view).sort(),['state','text','version'])
+    assert.ok(view.text)
+    const take={dealId,action:'handoff',version:view.version} as const
+    assert.deepEqual(await request(take,sales.actorId,false,null),hold)
+    const readOnly:SalesCaseFactory=async()=>({runtime:runtime(),follow:null})
+    assert.deepEqual(await request(take,sales.actorId,false,readOnly),hold)
+    const extra={...take,review:accepted}
+    assert.deepEqual(await request(extra),hold)
+    assert.deepEqual(await request(take),{state:'saved',action:'lookup'})
+    assert.deepEqual(await request(open),hold)
+    const edit=await request(lookup)
+    assert.equal(edit.state,'follow')
+    const entry={nextAction:'納品予定を社内で確認',dueOn:'2027-01-08'}
+    const save={action:'record',dealId,version:edit.version,...entry} as const
+    assert.deepEqual(await request(save,sales.actorId,false,readOnly),hold)
+    uncertain=true
+    assert.deepEqual(await request(save),unknown)
+    assert.deepEqual(await request(lookup),unknown)
+    assert.equal(writes,0)
+    uncertain=false
+    assert.deepEqual(await request(save,sales.actorId,true),unknown)
+    assert.deepEqual(await request(lookup),{state:'recorded',...entry})
+    assert.deepEqual(await request(lookup,sales.actorId,false,readOnly),{state:'recorded',...entry})
+    assert.deepEqual(await request(save),hold)
+    assert.equal(writes,1)
+    assert.equal((await crm.one<{n:number}>("select count(*)::integer n from sales_lead_events where action='follow' and lead_id=$1",
+      [lead.leadId])).n,1)
+    for(const change of ['stop','transfer']){
+      await pg.exec('begin')
+      try{
+        if(change==='stop')await crm.record({...lead,version:lead.version+1},1,{...evidence,stopped:true})
+        else await crm.save({action:'follow',lead_id:lead.leadId,version:String(lead.version+1),
+          ...nextFollow,owner_id:reviewer.actorId,note:'合成の移管'})
+        assert.deepEqual(await request(lookup),hold)
+        assert.deepEqual(await request(open),hold)
+        assert.deepEqual(await request(save),hold)
+      }finally{await pg.exec('rollback')}
+    }
+    assert.equal(writes,1)
+  }finally{await pg.close()}
 })
 
 test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注へ変換しない',async t=>{
