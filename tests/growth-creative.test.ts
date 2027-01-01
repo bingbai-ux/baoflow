@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { bindingRecord, type GrowthArchive, type Saved } from '../src/lib/growth/archive'
+import type { CreativePlanReader } from '../src/lib/growth/creative-plan'
 import type { CaseCreativeStore } from '../src/lib/growth/case-creative'
-import { createCaseCreativeHandoff } from '../src/lib/growth/creative-handoff'
+import type { StaffScope } from '../src/lib/contracts/work'
+import { createCaseCreativeHandoff, createCaseCreativeStore } from '../src/lib/growth/creative-handoff'
 import { AgentExercise } from '../src/lib/growth/engine'
 import { readCreativeTask, type CampaignReceipt, type CreativeChoice } from '../src/lib/growth/marketing'
 import { jobFor, SalesFlow, type SalesSource } from '../src/lib/growth/sales'
@@ -165,7 +167,7 @@ test('制作 | 期限直前は確認可能。両施策の停止・審査取消�
 test('案件から依頼・差戻し・改版・独立採用を再読。費用は同期間の管理者だけ、履歴欠落や停止で保留',async()=>{
   const {left,right,choice}=await pair()
   const live=new MockSales()
-  const {archive,source}=archiveFor(live)
+  const {archive,source,store:archived}=archiveFor(live)
   const at=live.now(),campaignId=id(810),dealId=id(811),intake=id(812)
   const first={...event,eventId:id(813),revision:2,lead:{...event.lead,leadId:id(814),version:2},sourceId:id(814)}
   const ref={...facts.ref,dealId,agreementId:id(815)}
@@ -201,21 +203,12 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
       {id:id(852),day,revision:2,kind:'work',fields:{kind:'work'},minutes:30,prior:1,replaced:null},
       {id:id(853),day,revision:1,kind:'work',fields:{kind:'work'},minutes:90,prior:null,replaced:2},
     ]}
-  const store:CaseCreativeStore={
+  const reader:Omit<CaseCreativeStore,'commit'>={
     async resolve(_,id){return id!==dealId?null:{ownerDb,target:target(),event:draft,source,campaignId,invalidated}},
     async current(_,id){
       return id!==campaignId?null:{campaign:{id,revision:1,directorId:director.actorId,invalidated,
         baseline:left.receipt,trial:right.receipt,choice,original:left.original,production:work},
         writerId:sales.actorId,reviewerId:reviewer.actorId,version,link:structuredClone(link)}
-    },
-    async commit(_,expected,decide){
-      assert.equal(version,expected.version)
-      const change=decide(at)
-      if(change.review)await archive.assess(change.review.binding,change.review.assessment)
-      link=JSON.parse(JSON.stringify(change.link))
-      version++
-      if(loseReply)throw Error('模擬応答喪失')
-      return change.link
     },
     async report(){return report},
     async measurement(actor,deal,evidence){
@@ -224,7 +217,75 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
       return measuredCase
     },
   }
+  // A single in-memory transaction image. Neither write is visible to a
+  // reopened session until the entire callback returns successfully.
+  let operator:StaffScope=director
+  let changed=false,conflict=false
+  const tx={async query<T>(sql:string){
+    if(sql.startsWith('select floor(extract(epoch'))return {rows:[{at} as T]}
+    return ownerDb.query<T>(sql)
+  }}
+  let staged:{version:number;link:Assignment['link'];row:Saved|null}
+  const plan={campaignId,revision:1,dealId,directorId:director.actorId,medium:'web',
+    selectedRequestId:choice.baseline,permitId:id(834),permitRevision:1,invalidated}
+  const permit={id:plan.permitId,revision:1,assignment:'marketing',decision:'allowed',medium:'web',
+    sku:choice.sku,specRevision:choice.specRevision,purpose:choice.purpose,use:choice.use,
+    brandVersion:choice.brandVersion,validUntil:choice.validUntil,dealId,intakeId:intake,
+    clientId:ref.clientId,contactId:first.lead.contactId,leadId:first.lead.leadId,evidenceVersion:1,
+    authorizationRevision:live.record.authorizationRevision,invalidated} as const
+  let permission:Awaited<ReturnType<CreativePlanReader['permit']>>=null
+  let stopOnSave=false
+  const store=createCaseCreativeStore(reader,{
+    async transaction(run){
+      staged=structuredClone({version,link,row:archived.row})
+      const result=await run(tx)
+      link=staged.link
+      version=staged.version
+      archived.row=staged.row
+      if(loseReply)throw Error('模擬応答喪失')
+      return result
+    },
+    async pin(connection,deal,id){
+      assert.equal(connection,tx)
+      const scope=await reader.resolve(operator,deal)
+      const assigned=await reader.current(operator,id)
+      assert.ok(scope&&assigned)
+      const production=assigned.campaign.production
+      const pinned={...source,archive:{...archive,async read(key:Parameters<typeof archive.read>[0]){
+        return await archive.read(key)?structuredClone(staged.row):null
+      }}}
+      return {actor:operator,scope:{...scope,source:pinned},
+        assigned:{...assigned,link:staged.link,version:staged.version,
+          writerId:changed?ref.clientId:assigned.writerId,campaign:{...assigned.campaign,
+            production:production&&{...production,source:pinned}}}}
+    },
+    async assess(connection,review){
+      assert.equal(connection,tx)
+      const row=staged.row
+      if(!row?.times||row.assessment||row.attempt!==review.attempt||!await archive.read(review.binding))return 0
+      staged.row={...row,assessment:review.assessment,times:{...row.times,recorded:at}}
+      return 1
+    },
+    async replace(connection,id,fromVersion,next){
+      assert.equal(connection,tx)
+      if(conflict||id!==campaignId||fromVersion!==staged.version)return 0
+      staged.link=structuredClone(next)
+      staged.version++
+      return 1
+    },
+  },{
+    async plan(connection,actor,deal,id){
+      assert.ok(connection===ownerDb||connection===tx)
+      assert.deepEqual([actor,deal,id],[operator,dealId,campaignId])
+      return plan
+    },
+    async permit(connection,actor,id){
+      assert.deepEqual([actor,id],[operator,permit.id])
+      return stopOnSave&&connection===tx?{...permit,decision:'stopped'}:permission
+    },
+  })
   function desk(actor:typeof director){
+    operator=actor
     const profile={select(){return this},eq(){return this},async single(){return {error:null,data:{role:actor.role}}}}
     const invoice={select(){return this},eq(){return this},inWindow:false,
       gte(key:string,d:string){this.inWindow=key==='agreed_at'&&agreedAt>=Date.parse(d);return this},
@@ -252,6 +313,21 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
     await author.prepare(draft,sales)
     return {basedOn:choice,owner:sales,event:draft,source,policy:pilot,previous,outcome:null}
   }
+  // CRM permission and the internal guide alone do not grant a medium.
+  assert.equal((await desk(director).open(dealId)).state,'hold')
+  for(const mismatch of [{medium:'email'},{clientId:id(840)},{purpose:'MANAGE' as const},
+    {validUntil:new Date(at).toISOString()},{revision:2}]){
+    permission={...permit,...mismatch}
+    assert.equal((await desk(director).open(dealId)).state,'hold')
+  }
+  permission=permit
+  const brief=await desk(director).open(dealId)
+  assert.ok('medium' in brief&&brief.medium==='web'&&brief.action==='brief'&&brief.version)
+  assert.equal('permitId' in brief,false)
+  stopOnSave=true
+  assert.equal((await desk(director).save(dealId,brief.version,{action:'brief'})).state,'hold')
+  assert.equal(version,1)
+  stopOnSave=false
   await save(director,{action:'brief'})
   work=await assign(null)
   const stale=await save(sales,{action:'submit'})
@@ -261,10 +337,27 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
   const revised=await desk(sales).open(dealId)
   assert.ok(revised.state==='returned'&&revised.draftRevision===3&&revised.submittedRevision===2)
   await save(sales,{action:'resubmit'})
+  const review=await desk(reviewer).open(dealId)
+  assert.ok('version' in review&&review.version)
+  const approve=()=>desk(reviewer).save(dealId,review.version!,{action:'adopt',review:accepted})
+  changed=true // old owner passed open(), but has changed by the time the writer pins the row
+  assert.equal((await approve()).state,'hold')
+  changed=false
+  conflict=true // lose the conditional request update after staging the review
+  assert.equal((await approve()).state,'unconfirmed')
+  assert.equal(archived.row?.assessment,null)
+  assert.equal((await desk(reviewer).open(dealId)).state,'submitted')
+  conflict=false
   loseReply=true
   const token=await save(reviewer,{action:'adopt',review:accepted})
   assert.equal((await desk(reviewer).save(dealId,token,{action:'adopt',review:accepted})).state,'hold')
   assert.equal(version,6)
+  // Both sources changing coherently must not rebind an adopted draft.
+  plan.medium='email'
+  permission={...permit,medium:'email'}
+  assert.equal((await desk(director).open(dealId)).state,'hold')
+  plan.medium='web'
+  permission=permit
   const restored=flow()
   await restored.prepare(draft,sales)
   const costs=measured(draft.lead,ref,3)
@@ -281,7 +374,7 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
       media:{campaignId,revision:1,requestId:draft.eventId,draftRevision:3,evidenceId:id(819),
         adoptedVersion:version,adoptedSeal,costRevision:1,...period}}}
   let verified=true
-  store.accounting={
+  reader.accounting={
     async ownerDb(owner){return owner===sales.actorId?ownerDb:null},
     async statement(){return {directorId:director.actorId,ownerId:sales.actorId,period:{from:day,through:day},
       revision:1,invoiceRevision:bill.revision,operationRevision:3,ref,lines:[posting],invalidated}},

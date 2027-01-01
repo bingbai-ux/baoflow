@@ -6,6 +6,10 @@ import { staffForLeads } from '../leads/repository'
 import { bindingRecord, stableRecord, validTime, type Assessment, type Binding } from './archive'
 import { inspectProduction, readCampaignTask, type Campaign, type CampaignReader } from './campaign'
 import { checkCreativeCase, type CaseCreativeStore } from './case-creative'
+import type { CreativePlanReader } from './creative-plan'
+import { databaseTime } from './clock'
+import type { Database, Transaction } from './crm-save'
+import { readCreativeTask } from './marketing'
 import { withinRights } from './editorial'
 import { canonicalId } from './lead'
 import { axes, conditions, requireReview, type Review } from './review'
@@ -31,7 +35,8 @@ export interface CreativeStore extends Pick<CampaignReader,'report'> {
   // Execute decide once with the storage clock. Commit the original archive
   // assessment and the entire G05 link (including history) together, advancing
   // version. Roll back both on conflict. A recommendation alone is not adoption.
-  commit(actor:StaffScope,expected:Assignment,decide:(at:number)=>Change):Promise<Link>
+  commit(actor:StaffScope,expected:Assignment,decide:(at:number)=>Change,
+    opened?:Readonly<{dealId:string;token:string}>):Promise<Link>
 }
 
 type Command={action:'brief'|'submit'|'resubmit'}|{action:'return'|'adopt'|'hold';review:Review}
@@ -102,8 +107,172 @@ function caseHistory(assigned:Assignment,copy:ProductionCopy|null){
   return result
 }
 
-function sameEdition(left:Edition,right:Edition|null){
+function sameEdition(left:Edition|null,right:Edition|null){
   return stableRecord(left)===stableRecord(right)
+}
+
+type Scope=NonNullable<Awaited<ReturnType<CaseCreativeStore['resolve']>>>
+
+// Opening and saving use the same authority, rights, source, edition and
+// transition checks. Rebuild this selection under the writer's transaction.
+async function inspectAssignment(actor:StaffScope,id:string,assigned:Assignment,scope:Scope|null){
+  const {campaign:c,writerId,reviewerId,version,link}=assigned
+  const {directorId,choice,production:work,invalidated}=c
+  const people=[directorId,writerId,reviewerId]
+  check(c.id===id&&people.every(canonicalId)&&new Set(people).size===3&&
+    Number.isSafeInteger(version)&&version>0&&Number.isSafeInteger(c.revision)&&c.revision>0&&
+    invalidated instanceof AbortSignal&&!invalidated.aborted)
+  const director=actor.role==='admin'&&actor.actorId===directorId
+  const writer=actor.role==='sales'&&actor.actorId===writerId
+  const reviewer=actor.role==='admin'&&actor.actorId===reviewerId
+  check(director||writer||reviewer)
+  const project=scope&&await checkCreativeCase(scope,assigned)
+  const selected=()=>project?digest([selection(assigned),project.series]):selection(assigned)
+  const key=selected()
+  const previous=digest(link)
+  check(link?link.selection===key:director&&!work)
+  const stage=link?.stage??'selected'
+  const copy=work&&await inspectProduction(work,c,reviewer?actor:undefined)
+  const edition=work&&copy?{
+    requestId:copy.job.request_id,revision:copy.job.revision,
+    series:digest([work.event.sourceId,work.event.lead.clientId,work.event.lead.contactId,work.policy]),
+    seal:digest([bindingRecord(copy.binding),copy.attempt,copy.draft,copy.prior,copy.finishedAt,
+        ...(project?.media?[key]:[])]),
+  }:null
+  if(copy)check(copy.job.owner_id===writerId&&copy.binding.reviewerId===reviewerId)
+  const unchanged=link&&'edition' in link&&sameEdition(link.edition,edition)
+  const history=project?caseHistory(assigned,copy):null
+  let action:'brief'|'submit'|'resubmit'|'review'|null=null
+  if(!link)action='brief'
+  else if(link.stage==='briefed'){
+    check(!copy||(!copy.assessment&&!copy.prior))
+    if(writer&&copy)action='submit'
+  }else if(link.stage==='submitted'){
+    check(unchanged&&copy&&!copy.assessment)
+    if(reviewer)action='review'
+  }else if(link.stage==='returned'&&!unchanged){
+    check(edition&&copy?.prior&&!copy.assessment&&copy.prior.decision==='revise'&&
+      copy.prior.requestId===link.edition.requestId&&digest(copy.prior)===link.assessment&&
+      edition.series===link.edition.series&&edition.revision>link.edition.revision)
+    if(writer)action='resubmit'
+  }else{
+    check(unchanged&&copy?.assessment&&digest(copy.assessment)===link.assessment&&
+      copy.assessment.decision===({adopted:'recommend',returned:'revise',held:'hold'} as const)[link.stage])
+  }
+
+  const token=digest([actor,version,key,previous,edition,...(project?[project.version]:[])])
+  async function confirm(recheckActor?:()=>Promise<void>){
+    await project?.reread(copy)
+    if(recheckActor)await recheckActor()
+    const verified=await copy?.recheck()
+    function validate(at:number){
+      verified?.()
+      project?.current(at)
+      const latest=history?.at(-1)
+      if(latest)check(latest.at<=at)
+      check(validTime(at)&&withinRights(choice.validUntil,at)&&(!copy||at>=copy.finishedAt)&&
+        assigned.version===version&&assigned.campaign===c&&c.production===work&&
+        selected()===key&&digest(assigned.link)===previous&&
+        c.invalidated===invalidated&&!invalidated.aborted)
+    }
+    validate(work?work.source.now():c.original.source.now())
+    return {validate,decide(command:Command,at:number):Change{
+      validate(at)
+      function change(step:Step,review:Change['review']=null):Change{
+        const entry={actorId:actor.actorId,fromVersion:version,at,step}
+        return {link:{...step,selection:key,...(project?{history:[...(link?.history??[]),entry]}:{})},review}
+      }
+      if(action==='brief'&&command.action==='brief')return change({stage:'briefed'})
+      check(edition&&copy)
+      if((action==='submit'||action==='resubmit')&&command.action===action)
+        return change({stage:'submitted',edition})
+      check(action==='review'&&'review' in command&&actor.actorId===reviewerId)
+      const assessment={...reviewInput(command,!!copy.prior),at,reviewerId,requestId:edition.requestId}
+      const stage=command.action==='adopt'?'adopted':command.action==='return'?'returned':'held'
+      return change({stage,edition,assessment:digest(assessment)},
+        {binding:copy.binding,assessment,attempt:copy.attempt})
+    }}
+  }
+  return {director,project,stage,history,edition,action,token,copy,link,key,confirm}
+}
+
+// The host must already own the private CRM connection and the two
+// existing records. All reads under pin (including source/archive) are local
+// to tx. Pin the authenticated human separately from the CRM owner, and keep
+// assignment, grant, rights and pending draft fixed through commit. A host
+// without a shared transaction must not supply this writer.
+export interface CreativePersistence extends Database {
+  pin(tx:Transaction,dealId:string,campaignId:string):Promise<Readonly<{
+    actor:StaffScope;scope:Omit<Scope,'ownerDb'>;assigned:Assignment
+  }>|null>
+  // Compare and set the matching unreviewed archive attempt and original
+  // request version, respectively. Return affected rows. No nested commits.
+  assess(tx:Transaction,review:NonNullable<Change['review']>):Promise<number>
+  replace(tx:Transaction,campaignId:string,fromVersion:number,link:Link):Promise<number>
+}
+
+export function createCaseCreativeStore(reader:Omit<CaseCreativeStore,'commit'>,
+  storage:CreativePersistence,planning:CreativePlanReader):CaseCreativeStore{
+  check(typeof window==='undefined')
+  return {
+    async resolve(actor,id){
+      const scope=await reader.resolve(actor,id)
+      return scope&&{...scope,planning:{actor,reader:planning}}
+    },
+    current:reader.current.bind(reader),
+    report:reader.report?.bind(reader),measurement:reader.measurement?.bind(reader),
+    get accounting(){return reader.accounting},
+    async commit(actor,expected,decide,opened){
+      check(opened&&canonicalId(opened.dealId)&&canonicalId(expected.campaign.id))
+      const {dealId,token}=opened
+      const {id}=expected.campaign
+      const from=expected.version
+      return storage.transaction(async tx=>{
+        async function read(version:number){
+          const pinned=await storage.pin(tx,dealId,id)
+          check(pinned&&pinned.actor.actorId===actor.actorId&&pinned.actor.role===actor.role&&
+            pinned.scope.target.dealId===dealId&&pinned.assigned.version===version)
+          const checked=await inspectAssignment(pinned.actor,id,pinned.assigned,
+            {...pinned.scope,ownerDb:tx,planning:{actor:pinned.actor,reader:planning}})
+          return {...checked,assigned:pinned.assigned}
+        }
+        const current=await read(from)
+        check(current.action&&current.token===token)
+        if(current.action==='brief'){
+          const {baseline,trial,choice,original}=current.assigned.campaign
+          check((await readCreativeTask(actor,baseline,trial,choice,original)).state==='brief')
+        }
+        const {validate}=await current.confirm()
+        const at=await databaseTime(tx)
+        validate(at)
+        const {review,link}=decide(at)
+        const history=link.history
+        const entry=history?.at(-1)
+        check(entry&&entry.fromVersion===from&&entry.at===at&&entry.actorId===actor.actorId&&
+          digest(history!.slice(0,-1))===digest(current.link?.history??[])&&link.selection===current.key)
+        if(current.action==='review'){
+          const {copy}=current
+          check(copy&&review&&review.attempt===copy.attempt&&
+            bindingRecord(review.binding)===bindingRecord(copy.binding)&&
+            review.assessment.requestId===copy.job.request_id&&review.assessment.reviewerId===actor.actorId&&
+            review.assessment.at===at)
+          requireReview(review.assessment)
+          check(await storage.assess(tx,structuredClone(review))===1)
+        }else check(!review&&link.stage===(current.action==='brief'?'briefed':'submitted'))
+        check(await storage.replace(tx,id,from,structuredClone(link))===1)
+        // Read our own writes before allowing the host to commit. A missing
+        // review, conflicting revision or changed consent rolls both back.
+        const saved=await read(from+1)
+        check(saved.link&&digest(saved.link)===digest(link)&&saved.key===current.key&&
+          digest(saved.project?.version)===digest(current.project?.version)&&
+          sameEdition(saved.edition,current.edition)&&
+          digest(saved.copy?.assessment??null)===digest(review?.assessment??null))
+        const final=await saved.confirm()
+        final.validate(await databaseTime(tx))
+        return saved.link
+      })
+    },
+  }
 }
 
 export function createCreativeHandoff(store:CreativeStore|null=null,identify=staffForLeads){
@@ -134,49 +303,10 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
     const id=scope?scope.campaignId:input
     const assigned=await store.current(actor,id)
     check(assigned)
-    const {campaign:c,writerId,reviewerId,version,link}=assigned
-    const {directorId,choice,production:work,invalidated}=c
-    const people=[directorId,writerId,reviewerId]
-    check(c.id===id&&people.every(canonicalId)&&new Set(people).size===3&&
-      Number.isSafeInteger(version)&&version>0&&Number.isSafeInteger(c.revision)&&c.revision>0&&
-      invalidated instanceof AbortSignal&&!invalidated.aborted)
-    const director=actor.role==='admin'&&actor.actorId===directorId
-    const writer=actor.role==='sales'&&actor.actorId===writerId
-    const reviewer=actor.role==='admin'&&actor.actorId===reviewerId
-    check(director||writer||reviewer)
-    const project=scope&&await checkCreativeCase(scope,assigned)
-    const selected=()=>project?digest([selection(assigned),project.series]):selection(assigned)
-    const key=selected()
-    const previous=digest(link)
-    check(link?link.selection===key:director&&!work)
-    const stage=link?.stage??'selected'
-    const copy=work&&await inspectProduction(work,c,reviewer?actor:undefined)
-    const edition=work&&copy?{
-      requestId:copy.job.request_id,revision:copy.job.revision,
-      series:digest([work.event.sourceId,work.event.lead.clientId,work.event.lead.contactId,work.policy]),
-      seal:digest([bindingRecord(copy.binding),copy.attempt,copy.draft,copy.prior,copy.finishedAt]),
-    }:null
-    if(copy)check(copy.job.owner_id===writerId&&copy.binding.reviewerId===reviewerId)
-    const unchanged=link&&'edition' in link&&sameEdition(link.edition,edition)
-    const history=project?caseHistory(assigned,copy):null
-    let action:'brief'|'submit'|'resubmit'|'review'|null=null
-    if(!link)action='brief'
-    else if(link.stage==='briefed'){
-      check(!copy||(!copy.assessment&&!copy.prior))
-      if(writer&&copy)action='submit'
-    }else if(link.stage==='submitted'){
-      check(unchanged&&copy&&!copy.assessment)
-      if(reviewer)action='review'
-    }else if(link.stage==='returned'&&!unchanged){
-      check(edition&&copy?.prior&&!copy.assessment&&copy.prior.decision==='revise'&&
-        copy.prior.requestId===link.edition.requestId&&digest(copy.prior)===link.assessment&&
-        edition.series===link.edition.series&&edition.revision>link.edition.revision)
-      if(writer)action='resubmit'
-    }else{
-      check(unchanged&&copy?.assessment&&digest(copy.assessment)===link.assessment&&
-        copy.assessment.decision===({adopted:'recommend',returned:'revise',held:'hold'} as const)[link.stage])
-    }
-
+    const {campaign:c}=assigned
+    const {directorId,choice,production:work}=c
+    const inspected=await inspectAssignment(actor,id,assigned,scope)
+    const {director,project,stage,history,edition,action,token,copy,link}=inspected
     // Verify the adopted edition and its full review history before reading
     // the director's media and cost records. Neither writer nor reviewer
     // needs either source to inspect the handoff.
@@ -187,25 +317,14 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
     },identify):null
     if(report)check(report.state===(work?'production':'brief'))
 
-    const token=digest([actor,version,key,previous,edition,...(project?[project.version]:[])])
-    await project?.reread(copy)
-    const current=await login()
-    check(current.actorId===actor.actorId&&current.role===actor.role)
-    const verified=await copy?.recheck()
-    function validate(at:number){
-      verified?.()
-      project?.current()
-      const latest=history?.at(-1)
-      if(latest)check(latest.at<=at)
-      check(validTime(at)&&withinRights(choice.validUntil,at)&&(!copy||at>=copy.finishedAt)&&
-        assigned!.version===version&&assigned!.campaign===c&&c.production===work&&
-        selected()===key&&digest(assigned!.link)===previous&&
-        c.invalidated===invalidated&&!invalidated.aborted)
-    }
-    validate(work?work.source.now():c.original.source.now())
+    const {decide}=await inspected.confirm(async()=>{
+      const current=await login()
+      check(current.actorId===actor.actorId&&current.role===actor.role)
+    })
     const view={...limits,state:stage,action,version:action?token:null,option:choice.option,
       purpose:choice.purpose,brandVersion:choice.brandVersion,specRevision:choice.specRevision,
       rightsUntil:choice.validUntil,use:choice.use,selectedRevision:choice.revision,
+      ...(project?.media?{medium:project.media.medium,permissionUntil:project.media.validUntil}:{}),
       submittedRevision:project?(link&&'edition' in link?link.edition.revision:null):edition?.revision??null,
       adoptedRevision:stage==='adopted'?edition?.revision:null,
       observation:stage==='adopted'&&report?.state==='production'?report.observation:null,
@@ -213,22 +332,7 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
         report?.state==='production'&&report.observation?.values&&report.next===null?'observed':'hold'}:{}),
       ...(history?{history,draftRevision:edition?.revision??null}:{}),
       ...(action==='review'&&copy?{text:copy.draft.text}:{})} as const
-    return {actor,assigned,view,decide(command:Command,at:number):Change{
-      validate(at)
-      function change(step:Step,review:Change['review']=null):Change{
-        const entry={actorId:actor.actorId,fromVersion:version,at,step}
-        return {link:{...step,selection:key,...(project?{history:[...(link?.history??[]),entry]}:{})},review}
-      }
-      if(action==='brief'&&command.action==='brief')return change({stage:'briefed'})
-      check(edition&&copy)
-      if((action==='submit'||action==='resubmit')&&command.action===action)
-        return change({stage:'submitted',edition})
-      check(action==='review'&&'review' in command&&actor.actorId===reviewerId)
-      const assessment={...reviewInput(command,!!copy.prior),at,reviewerId,requestId:edition.requestId}
-      const stage=command.action==='adopt'?'adopted':command.action==='return'?'returned':'held'
-      return change({stage,edition,assessment:digest(assessment)},
-        {binding:copy.binding,assessment,attempt:copy.attempt})
-    }}
+    return {actor,assigned,view,decide}
   }
 
   return {
@@ -249,7 +353,7 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
           expected=digest(change.link)
           writing=true
           return change
-        })
+        },byCase?{dealId:id,token:version}:undefined)
         check(expected&&expected===digest(saved))
         return {...limits,state:'saved',action:'open'} as const
       }catch{

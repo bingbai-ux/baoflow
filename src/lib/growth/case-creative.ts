@@ -2,6 +2,7 @@ import { sameProduct } from '../contracts/catalog'
 import type { StaffScope } from '../contracts/work'
 import { stableRecord } from './archive'
 import { readCampaignPosting, type CaseOutcomeReader } from './case-outcome'
+import { checkCreativePlan, type CreativePlanReader } from './creative-plan'
 import type { CreativeStore } from './creative-handoff'
 import { CrmReadError, readCrmFields, type CrmTarget } from './crm'
 import { assignedCaseDraft, matchesIntake } from './desk'
@@ -16,6 +17,7 @@ type Report=NonNullable<Awaited<ReturnType<NonNullable<CreativeStore['report']>>
 type Scope=Readonly<{
   campaignId:string;target:CrmTarget;event:LeadEvent;source:SalesSource
   ownerDb:Parameters<typeof readCrmFields>[0];invalidated:AbortSignal
+  planning?:Readonly<{actor:StaffScope;reader:CreativePlanReader}>
 }>
 
 // Resolve only the signed-in operator's one existing assignment. The owner
@@ -65,8 +67,11 @@ export async function checkCreativeCase(scope:Scope,assigned:Assignment){
   }
   const first=await read()
   const scopeVersion=stableRecord(first)
+  const media=scope.planning&&await checkCreativePlan(scope.planning.reader,ownerDb,scope.planning.actor,
+    target,campaign,record.authorizationRevision)
   let verifyMeasurement:(()=>void)|undefined
-  function current(){
+  function current(at=source.now()){
+    media?.verify(at)
     requireActive(invalidated,campaign.invalidated)
     check(scope.invalidated===invalidated&&scope.ownerDb===ownerDb&&scope.source===source&&
       stableRecord([scope.campaignId,scope.target,scope.event])===identity&&stamp===source.authorizationStamp())
@@ -76,9 +81,10 @@ export async function checkCreativeCase(scope:Scope,assigned:Assignment){
   return {
     // An explicit correction may advance the draft and lead revision, but
     // cannot move a brief to another intake, contact, case or grant.
+    media,
     series:[target.dealId,target.requestId,production?.previous??event.eventId,
       target.lead.leadId,target.lead.clientId,target.lead.contactId,
-      target.evidenceVersion,record.authorizationRevision],
+      target.evidenceVersion,record.authorizationRevision,...(media?[media.stamp]:[])],
     version:[identity,scopeVersion,stamp],
     async receipt(store:CaseCreativeStore,actor:StaffScope,row:Report,identify:Parameters<typeof readCampaignPosting>[1]){
       current()
