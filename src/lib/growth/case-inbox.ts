@@ -1,7 +1,8 @@
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
 import { CrmReadError, type readCrmFields } from './crm'
-import { readCrmAccountTask } from './crm-account'
+import { createCompanyAccountTask, readCrmAccountTask } from './crm-account'
+import type { CompanyEvidenceReader } from './company-sources'
 import { readCrmReferral, readCrmReferralCases } from './crm-referral'
 import { assignedCaseDraft, createSalesDesk, hold, matchesIntake,
   type DeskServices, type DeskReceipt, type DeskStatus, type DeskView } from './desk'
@@ -13,6 +14,7 @@ import { conditions, type Review } from './review'
 // A missing service or inconclusive match is not evidence of an empty inbox.
 export type CaseDrafts=Omit<DeskServices,'claimed'> & {
   ownerDb:(actor:string)=>Promise<Parameters<typeof readCrmFields>[0]|null>
+  companyEvidence?:Pick<CompanyEvidenceReader,'declaration'|'company'>|null
 }
 
 export type CaseVersion=Readonly<{revision:number;draftVersion:string}>
@@ -31,7 +33,7 @@ function valid(v:CaseVersion){
 }
 
 // No caller-controlled CRM fields, planner, role or receipt IDs.
-export function createCaseInbox(services:CaseDrafts|Pick<CaseDrafts,'ownerDb'>|null=null,identify:typeof staffForLeads=staffForLeads){
+export function createCaseInbox(services:CaseDrafts|Pick<CaseDrafts,'ownerDb'|'companyEvidence'>|null=null,identify:typeof staffForLeads=staffForLeads){
   if(typeof window!=='undefined')throw Error('案件受付はサーバー専用です')
   const drafts=services&&'resolve' in services?services:null
   async function intake(dealId:string){
@@ -67,9 +69,25 @@ export function createCaseInbox(services:CaseDrafts|Pick<CaseDrafts,'ownerDb'>|n
     }
   }
 
+  // Only an unconfigured inbox may use the original CRM-only route. Keep
+  // both evidence readers attached to this same authenticated case request.
+  const configured=services&&'companyEvidence' in services
+  const evidence=services?.companyEvidence
+  const companyTask=services&&evidence?createCompanyAccountTask({
+    ownerDb:actor=>services.companyEvidence===evidence?services.ownerDb(actor):Promise.resolve(null),
+    declaration:scope=>evidence.declaration(scope),
+    company:scope=>evidence.company(scope),
+  },identify):null
   async function accountTask(dealId:string){
-    // No fallback from a failed dedicated check to a less detailed result.
     if(!services)return readSalesAccountTask(dealId,identify)
+    if(configured||'companyEvidence' in services){
+      const hold={status:'hold',canContact:false,canOrder:false,next:'担当と利用許可を確認する'} as const
+      if(!companyTask||services.companyEvidence!==evidence)return hold
+      const result=await companyTask(dealId)
+      if(services.companyEvidence!==evidence||result.status!=='checked')return hold
+      if(!result.declaration||!result.company||result.company.potentialJpy===null)return {...hold,next:result.next}
+      return result
+    }
     const checked=await ownerRead(dealId,readCrmAccountTask)
     if(!('result' in checked))return checked
     const {result}=checked

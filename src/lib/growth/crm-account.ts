@@ -145,7 +145,7 @@ export function createCompanyAccountTask(reader:CompanyEvidenceReader|null,ident
       const db=await reader.ownerDb(ownerId)
       if(!db)return hold
       let finish:Awaited<ReturnType<typeof companySources>>|undefined
-      await inspect(db,{actorId:ownerId,role:'sales'},dealId,async()=>{
+      const checked=await inspect(db,{actorId:ownerId,role:'sales'},dealId,async()=>{
         if((await identify())?.actor!==ownerId)throw new CrmReadError('mismatch')
         const current=await reader.ownerDb(ownerId)
         if(!current)throw new CrmReadError('unavailable')
@@ -153,7 +153,8 @@ export function createCompanyAccountTask(reader:CompanyEvidenceReader|null,ident
       },async(target,amount)=>{finish=await companySources(db,reader,ownerId,target,amount)})
       if(!finish)return hold
       const facts=finish()
-      const next=!facts.declaration?'本人の申告記録を確認する':!facts.company?'企業資料の利用根拠を確認する':
+      const next=checked.brand==='evidenceOnly'?'許諾に記録したブランドが今回の案件に当てはまるか確認する':
+        !facts.declaration?'本人の申告記録を確認する':!facts.company?'企業資料の利用根拠を確認する':
         facts.company.potentialJpy===null?'年間必要数と参考総額を確認する':null
       return {...facts,status:'checked',next} as const
     }catch{return hold}

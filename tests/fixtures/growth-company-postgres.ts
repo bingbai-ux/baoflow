@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createCaseInbox } from '../../src/lib/growth/case-inbox'
 import { createCompanyAccountTask } from '../../src/lib/growth/crm-account'
 import type { CompanyEvidenceReader } from '../../src/lib/growth/company-sources'
 import type { CrmTarget } from '../../src/lib/growth/crm'
@@ -36,20 +37,22 @@ export async function verifyCompanyEvidence(db:ExerciseDB,crm:CrmCommands,target
   const annual={...cleared(907),units:12000},reference={...cleared(908),units:100,netJpy:2533}
   const documents={directory:[account],signal,annual,reference,cleared:structuredClone([signal,annual,reference])}
   const company={identity:example.identity,product:paperCup,signal:example.signal,documents}
-  const open=createCompanyAccountTask({ownerDb,
+  // The sales case, not the form, provides the current company and actor.
+  const inbox=createCaseInbox({ownerDb,companyEvidence:{
     declaration:async()=>({scope,invalidated,data:self}),company:async()=>({scope,invalidated,data:company}),
-  },identify)
+  }},identify)
   // A potential entered by staff is still not a declaration by itself.
   const without=await empty(dealId)
   assert.ok(without.status==='checked'&&without.declaration===null)
-  const result=await open(dealId)
-  assert.ok(result.status==='checked')
+  const result=await inbox.accountTask(dealId)
+  assert.ok(result.status==='checked'&&'declaration' in result)
+  assert.deepEqual([result.company?.reference?.units,result.company?.reference?.netJpy],[100,2533])
   assert.deepEqual(result.declaration,{annualJpy:13200,source:'self',revision:1,
     updatedOn:provenance.updatedOn,recordedOn:day,checkedOn:day,purpose:'internal-sales'})
   assert.deepEqual([result.company?.signal.source,result.company?.annual?.units,result.company?.potentialJpy,
     result.annualSpendJpy,result.canContact,result.canOrder],['permitted',12000,303960,null,false,false])
   assert.doesNotMatch(JSON.stringify(result),/つばめ|corporationNumber|contactId|@/)
   control.abort()
-  const stopped=await open(dealId)
+  const stopped=await inbox.accountTask(dealId)
   assert.ok(stopped.status==='hold'&&!('declaration' in stopped)&&!('company' in stopped))
 }

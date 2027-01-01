@@ -1204,6 +1204,27 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   phase('first receipt',request)
   assert.deepEqual(request,admission)
   assert.deepEqual(await asSeller.request(dealId),admission)
+  if(salesAssigned){
+    // A recorded request opens only its own registered company sources.
+    // The record here has no separate declaration or published documents.
+    const reads=[]
+    const companyEvidence={
+      async declaration(scope){reads.push(['self',scope.ownerId,scope.target]);return null},
+      async company(scope){reads.push(['files',scope.ownerId,scope.target]);return null},
+    }
+    const record={...issuer,companyEvidence}
+    const assigned=connectAssignedSales(bindIssuedSales(assignment,()=>record))
+    const lookup=login=>createSalesWorkflow(assigned.runtime,login.identify).inbox.accountTask(dealId)
+    assert.equal((await lookup(independent)).status,'hold')
+    assert.deepEqual(reads,[])
+    const missing=await lookup(operator)
+    assert.equal(missing.status,'hold')
+    assert.doesNotMatch(JSON.stringify(missing),/Jpy|declaration|company/)
+    assert.deepEqual(reads,[['self',assignment.ownerId,target],['files',assignment.ownerId,target]])
+    record.companyEvidence=null
+    assert.equal((await lookup(operator)).status,'hold')
+    assert.equal(reads.length,2)
+  }
   assert.equal((await asSeller.caseTask(dealId)).note,'原稿の準備中')
   assert.equal(before,calls)
   step='case / common draft claim'

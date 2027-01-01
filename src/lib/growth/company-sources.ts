@@ -81,7 +81,10 @@ export async function companySources(db:Db,reader:CompanyEvidenceReader,ownerId:
     declaration:self?{...provenance(self),annualJpy:self.annualJpy,recordedOn:profile.recordedOn}:null,
     company:facts?{signal:{...provenance(facts.signal),trigger:facts.signal.trigger},
       annual:facts.annual?{...provenance(facts.annual),units:facts.annual.units}:null,
-      reference:facts.reference?provenance(facts.reference):null,potentialJpy:facts.potentialJpy}:null,
+      // The reference is a single documented lot. Neither this amount nor
+      // the annual projection is a sale, a price grant or a purchase record.
+      reference:facts.reference?{...provenance(facts.reference),unit:facts.reference.unit,
+        units:facts.reference.units,netJpy:facts.reference.netJpy}:null,potentialJpy:facts.potentialJpy}:null,
     annualSpendJpy:null,canContact:false,canOrder:false,
   } as const
   return ()=>{

@@ -21,7 +21,7 @@ type EvidenceSource=Readonly<{
   product:Product;authorizationStamp:SalesSource['authorizationStamp'];research?:SalesSource['research']
 }>
 
-export type SalesHost=Pick<SalesRuntime,'ownerDb'|'policy'|'planner'|'brandLibrary'> & {
+export type SalesHost=Pick<SalesRuntime,'ownerDb'|'policy'|'planner'|'brandLibrary'|'companyEvidence'> & {
   // Explicit opt-in to #11's scoped functions. Legacy exercises supply
   // externally acquired leases and never perform a general claim here.
   jobs?:'targeted'
@@ -94,6 +94,7 @@ export function createSalesRuntime(host:SalesHost):SalesRuntime{
   return {
     storage,policy:host.policy,planner:host.planner,brandLibrary:host.brandLibrary,
     ownerDb:owner=>host.ownerDb(owner),
+    ...('companyEvidence' in host?{companyEvidence:host.companyEvidence}:{}),
     async proposed(actor,target){
       const current=await grant({dealId:target.dealId})
       if(!current||current.assignment.ownerId!==actor||!same(current.assignment.target,target))return null

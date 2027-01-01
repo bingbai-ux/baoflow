@@ -19,7 +19,7 @@ type Ticket=Readonly<{jobId:string;ownerId:string;requestId:string;attempt:numbe
 type Recovery=NonNullable<Awaited<ReturnType<NonNullable<DraftRegistry['recovery']>>>>
 type Concession=Readonly<{jobId:string;scope:Delivery;state:'unsent'|'unknown';evidenceId:string;invalidated:AbortSignal}>
 type Connection=NonNullable<Awaited<ReturnType<SalesHost['ownerDb']>>>
-export type AssignedSales=Pick<SalesHost,'evidence'|'planner'|'brandLibrary'|'policy'> & {
+export type AssignedSales=Pick<SalesHost,'evidence'|'planner'|'brandLibrary'|'policy'|'companyEvidence'> & {
   ownerId:string;dealId:string;db:Connection
   // Re-read all mutable inputs on this transaction. The revocation channel
   // covers changes while preparing a draft outside the transaction.
@@ -64,7 +64,8 @@ export function bindIssuedSales(original:DraftAssignment,read:()=>AssignedSales|
   const {db,ownerId,dealId,current,budget,expense,recovery,evidence,policy,planner,
     brandLibrary,delivery,communication}=source
   const owners=()=>[source.current,source.budget,source.expense,source.recovery,source.evidence,
-    source.delivery,source.communication,source.brandLibrary,db.query,db.transaction,planner.generate]
+    source.delivery,source.communication,source.brandLibrary,db.query,db.transaction,planner.generate,
+    'companyEvidence' in source,source.companyEvidence,source.companyEvidence?.declaration,source.companyEvidence?.company]
   const bound=owners(),terms=stableRecord([policy,planner.kind,planner.version])
   const revoked=current.call(source,structuredClone(assignment))
   const active=()=>{
@@ -122,6 +123,7 @@ export function bindIssuedSales(original:DraftAssignment,read:()=>AssignedSales|
   }
   return {
     ownerId,dealId,db:connection,policy,
+    ...('companyEvidence' in source?{companyEvidence:source.companyEvidence}:{}),
     current(a){
       match(a)
       const signal=current.call(source,a)
@@ -297,7 +299,31 @@ export function connectAssignedSales(source:AssignedSales){
     requireActive(signal)
     return {...budget,expense}
   })
+  // Only a current registered assignment can open the independent company
+  // records. A new lead revision needs its own registration, even if the
+  // assigned seller, company and entered amount are unchanged.
+  const documents=source.companyEvidence
+  type Company=NonNullable<typeof documents>
+  const declare=documents?.declaration,research=documents?.company
+  async function published<T extends {invalidated:AbortSignal}>(scope:Parameters<Company['company']>[0],
+    read:()=>Promise<T|null>){
+    const verify=()=>check(scope.ownerId===ownerId&&scope.target.dealId===dealId&&
+      source.companyEvidence===documents&&documents?.declaration===declare&&documents?.company===research)
+    verify()
+    const grant=await db.transaction(tx=>find(tx,true))
+    check(grant&&same(grant.assignment.target,scope.target))
+    verify()
+    const row=await read()
+    verify()
+    requireActive(grant.revoked)
+    return row&&{...row,invalidated:AbortSignal.any([grant.revoked,row.invalidated])}
+  }
+  const companyEvidence:Company|null=documents&&declare&&research?{
+    declaration:key=>published(key,()=>declare.call(documents,key)),
+    company:key=>published(key,()=>research.call(documents,key)),
+  }:null
   const runtime=createSalesRuntime({
+    ...('companyEvidence' in source?{companyEvidence}:{}),
     jobs:'targeted',policy:source.policy,planner:source.planner,brandLibrary:source.brandLibrary,
     evidence:a=>source.evidence(a),ownerDb:async id=>id===ownerId?db:null,
     storage:{...storage,registry},

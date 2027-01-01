@@ -21,7 +21,7 @@ type Materials=Pick<NonNullable<Awaited<ReturnType<DeskServices['resolve']>>>,
 // Provided once per server request. The caller of a case operation supplies
 // only the deal and, when applicable, the version they saw and their decision.
 // Neither the actor nor a claim, a reviewer or a model comes from a form.
-export type SalesRuntime=Pick<DeskServices,'planner'|'policy'> & {
+export type SalesRuntime=Pick<DeskServices,'planner'|'policy'> & Pick<CaseDrafts,'companyEvidence'> & {
   ownerDb:(owner:string)=>Promise<Database|null>
   storage:CrmArchiveStore
   reviewRequest:NonNullable<DeskServices['reviewRequest']>
@@ -45,6 +45,7 @@ function connect(runtime:SalesRuntime){
   const archives=new Map<string,{db:Database;stamp:string;archive:GrowthArchive}>()
   return {
     policy:runtime.policy,planner:runtime.planner,ownerDb:actor=>runtime.ownerDb(actor),
+    ...('companyEvidence' in runtime?{companyEvidence:runtime.companyEvidence}:{}),
     reviewRequest:(...args)=>runtime.reviewRequest(...args),
     async resolve(request,actor){
       if(!canonicalId(request)||!canonicalId(actor))return null
