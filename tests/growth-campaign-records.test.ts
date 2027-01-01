@@ -212,12 +212,13 @@ test('G03/G05/G07/K05/K08 | 同じ成約の発行原価・初稿と改稿・媒�
     const hidden=async(actor?:Parameters<typeof identify>[0])=>{
       const view=await display(actor)
       assert.equal(view.state,'hold')
-      assert.doesNotMatch(JSON.stringify(view),/Jpy|companyId|attribution|period/)
+      assert.doesNotMatch(JSON.stringify(view),/Jpy|companyId|attribution|period|measurement|caseMinutes|impressions|clicks|visits|discussions/)
     }
-    const shown=async()=>{
+    const shown=async(clicks=2)=>{
       const fee=basis==='additional'?60:0
       assert.deepEqual(await display(),{state:'matched',companyId,period,attribution:{basis:'signed',medium:'web',wonOn},
-        actual:{bookedJpy:2533,returnedNetJpy:0,grossProfitJpy,acquisitionJpy:112+fee,contributionJpy},
+        measurement:{executedOn:wonOn,observedOn:wonOn,impressions:28,clicks,visits:2,discussions:1},
+        actual:{bookedJpy:2533,returnedNetJpy:0,caseMinutes:30,grossProfitJpy,acquisitionJpy:112+fee,contributionJpy},
         estimate:null,costs:{media:{additionalJpy:100,inGrossJpy:0},production:{additionalJpy:12,inGrossJpy:8},
           referral:{additionalJpy:fee,inGrossJpy:60-fee}}})
     }
@@ -260,6 +261,19 @@ test('G03/G05/G07/K05/K08 | 同じ成約の発行原価・初稿と改稿・媒�
     await projected()
     assert.deepEqual([costs,referral.reads.review,referral.reads.payment],[1,2,2])
     await shown()
+    if(basis==='additional'){
+      // A recorded zero is independent of observed visits. A missing
+      // measurement or missing attribution cannot expose a partial summary.
+      const {clicks}=s.channel,{attribution}=s.records
+      s.channel.clicks=0
+      await shown(0)
+      Object.assign(s.channel,{clicks:null})
+      await hidden()
+      s.channel.clicks=clicks
+      s.records.attribution=async()=>null
+      await hidden()
+      s.records.attribution=attribution
+    }
     referral.review.returnedNetJpy=100
     await denied()
     referral.review.returnedNetJpy=0

@@ -110,8 +110,10 @@ export function readCampaignOutcome(dealId:string,source:CampaignOutcomeSource|n
 // or of a causal lift. Never infer a fee by subtracting other categories.
 function display({observation,costs}:Matched,{companyId,period}:Selection,{statement,selected,medium}:Evidence){
   const issue=statement?.costIssue
-  const {values,accounting}=observation
-  if(!issue||!medium||!values||!accounting||!selected?.outcome)return hold
+  const {values,accounting,executedOn,observedOn,impressions,clicks,visits,discussions}=observation
+  if(!issue||!medium||!values||!accounting||!selected?.outcome||
+    executedOn!==period.from||observedOn!==period.through||
+    impressions===null||clicks===null||visits==null||discussions==null)return hold
   const charges=new Map(issue.expenses.map(line=>[line.id,line]))
   const split=(total:number,extra:number)=>({additionalJpy:extra,inGrossJpy:total-extra})
   const referral=split(0,0)
@@ -126,10 +128,13 @@ function display({observation,costs}:Matched,{companyId,period}:Selection,{state
     else fee.inGrossJpy+=line.jpy
   }
   const {grossProfitJpy,acquisitionJpy,contributionJpy}=values
-  const {bookedJpy,returnedNetJpy}=accounting
+  // Keep measured traffic separate from attribution. Work is the corrected
+  // time within this period, never a lifetime total or an inferred zero.
+  const {bookedJpy,returnedNetJpy,caseMinutes}=accounting
   return {state:'matched',companyId,period:{from:period.from,through:period.through},
+    measurement:{executedOn,observedOn,impressions,clicks,visits,discussions},
     attribution:{basis:'signed',medium,wonOn:issue.wonOn},
-    actual:{bookedJpy,returnedNetJpy,grossProfitJpy,acquisitionJpy,contributionJpy},estimate:null,
+    actual:{bookedJpy,returnedNetJpy,caseMinutes,grossProfitJpy,acquisitionJpy,contributionJpy},estimate:null,
     costs:{media:split(costs.mediaJpy,costs.additionalMediaJpy),
       production:split(costs.productionJpy,costs.additionalProductionJpy),referral,...support}} as const
 }
