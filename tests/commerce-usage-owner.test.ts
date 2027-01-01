@@ -3,19 +3,20 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import type { CheckoutSession } from '../src/lib/commerce/customer-checkout'
 import { readUsageStatement, type UsageOriginals, type UsageCommand } from '../src/lib/commerce/usage'
-import { bindBuyerUsage, type UsageIssuer } from '../src/lib/commerce/usage-owner'
+import { bindBuyerUsage, createBuyerUsageAction, type UsageIssuer } from '../src/lib/commerce/usage-owner'
 import { sampleUsageContext } from './fixtures/commerce-usage'
 
-test('本人の任意申告は最新版だけを更新。応答不明は再照会し、訂正・撤回後の旧版を補充へ渡さない',async()=>{
-  const {scope,offer,permission,nowMs}=sampleUsageContext()
+function fixture(){
+  const {scope,offer,permission:issued,nowMs}=sampleUsageContext()
+  const permission={...issued}
   assert.ok(offer.packing)
   const master={
     product:{...offer.product,basis:{kind:'approved' as const,reference:'test-product'}},
     packing:{...offer.packing,basis:{kind:'approved' as const,reference:'test-packing'}},
   }
-  let actor=scope.actorId
+  const state={actor:scope.actorId,lost:false,stop:false,saves:0}
   const db={
-    auth:{async getUser(){return {data:{user:{id:actor}},error:null}}},
+    auth:{async getUser(){return {data:{user:{id:state.actor}},error:null}}},
     rpc(name:string){
       assert.equal(name,'phase1_customer_workspace')
       const page=[{section:'account',id:'account',company_id:scope.clientId,ordinal:0,payload:{
@@ -28,7 +29,7 @@ test('本人の任意申告は最新版だけを更新。応答不明は再照�
   type Row=NonNullable<Awaited<ReturnType<UsageOriginals['declaration']>>>['record']
   let row:Row={scope,master,available:true,expected,current:null}
   const grant=new AbortController()
-  let edition=new AbortController(),lost=false,stop=false,saves=0
+  let edition=new AbortController()
   const originals:UsageOriginals={
     nowMs:()=>nowMs,permission:async()=>({record:permission,invalidated:grant.signal}),
     declaration:async()=>({record:row,invalidated:edition.signal}),
@@ -44,37 +45,42 @@ test('本人の任意申告は最新版だけを更新。応答不明は再照�
         staged={...row,...change}
         return true
       }})
-    if(stop)grant.abort()
+    if(state.stop)grant.abort()
     validate()
     if(staged!==row){
-      saves++
+      state.saves++
       edition.abort()
       edition=next
       row=staged
-      if(lost)throw Error('応答不明')
+      if(state.lost)throw Error('応答不明')
     }
   }}
-  const service=bindBuyerUsage(db,master,issuer)
   const read=()=>readUsageStatement(scope,master,originals)
+  return {db,master,issuer,permission,scope,expected,state,read}
+}
+
+test('本人の任意申告は最新版だけを更新。応答不明は再照会し、訂正・撤回後の旧版を補充へ渡さない',async()=>{
+  const {db,master,issuer,scope,expected,state,read}=fixture()
+  const service=bindBuyerUsage(db,master,issuer)
   const daily={kind:'share',agreed:true,usage:{period:'day',text:'10'}} as const
   const monthly={...daily,usage:{period:'month',text:'300'}} as const
   const held={state:'held'},recheck={state:'recheck'}
   assert.deepEqual(await service.read(),{state:'read',expected,current:null,available:true})
   assert.equal(await read(),null)
-  actor=randomUUID()
+  state.actor=randomUUID()
   assert.deepEqual(await service.change(expected,daily),held)
-  actor=scope.actorId
+  state.actor=scope.actorId
   assert.deepEqual(await service.change(expected,{...daily,agreed:false} as unknown as UsageCommand),held)
-  assert.equal(saves,0)
-  lost=true
+  assert.equal(state.saves,0)
+  state.lost=true
   assert.deepEqual(await service.change(expected,daily),recheck)
-  lost=false
+  state.lost=false
   assert.deepEqual(await service.change(expected,daily),recheck)
   const latest=await service.read(),first=await read()
   assert.ok(latest.state==='read'&&latest.current?.revision===1&&first)
   assert.deepEqual(first.statement,latest.current)
   assert.deepEqual(await bindBuyerUsage(db,master,issuer).change(expected,daily),held)
-  assert.equal(saves,1)
+  assert.equal(state.saves,1)
   const revised=await service.change(latest.expected,monthly)
   assert.ok(revised.state==='read'&&revised.current?.quantity===300&&first.invalidated.aborted)
   const second=await read()
@@ -82,8 +88,55 @@ test('本人の任意申告は最新版だけを更新。応答不明は再照�
   const removed=await service.change(revised.expected,{kind:'withdraw'})
   assert.ok(removed.state==='read'&&removed.current===null&&second.invalidated.aborted)
   assert.equal(await read(),null)
-  stop=true
+  state.stop=true
   assert.deepEqual(await service.change(removed.expected,daily),recheck)
-  assert.equal(saves,3)
-  assert.equal(row.current,null)
+  assert.equal(state.saves,3)
+  assert.equal(await read(),null)
+})
+
+test('本人表示は元の値・期間・単位と照合版だけ。会社の指定や同意・商品・梱包の差替えを確定しない',async()=>{
+  const {db,master,issuer,scope,permission,state,read}=fixture()
+  const catalog={offer:async()=>({...master,price:null})}
+  const open=()=>createBuyerUsageAction(async()=>db,master.packing,catalog,issuer)
+  const action=open(),held={state:'held'}
+  const initial=await action({kind:'read'})
+  assert.ok(initial.state==='read')
+  assert.match(initial.version,/^[a-f0-9]{64}$/)
+  assert.deepEqual(initial,{state:'read',version:initial.version,unit:master.product.unit,usage:null})
+  const usage={period:'month',text:'1.000000'} as const
+  const save={kind:'share',version:initial.version,agreed:true,usage} as const
+  state.actor=randomUUID()
+  assert.deepEqual(await action({kind:'read'}),held)
+  state.actor=scope.actorId
+  const mixed={...save,clientId:scope.clientId}
+  assert.deepEqual(await action(mixed),held)
+  assert.deepEqual(await action({...save,usage:{text:'0.03333333',period:'day'}}),held)
+  permission.untilMs--
+  assert.deepEqual(await action(save),held)
+  permission.untilMs++
+  const original=master.product.basis.reference
+  master.product.basis.reference+='-2'
+  assert.deepEqual(await action(save),held)
+  master.product.basis.reference=original
+  master.packing.unitsPerCarton++
+  assert.deepEqual(await action(save),held)
+  assert.equal(state.saves,0)
+  const selected=await action({kind:'read'})
+  assert.ok(selected.state==='read')
+  state.lost=true
+  const submitted={...save,version:selected.version}
+  assert.deepEqual(await action(submitted),{state:'recheck'})
+  state.lost=false
+  const current=await open()({kind:'read'})
+  assert.ok(current.state==='read')
+  assert.deepEqual(current,{state:'read',version:current.version,unit:master.product.unit,usage})
+  assert.notEqual(current.version,selected.version)
+  assert.deepEqual(await open()(submitted),held)
+  assert.equal(state.saves,1)
+  const prior=await read()
+  assert.ok(prior&&prior.statement.period==='month'&&prior.statement.quantity===1000000&&prior.statement.scale===1000000)
+  const removed=await action({kind:'withdraw',version:current.version})
+  assert.ok(removed.state==='read'&&removed.usage===null&&prior.invalidated.aborted)
+  assert.deepEqual(await open()({kind:'read'}),removed)
+  assert.equal(await read(),null)
 })

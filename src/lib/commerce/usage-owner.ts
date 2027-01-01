@@ -1,8 +1,9 @@
-import type { ClientScope } from '../contracts/work'
+import { sameProduct, type PackingKey } from '../contracts/catalog'
+import type { ClientScope, SupplyReader } from '../contracts/work'
 import { customerWorkspace } from '../portal/customer-workspace'
 import { sameBuyer, stableStamp } from './checkout'
 import type { CheckoutSession } from './customer-checkout'
-import { requestNumber } from './draft'
+import { isRecord, requestNumber, reviewFingerprint } from './draft'
 import { activeUsagePermission, changeUsageDeclaration, inspectUsageDeclaration, type UsageCommand, type UsageOriginals } from './usage'
 
 type Key=Parameters<UsageOriginals['permission']>[0]
@@ -38,23 +39,29 @@ async function buyer(db:CheckoutSession):Promise<ClientScope>{
 // Private server binding. No purchase, quote or cart depends on a statement.
 // A lost reply leads only to an authenticated read of the current edition.
 export function bindBuyerUsage(db:CheckoutSession,master:Master|null,issuer:UsageIssuer|null){
+  const access=usageAccess(db,master,issuer)
+  return {read:()=>access(),change:(expected:Version,command:UsageCommand)=>access({expected,command})}
+}
+
+function usageAccess(db:CheckoutSession,master:Master|null,issuer:UsageIssuer|null,selectedBuyer?:ClientScope){
   const held={state:'held'} as const,recheck={state:'recheck'} as const
   const selected=master&&stableStamp([master.product,master.packing])
   let busy=false,uncertain=false,bound:ClientScope|undefined
-  async function access(input?:{expected:Version;command:UsageCommand}){
+  return async (input?:({expected:Version}|{version:string})&{command:UsageCommand})=>{
     if(typeof window!=='undefined'||!issuer||!master?.packing||busy)return held
     if(input&&uncertain)return recheck
     busy=true
     let saving=false
     try{
       const change=input&&structuredClone(input)
-      const owner=await buyer(db)
+      const owner=selectedBuyer??await buyer(db)
       check(!bound||sameBuyer(bound,owner))
       bound=owner
       const {sku,specRevision,unit}=master.product
       const key=Object.freeze({actorId:owner.actorId,clientId:owner.clientId,sku,specRevision,unit,
         packingRevision:master.packing.packingRevision})
       let entered=false,validated=false,verify:(()=>Projection)|undefined,result:Projection|undefined
+      let version:string|undefined
       await issuer.transact(key,async tx=>{
         check(!entered)
         entered=true
@@ -72,23 +79,33 @@ export function bindBuyerUsage(db:CheckoutSession,master:Master|null,issuer:Usag
         check(prior&&prior.invalidated instanceof AbortSignal&&!prior.invalidated.aborted&&active()&&
           nowMs>=opened&&grant.invalidated===consent&&!consent.aborted)
         const context={scope:owner,offer:tx.master,permission,nowMs}
-        const next=change?changeUsageDeclaration(context,prior.record,change.expected,change.command):
+        // A customer sees only a comparison value, never the internal
+        // evidence or grant. Compare inside the same locked transaction.
+        const fingerprint=(row:Projection)=>reviewFingerprint({
+          stamp:stableStamp(['buyer-usage',owner,selected,permission,row.expected,row.current]),
+        })
+        const expected=change&&'expected' in change?change.expected:structuredClone(prior.record.expected)
+        if(change&&'version' in change)
+          check(selectedBuyer&&change.version===await fingerprint(prior.record))
+        const next=change?changeUsageDeclaration(context,prior.record,expected,change.command):
           inspectUsageDeclaration(context,prior.record)
+        if(selectedBuyer)version=await fingerprint(next)
         let current=prior
         if(change){
+          check(active()&&!consent.aborted&&!prior.invalidated.aborted)
           saving=true
-          if(!await tx.save(change.expected,structuredClone(next))){saving=false;throw Error('申告の版を確認してください')}
+          if(!await tx.save(expected,structuredClone(next))){saving=false;throw Error('申告の版を確認してください')}
           const staged=await tx.declaration(key)
           check(staged)
           current=staged
         }
-        const version=current.invalidated
+        const edition=current.invalidated
         check(sameBuyer(owner,await buyer(db)))
         verify=()=>{
           const now=tx.nowMs()
           check(active()&&now>=nowMs&&grant.invalidated===consent&&!consent.aborted&&
-            stableStamp([grant.record])===stableStamp([permission])&&version instanceof AbortSignal&&
-            current.invalidated===version&&!version.aborted)
+            stableStamp([grant.record])===stableStamp([permission])&&edition instanceof AbortSignal&&
+            current.invalidated===edition&&!edition.aborted)
           const row=inspectUsageDeclaration({...context,nowMs:now},current.record)
           check(stableStamp([row])===stableStamp([next]))
           return row
@@ -100,11 +117,48 @@ export function bindBuyerUsage(db:CheckoutSession,master:Master|null,issuer:Usag
       })
       check(validated&&result)
       uncertain=false
-      return {state:'read',...result} as const
+      return {state:'read',...result,...(version?{version}:{})} as const
     }catch{
       if(saving)uncertain=true
       return uncertain?recheck:held
     }finally{busy=false}
   }
-  return {read:()=>access(),change:(expected:Version,command:UsageCommand)=>access({expected,command})}
+}
+
+export type BuyerUsageCommand=Readonly<{kind:'read'}|({version:string}&UsageCommand)>
+
+// Private composition for a selected catalog edition. The browser cannot
+// select a buyer or supply its own product, permission or storage adapter.
+export function createBuyerUsageAction(session:()=>Promise<CheckoutSession>,selection:PackingKey,
+  catalog:SupplyReader|null,issuer:UsageIssuer|null){
+  const {sku,specRevision,packingRevision}=selection
+  const held={state:'held'} as const
+  return async (input:BuyerUsageCommand)=>{
+    try{
+      if(typeof window!=='undefined'||!catalog||!issuer)return held
+      const command=structuredClone(input)
+      if(command.kind==='read')check(isRecord(command,['kind']))
+      else check((command.kind==='share'?isRecord(command,['kind','version','agreed','usage']):
+        command.kind==='withdraw'&&isRecord(command,['kind','version']))&&
+        typeof command.version==='string'&&/^[a-f0-9]{64}$/.test(command.version))
+      const db=await session(),owner=await buyer(db)
+      const offer=await catalog.offer(owner,{sku,specRevision})
+      check(offer?.packing&&sameProduct(offer.product,{sku,specRevision})&&offer.packing.packingRevision===packingRevision)
+      const master=structuredClone({product:offer.product,packing:offer.packing})
+      const access=usageAccess(db,master,issuer,owner)
+      const result=await access(command.kind==='read'?undefined:{version:command.version,
+        command:command.kind==='withdraw'?{kind:'withdraw'}:{kind:'share',agreed:command.agreed,usage:command.usage}})
+      if(result.state!=='read')return result
+      check(result.version)
+      const {current,version}=result
+      const view={state:'read',unit:master.product.unit,version} as const
+      if(!current)return {...view,usage:null}
+      // Restore the entered decimal and period exactly. A rounded day/month
+      // display must never become a new declaration.
+      const places=String(current.scale).length-1
+      const digits=String(current.quantity).padStart(places+1,'0')
+      const text=places?digits.slice(0,-places)+'.'+digits.slice(-places):digits
+      return {...view,usage:{text,period:current.period}}
+    }catch{return held}
+  }
 }
