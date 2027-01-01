@@ -402,12 +402,32 @@ function filmExample(){
 function adminCase(){
   const start=original.indexOf("test('合成紙カップ2規格")
   if(start<0||original.split("actor('staff','sales')").length!==2)throw Error('Expected the isolated customer fixture')
+  // Request Tokyo dates on this synthetic case's own PostgREST calls.
+  // No database timezone or default on the application client is changed.
+  const readers=lines(17,19).replace('createClient(url,key,{auth:',
+    'createClient(url,key,{global:{fetch:businessDate},auth:')
+  if(!readers.includes('fetch:businessDate'))throw Error('Missing isolated accounting client')
   const setup=original.slice(start).replace('合成紙カップ2規格の個別校正と両便検収','担当管理者が既存請求と仕入受付を照会')
     .replace("actor('staff','sales')","actor('staff','admin')")
     // The case close and invoice screen use the Japanese business date.
     // Keep the dated inputs on that same day across the UTC date boundary.
     .replace('testInfo)=>{',`testInfo)=>{
-  const date=(n=0)=>new Date(Date.now()+n*86400000).toLocaleDateString('sv-SE',{timeZone:'Asia/Tokyo'})`)
+  const date=(n=0)=>new Date(Date.now()+n*86400000).toLocaleDateString('sv-SE',{timeZone:'Asia/Tokyo'})
+  const businessDate:typeof fetch=async(input,init)=>{
+    const to=new URL(input instanceof Request?input.url:String(input))
+    if(to.origin!=='http://127.0.0.1:56081')throw Error('Expected the local accounting service')
+    if(!to.pathname.startsWith('/rest/v1/'))return fetch(input,init)
+    const headers=new Headers(init?.headers??(input instanceof Request?input.headers:undefined))
+    const zone='timezone=Asia/Tokyo'
+    headers.append('Prefer',zone)
+    const result=await fetch(input,{...init,headers})
+    if(result.ok&&to.pathname.startsWith('/rest/v1/rpc/')&&
+      ['client_finance_command','factory_workflow_command'].includes(to.pathname.split('/').at(-1)??'')&&
+      !result.headers.get('Preference-Applied')?.split(',').some(s=>s.trim()===zone))
+      throw Error('Accounting request did not confirm the business timezone')
+    return result
+  }
+  ${readers}`)
   if(!setup.includes("timeZone:'Asia/Tokyo'"))throw Error('Missing accounting clock')
   return setup+'\n'+`
   const {preparePair}=await import('../hq-pair-agreement.mjs')
