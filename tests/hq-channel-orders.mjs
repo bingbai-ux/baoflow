@@ -7,6 +7,7 @@ import {PGlite} from '@electric-sql/pglite'
 import {prepareGrowthCrm} from './fixtures/growth-crm.ts'
 import {referralCase} from './fixtures/growth-crm-referral.ts'
 import {confirmedReorderExample} from './fixtures/commerce-confirmed-reorders.ts'
+import {createConfirmedReorderReader} from '../src/lib/commerce/confirmed-reorders.ts'
 import {sales} from './fixtures/standard-cup.ts'
 import {director,id,referralRecord,reviewer} from './fixtures/growth.ts'
 import {publishedExample} from './hq-cost-review.mjs'
@@ -78,7 +79,8 @@ async function reviewReturn(f,salesReader,writer,target,instant){
     revision:costIssue.revision,invalidated:accountingGrant.signal,
     lines:[{orderId:purchase.id,quoteId:line.quote_id,priceRevision:line.price_revision,state:'confirmed',costJpy:1800}]}
   let checks=0,appointed=false
-  const records={writer,ownerDb:salesReader.ownerDb,issuedCosts:publishedExample(db,issue,()=>checks++),
+  const records={writer,ownerDb:salesReader.ownerDb,confirmedReorder:salesReader.confirmedReorder,
+    issuedCosts:publishedExample(db,issue,()=>checks++),
     accounting:{async revision(){return statementRevision},async statement(){return statement}},
     async attribution(){return signature},
     exclusion:{async review(){return decision},async appointment(){return appointed?appointment:null}},
@@ -176,13 +178,31 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
       }}
     }}
     const login=async()=>({actor:sales.actorId,db:profile})
+    // The two assignments are prepared before either desk opens. Neither
+    // desk can choose a buyer, supply an order or approve its own access.
+    const project=await assigned(repeat)
+    const audits=[]
+    const grants=[sales,director].map(viewer=>({
+      subject:structuredClone({viewer,owner:sales,...project}),stop:new AbortController(),
+    }))
+    let amendment=false,correction=0,cancelled=false
+    const confirmedReorder=createConfirmedReorderReader(async query=>{
+      const grant=grants.find(g=>g.subject.viewer.actorId===query.viewer.actorId)
+      if(!grant)return null
+      audits.push(query.viewer.role)
+      if(amendment){amendment=false;correction++}
+      return {subject:grant.subject,invalidated:grant.stop.signal,buyer:f.buyer,repeat:f.second,source:f.source}
+    })
     const reader={
+      confirmedReorder,
       ownerDb:async actor=>actor===sales.actorId?db:null,
       async history(actor,target){
         assert.deepEqual(actor,sales)
         assert.equal(target.dealId,repeat)
-        return {acquisition:f.first,cases:[initial,await sale(f.second,f.next,false),followUp],
-          invalidated:new AbortController().signal,reorder:await f.read()}
+        const renewed=await sale(f.second,f.next,false)
+        renewed.edition.saleRevision+=correction
+        if(cancelled)Object.assign(renewed.outcome,{state:'cancelled',bookedJpy:null})
+        return {acquisition:f.first,cases:[initial,renewed,followUp],invalidated:new AbortController().signal}
       },
       async agreement(actor,ref){
         const project=await assigned(ref.dealId)
@@ -192,7 +212,13 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
       },
     }
     const desk=createPartnerDesk(reader,login)
+    // An approved order alone does not say how this customer ordered.
+    f.control.assigned=false
+    const pending=await desk(repeat)
+    assert.deepEqual([pending.bookedJpy,pending.selfJpy,pending.orders[1].channel],[5066,null,'unknown'])
+    f.control.assigned=true
     const before=await desk(repeat)
+    assert.ok(audits.length>=2&&audits.every(role=>role==='sales'))
     assert.deepEqual([before.status,before.acquired,before.bookedJpy,before.selfJpy],
       ['observed','referral',5066,2533])
     returned=100
@@ -207,11 +233,29 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
     assert.deepEqual(await desk(repeat),after)
     const {instant}=await crm.one(`select floor(extract(epoch from agreed_at)*1000)::bigint::text as instant
       from order_agreements where deal_id=$1 and status='agreed'`,[repeat])
-    await reviewReturn(f,reader,login,await assigned(repeat),Number(instant))
+    await reviewReturn(f,reader,login,project,Number(instant))
+    assert.ok(audits.filter(role=>role==='admin').length>=2,'manager reloads the independent buyer evidence')
+    // An accounting correction can keep the amount and change only its
+    // edition. A result spanning that cut must be withheld until reopened.
+    amendment=true
+    assert.equal((await desk(repeat)).status,'hold')
+    assert.equal(correction,1)
+    assert.deepEqual(await desk(repeat),after,'the same return is deducted exactly once')
+    // Remove only the link to self-service, then the separate buyer line.
+    f.self.abort()
+    const unlinked=await desk(repeat)
+    assert.deepEqual([unlinked.bookedJpy,unlinked.selfJpy,unlinked.orders[1].channel],[4966,null,'unknown'])
     f.later.abort()
     const withheld=await desk(repeat)
     assert.deepEqual([withheld.bookedJpy,withheld.selfJpy,withheld.orders[1].channel,withheld.canPay],
       [4966,null,'unknown',false])
+    // Only the separate sales correction withdraws the sale. The original
+    // agreement and the independent first order are still readable.
+    cancelled=true
+    correction++
+    const reversed=await desk(repeat)
+    assert.deepEqual([reversed.recognized,reversed.bookedJpy,reversed.orders[1].state,
+      reversed.orders[1].bookedJpy,reversed.canPay],[1,2533,'cancelled',null,false])
     await referral.stop()
     assert.equal((await desk(repeat)).status,'hold')
   }finally{await db.close()}
