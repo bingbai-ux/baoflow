@@ -29,6 +29,9 @@ export interface OutcomeRecords extends Pick<SalesPartnerSource,'ownerDb'>{
       Promise<Statement&{readonly saleRevision:number}|null>
   }
   attribution?:CaseOutcomeReader['signedConversion']
+  // Explicit null keeps the issued-campaign route on hold until #19 can
+  // confirm current access. Leave absent only for existing non-issued reads.
+  issuedCosts?:CaseOutcomeReader['issuedCosts']
   partner?:PartnerRecords
 }
 
@@ -75,6 +78,7 @@ export function connectCostedOutcomeRecords(records:OutcomeRecords,costs:CostSou
 
 export function connectOutcomeRecords(records:OutcomeRecords):CaseOutcomeReader{
   return {
+    get issuedCosts(){return records.issuedCosts},
     revision:(...args)=>records.accounting.revision(...args),
     statement:(...args)=>records.accounting.statement(...args),
     async signedConversion(...args){

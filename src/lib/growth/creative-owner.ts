@@ -168,12 +168,17 @@ function connectOwner(service:AssignedCreative,dealId:string,identify:Session,as
         },
       }
       active()
-      return {actor,writerId,reviewerId,policy,scope:{campaignId,target,event:c.event,source,invalidated},
+      return {actor,writerId,reviewerId,policy,salesRequestId:assignment.requestId,
+        scope:{campaignId,target,event:c.event,source,invalidated},
         campaign:{...campaign,original:{...campaign.original,source:{...campaign.original.source,now:clock.now}}}}
     },
   }
   const worker=connectCreativeCase(host)
-  return {...worker,desk:createCaseCreativeHandoff(worker.store,identify,service.records,service.assets,service.approval)}
+  return {...worker,desk:createCaseCreativeHandoff(worker.store,identify,service.records,service.assets,service.approval),
+    reviewDesk(){
+      const {recheck,decideRevision}=createCaseCreativeHandoff(worker.reviewStore(),identify)
+      return {recheck,decideRevision}
+    }}
 }
 
 // Server entry. Only a case ID may come from the route. The session,

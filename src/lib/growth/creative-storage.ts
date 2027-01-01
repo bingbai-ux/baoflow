@@ -26,7 +26,7 @@ type Link=NonNullable<Assignment['link']>
 type Scope=NonNullable<Awaited<ReturnType<CaseCreativeStore['resolve']>>>
 type Current=Readonly<{
   actor:StaffScope; writerId:string; reviewerId:string; campaign:Omit<Campaign,'production'>
-  scope:Omit<Scope,'ownerDb'|'planning'>; policy:PilotPolicy
+  scope:Omit<Scope,'ownerDb'|'planning'>; policy:PilotPolicy;salesRequestId?:string
 }>
 export interface CreativeHost extends Pick<CaseCreativeStore,'accounting'|'report'|'measurement'> {
   db:Database & Transaction
@@ -205,7 +205,24 @@ function projection(tx:Transaction,f:Frame){
   return {actor:c.actor,scope:{...c.scope,source:current},assigned}
 }
 
-function connectStorage(host:CreativeHost){
+function connectStorage(host:CreativeHost,reviewQuota?:CreativeQuotaReader){
+  async function view(tx:Transaction,f:Frame){
+    const result=projection(tx,f)
+    if(!reviewQuota)return result
+    const {current:c,row,root}=f
+    // A completed correction is the only review target. Its original and
+    // its own charge must both belong to the first attempt of their ticket.
+    need(c.actor.role==='admin'&&c.actor.actorId===c.reviewerId&&typeof c.salesRequestId==='string'&&canonicalId(c.salesRequestId)&&
+      root.id!==row.id&&root.status==='done'&&row.status==='done'&&
+      root.attempts===1&&root.data.copy?.attempt===1&&row.attempts===1&&row.data.copy?.attempt===1&&
+      row.data.units!==null&&host.quota===reviewQuota)
+    const cost=await verifyCreativeQuota(reviewQuota,tx,quotaTarget(f),c.policy,row.data.units)
+    const reviewEvidence={
+      version:digest([c.salesRequestId,root.id,row.id,cost.receipt]),
+      current(at:number){need(host.quota===reviewQuota);cost.current(at)},
+    }
+    return {...result,assigned:{...result.assigned,reviewEvidence}}
+  }
   const frames=new WeakMap<Transaction,Frame>()
   const storage:CreativePersistence={
     transaction:run=>host.db.transaction(run),
@@ -214,7 +231,7 @@ function connectStorage(host:CreativeHost){
       need(id===c.campaign.id&&dealId===c.scope.target.dealId)
       const sealed=await frame(tx,c,true)
       frames.set(tx,sealed)
-      return projection(tx,sealed)
+      return view(tx,sealed)
     },
     async assess(tx,review){
       const sealed=frames.get(tx)
@@ -257,7 +274,7 @@ function connectStorage(host:CreativeHost){
       const c=await principal(host,host.db,false)
       need(c.campaign.id===campaignId&&same(actor,c.actor))
       const entity=await frame(host.db,c,false)
-      return projection(host.db,entity).assigned
+      return (await view(host.db,entity)).assigned
     },
     report:host.report?.bind(host),measurement:host.measurement?.bind(host),
     get accounting(){return host.accounting},
@@ -457,6 +474,10 @@ export function connectCreativeCase(host:CreativeHost){
   const recovery=connectCreativeRecovery(host.db,host.resolveRecovery.bind(host))
   return {
     store:connectStorage(host),
+    reviewStore(){
+      need(read&&host.quota===read)
+      return connectStorage(host,read)
+    },
     register:()=>host.db.transaction(tx=>register(host,tx)),
     produce:(engine:AgentExercise,model:ExerciseModel<DraftInput>)=>produce(host,read,engine,model),
     // These are private worker projections. The case UI uses handoff.open().

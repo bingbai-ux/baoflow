@@ -106,7 +106,7 @@ function scenario(){
   const reader=connectOutcomeRecords(records),identify=login(true)
   const read=createCaseOutcome(reader,identify)
   return {read:()=>read(dealId,period),campaign:()=>readCampaignPosting(reader,identify,conversion),
-    state,sale,edition,expenses,proof,approved,work,statement,records,signed,active,posted}
+    state,sale,edition,expenses,proof,approved,work,statement,records,signed,active,posted,bill,identify,conversion,reader}
 }
 
 test('G07/K08 管理者の案件と営業本人の採用明細、署名済み帰属、実働、会計を同じ期間で照合',async()=>{
@@ -157,5 +157,86 @@ test('未署名の帰属、売上版の訂正、同額別明細、営業の移�
     const s=scenario()
     change(s)
     await assert.rejects(s.campaign(),name)
+  }
+})
+
+
+// The director never uses the salesperson's credentials for the purchase
+// ledger. The issuer provides only the order-cost projection for this case.
+function issuedScenario(){
+  const s=scenario()
+  const {ref,wonOn}=facts
+  const companyId=id(105),live=new AbortController()
+  Object.assign(s.bill,{issuer:companyId})
+  s.expenses.push({id:9,basis:'additional',jpy:20})
+  const costIssue={companyId,evidenceId:'issued-case-costs',revision:12,saleRevision:7,
+    mediaEvidenceId:id(67),costRevision:2,wonOn,expenses:structuredClone(s.expenses)}
+  const creative={media:[{expenseId:8,basis:'additional' as const}],
+    drafts:[{expenseId:9,basis:'additional' as const,requestId:id(66),evidenceId:id(106),revision:4}]}
+  const signed=structuredClone({creative,costIssue})
+  Object.assign(s.proof,signed)
+  Object.assign(s.statement,{costIssue,creative})
+  const target={ref,period:{from:wonOn,through:wonOn},invoiceRevision:id(62),statementRevision:3,companyId}
+  const issued={...structuredClone(target),directorId:director.actorId,ownerId:sales.actorId,saleRevision:7,evidenceId:'issued-case-costs',revision:12,
+    invalidated:live.signal,currency:'JPY' as const,tax:'excluded' as const,lines:[{
+      orderId:id(107),quoteId:priceBook.tiers[0].quoteId,priceRevision:priceBook.priceRevision,
+      state:'confirmed' as const,costJpy:1800}]}
+  let reads=0
+  s.records.issuedCosts=async(actor,selected)=>{
+    reads++
+    assert.deepEqual(actor,director)
+    assert.deepEqual(selected,target)
+    return issued
+  }
+  const read=()=>readCampaignPosting(s.reader,s.identify,s.conversion,async()=>[{
+    evidenceId:id(106),requestId:id(66),revision:4,jobId:'14',attempt:1,model:'synthetic',units:1,
+    ownerId:sales.actorId,amountJpy:20,confirmed:true}])
+  return {...s,read,issued,live,costIssue,signature:signed.costIssue,reads:()=>reads}
+}
+
+test('G05/G07/K08 経理の発行原価・受注・営業の成約と集客費を同一会社で照合し、同額訂正も再署名まで保留',async()=>{
+  const s=issuedScenario()
+  const posting=await s.read()
+  assert.deepEqual(posting.values,{bookedJpy:2433,costJpy:1800,returnedNetJpy:100,caseMinutes:35,humanSeconds:null})
+  assert.deepEqual([posting.usageCosts?.media.additional,posting.usageCosts?.model.additional],[120,20])
+  assert.equal(s.reads(),1)
+  assert.doesNotMatch(JSON.stringify(posting),/orderId|companyId|issued-case-costs/)
+  s.issued.revision++
+  assert.throws(posting.confirm)
+  await assert.rejects(s.read())
+  s.costIssue.revision++
+  await assert.rejects(s.read())
+  s.signature.revision++
+  const current=await s.read()
+  current.confirm()
+  s.live.abort()
+  assert.throws(current.confirm)
+  const changes:Record<string,(row:typeof s)=>void>={
+    missing:r=>{r.records.issuedCosts=null},
+    unknown:r=>{r.records.issuedCosts=async()=>null},
+    unattributed:r=>{delete r.records.attribution},
+    otherIssuer:r=>Object.assign(r.bill,{issuer:id(108)}),
+    stalePeriod:r=>{r.issued.period.from='2026-12-01'},
+    staleStatement:r=>r.issued.statementRevision++,
+    staleSale:r=>r.issued.saleRevision++,
+    formerOwner:r=>Object.assign(r.issued,{ownerId:id(111)}),
+    changedSale:r=>{r.edition.saleRevision++;r.statement.saleRevision++},
+    changedMedia:r=>{r.conversion.media.costRevision++;r.proof.conversion.media.costRevision++},
+    changedAmount:r=>r.expenses[0].jpy++,
+    unconfirmed:r=>Object.assign(r.issued.lines[0],{state:'missing',costJpy:null}),
+    differentOffer:r=>{r.issued.lines[0].quoteId=id(109)},
+    ownerLost:r=>{r.state.after=()=>{r.state.writer=id(110)}},
+    revoked:r=>{r.state.after=()=>r.live.abort()},
+  }
+  for(const [name,change] of Object.entries(changes)){
+    const row=issuedScenario()
+    change(row)
+    await assert.rejects(row.read(),name)
+  }
+  for(const role of ['sales','reviewer']){
+    const row=issuedScenario()
+    row.state.role=role
+    await assert.rejects(row.read())
+    assert.deepEqual([row.state.reports,row.reads()],[0,0])
   }
 })

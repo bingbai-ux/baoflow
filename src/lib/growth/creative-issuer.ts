@@ -18,6 +18,12 @@ export type CreativeIssuer=Readonly<{
   invalidated:AbortSignal
 }>
 
+// A review never starts a worker or restarts a job. The independent
+// reviewer uses the existing completed draft and its registered assignment.
+export type CreativeReviewIssuer=Pick<CreativeIssuer,'dealId'|'invalidated'> & Readonly<{
+  service:Pick<CreativeIssuer['service'],'planning'|'writer'|'current'|'quota'|'retain'>
+}>
+
 function check(ok:unknown):asserts ok{
   if(!ok)throw Error('制作の受付・担当・権利・費用の発行元を再確認してください')
 }
@@ -30,16 +36,48 @@ export function connectIssuedCreativeService(session:CreativeSession,dealId:stri
   check(typeof window==='undefined'&&canonicalId(dealId))
   const issued=read()
   check(issued&&issued.dealId===dealId&&issued.service?.dispatch&&issued.service.planning&&issued.roster)
-  const {service,roster,invalidated}=issued
-  const {dispatch,planning,writer,current,quota,retain}=service
-  const owners=()=>[service.writer,service.current,service.retain,service.quota,planning.plan,planning.permit,
-    dispatch.original,dispatch.pin,dispatch.claimAssignedDraft,roster.original,roster.pin,roster.stopped]
+  const {service,roster}=issued
+  const {dispatch}=service
+  const {guarded,active,bindings}=bindOwners(issued,dealId,read,()=>{
+    check(issued.roster===roster&&service.dispatch===dispatch)
+    return [dispatch.original,dispatch.pin,dispatch.claimAssignedDraft,roster.original,roster.pin,roster.stopped]
+  })
+  return connectCreativeService(session,{
+    ...service,...bindings,
+    get dispatch(){active();return dispatch},
+    get quota(){active();return bindings.quota},
+  },dealId,identify,{
+    original:guarded(roster.original.bind(roster)),pin:guarded(roster.pin.bind(roster)),
+    stopped:guarded(roster.stopped.bind(roster)),
+  })
+}
+
+export function connectIssuedCreativeReview(session:CreativeSession,dealId:string,
+  read:()=>CreativeReviewIssuer|null,identify?:Parameters<typeof connectCreativeService>[3]){
+  check(typeof window==='undefined'&&canonicalId(dealId))
+  const issued=read()
+  check(issued&&issued.dealId===dealId&&issued.service?.planning)
+  const {bindings,active}=bindOwners(issued,dealId,read,()=>[])
+  return connectCreativeService(session,{
+    ...bindings,get quota(){active();return bindings.quota},
+    async current(tx,actor,id,lock){
+      if(actor.role!=='admin')return null
+      const record=await bindings.current(tx,actor,id,lock)
+      return record?.assignment.reviewerId===actor.actorId?record:null
+    },
+  },dealId,identify).reviewDesk()
+}
+
+function bindOwners(issued:CreativeReviewIssuer,dealId:string,read:()=>CreativeReviewIssuer|null,
+  additional:()=>readonly unknown[]){
+  const {service,invalidated}=issued
+  const {planning,writer,current,quota,retain}=service
+  const owners=()=>[service.writer,service.current,service.retain,service.quota,planning.plan,planning.permit,...additional()]
   const bound=owners()
   check(bound.every(owner=>typeof owner==='function'))
   const active=()=>{
     check(read()===issued&&issued.dealId===dealId&&issued.invalidated===invalidated&&
-      issued.service===service&&issued.roster===roster&&service.planning===planning&&
-      service.dispatch===dispatch&&owners().every((owner,i)=>owner===bound[i]))
+      issued.service===service&&service.planning===planning&&owners().every((owner,i)=>owner===bound[i]))
     requireActive(invalidated)
   }
   function guarded<Args extends unknown[],T>(readOwner:(...args:Args)=>Promise<T>){
@@ -51,11 +89,8 @@ export function connectIssuedCreativeService(session:CreativeSession,dealId:stri
     }
   }
   active()
-  const spending=guarded(quota.bind(service))
-  return connectCreativeService(session,{
-    ...service,
-    get dispatch(){active();return dispatch},
-    get quota(){active();return spending},
+  const bindings:CreativeReviewIssuer['service']={
+    quota:guarded(quota.bind(service)),
     planning:{plan:guarded(planning.plan.bind(planning)),permit:guarded(planning.permit.bind(planning))},
     writer:guarded(writer.bind(service)),
     current:guarded(current.bind(service)),
@@ -85,8 +120,6 @@ export function connectIssuedCreativeService(session:CreativeSession,dealId:stri
         },
       }
     },
-  },dealId,identify,{
-    original:guarded(roster.original.bind(roster)),pin:guarded(roster.pin.bind(roster)),
-    stopped:guarded(roster.stopped.bind(roster)),
-  })
+  }
+  return {active,guarded,bindings}
 }

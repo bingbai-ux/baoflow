@@ -16,6 +16,7 @@ import { requireActive } from './job-store'
 import { canonicalId } from './lead'
 import { projectOutcome, readRecordedOrder, type Outcome } from './outcome'
 import type { PartnerReader } from './partner'
+import { confirmIssuedCosts,type ReadIssuedOrderCosts } from './order-cost'
 import { readPartnerPosting,type PartnerPosting,type PartnerRecords } from './partner-outcome'
 import type { SalesQuota } from './sales-quota'
 
@@ -36,10 +37,18 @@ type CreativePosting=Readonly<{
   media:readonly ExpenseLine[]
   drafts:readonly (ExpenseLine&Readonly<{requestId:string;evidenceId:string;revision:number}>)[]
 }>
+// This link is supplied independently by the statement and signed
+// attribution. The signature also covers statementRevision, invoiceRevision,
+// the media window and the partner/creative posting identities.
+type CostIssue=Readonly<{
+  companyId:string;evidenceId:string;revision:number;saleRevision:number
+  mediaEvidenceId:string;costRevision:number;wonOn:string
+  expenses:readonly {id:number;basis:'additional'|'inGross';jpy:number}[]
+}>
 type Statement=Readonly<{
   directorId:string;ownerId:string;ref:OrderRef;period:Period;invoiceRevision:string
   revision:number;operationRevision:number;lines:readonly Posting[];invalidated:AbortSignal
-  partner?:PartnerPosting;creative?:CreativePosting
+  partner?:PartnerPosting;creative?:CreativePosting;costIssue?:CostIssue
 }>
 // Private read-only dependencies. Pin the director's assignment and the
 // current accounting period through the read. Replacements, even reversions,
@@ -49,11 +58,13 @@ type SalesRecords=Pick<PartnerReader,'ownerDb'|'agreement'|'history'>&{
   partner?:PartnerRecords
 }
 export type CaseOutcomeReader=(SalesRecords|{bindSales(actor:StaffScope,report:Statement):SalesRecords})&{
+  // If selected, only the issued read is permitted. No direct-cost fallback.
+  issuedCosts?:ReadIssuedOrderCosts|null
   // Private source verifies the unique attribution signature over these
   // exact fields. Revoke if the decision, link or any covered revision changes.
   signedConversion?(actor:StaffScope,ref:OrderRef,evidenceId:string):Promise<Readonly<{
     signature:'verified';conversion:Conversion;statementRevision:number;invoiceRevision:string
-    operationRevision:number;invalidated:AbortSignal;partner?:PartnerPosting;creative?:CreativePosting
+    operationRevision:number;invalidated:AbortSignal;partner?:PartnerPosting;creative?:CreativePosting;costIssue?:CostIssue
   }>|null>
   statement(actor:StaffScope,dealId:string,period:Period):Promise<Statement|null>
   revision(actor:StaffScope,dealId:string,period:Period):Promise<number|null>
@@ -69,9 +80,11 @@ function check(ok:unknown):asserts ok{
   if(!ok)throw Error('案件と同じ期間の原本を照合してください')
 }
 
-async function invoice(db:Session['db'],dealId:string,media?:Media){
+async function invoice(db:Session['db'],dealId:string,media?:Media,companyId?:string){
   // Read only the adopted lines and totals. Do not select the full invoice.
-  const query=db.from('order_agreements').select('id,deal_id,seq,revision:snapshot->>revision,lines:snapshot->lines,subtotal:snapshot->subtotal_jpy,tax:snapshot->tax_jpy,total:snapshot->total_jpy')
+  const fields='id,deal_id,seq,revision:snapshot->>revision,lines:snapshot->lines,subtotal:snapshot->subtotal_jpy,tax:snapshot->tax_jpy,total:snapshot->total_jpy'
+  const agreement=db.from('order_agreements')
+  const query=(companyId?agreement.select(`${fields},issuer:snapshot->issuer->>id`):agreement.select(fields))
     .eq('deal_id',dealId).eq('status','agreed')
   // A Japan date alone cannot exclude an earlier sale on the same day.
   // Compare in PostgreSQL to preserve sub-millisecond precision.
@@ -79,6 +92,7 @@ async function invoice(db:Session['db'],dealId:string,media?:Media){
     .lte('agreed_at',new Date(media.observedAt).toISOString())
   const result=await query.maybeSingle()
   check(!result.error&&result.data?.deal_id===dealId&&Array.isArray(result.data.lines))
+  if(companyId)check('issuer' in result.data&&result.data.issuer===companyId)
   const lines=result.data.lines.map(line=>{
     check(line&&typeof line==='object'&&!Array.isArray(line))
     const {quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy}=line
@@ -202,7 +216,14 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
       const report=await reader.statement(director,dealId,period)
       check(report&&report.directorId===staff.actor&&report.revision===revision&&same(report.period,period)&&
         report.ref.dealId===dealId&&canonicalId(report.ownerId)&&report.ownerId!==staff.actor)
-      const {invalidated}=report,stamp=stableRecord(report)
+      const {invalidated,costIssue}=report,stamp=stableRecord(report)
+      const issued=reader.issuedCosts
+      if(issued!==undefined||costIssue!==undefined){
+        check(issued&&conversion&&costIssue&&report.creative&&canonicalId(costIssue.companyId)&&
+          'saleRevision' in report&&amount(costIssue.saleRevision)&&costIssue.saleRevision>0&&
+          costIssue.saleRevision===report.saleRevision&&costIssue.mediaEvidenceId===conversion.media.evidenceId&&
+          amount(costIssue.costRevision)&&costIssue.costRevision>0&&costIssue.costRevision===conversion.media.costRevision)
+      }
       requireActive(invalidated)
       let verify:(()=>void)|undefined
       if(conversion){
@@ -215,7 +236,7 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
           check(proof.invalidated===live&&proof.signature==='verified'&&same(proof.conversion,conversion)&&
             proof.statementRevision===revision&&proof.invoiceRevision===report.invoiceRevision&&
             proof.operationRevision===report.operationRevision&&same(proof.partner,report.partner)&&
-            same(proof.creative,report.creative))
+            same(proof.creative,report.creative)&&same(proof.costIssue,costIssue))
         }
         verify()
       }
@@ -244,7 +265,7 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
         originals.set(other.dealId,await readRecordedOrder(sales,owner,outcome.ref,withdrawn))
       }
       const order=originals.get(dealId)!
-      const bill=await invoice(staff.db,dealId,conversion?.media)
+      const bill=await invoice(staff.db,dealId,conversion?.media,costIssue?.companyId)
       reconcile(bill,report,order,sale)
       const work=await operations(staff.db,report,sale.wonOn)
       const route=await readChannelSeries(db,owner,period.through,acquisition,
@@ -258,12 +279,24 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
         partner=await readPartnerPosting(sales.partner,db,owner,history.cases,selected,order,
           acquisition,report.partner,report.invoiceRevision)
       }
+      let verifyIssue:(()=>void)|undefined
+      if(costIssue){
+        check(issued&&sale.state==='recognized'&&costIssue.wonOn===sale.wonOn&&
+          costIssue.expenses.length&&same(selected.expenses,costIssue.expenses))
+        verify?.()
+        requireActive(invalidated,withdrawn)
+        verifyIssue=await confirmIssuedCosts(issued,director,{ref:report.ref,period,
+          invoiceRevision:report.invoiceRevision,statementRevision:revision},{...costIssue,ownerId:report.ownerId},
+          bill.lines.map(({quote_id,price_revision},i)=>({quote_id,price_revision,costJpy:report.lines[i].costJpy})))
+      }
       const verifyOwner=await sales.recheck?.()
       const current=await admin()
-      check(current.actor===director.actorId&&same(bill,await invoice(current.db,dealId,conversion?.media))&&
+      check(current.actor===director.actorId&&same(bill,await invoice(current.db,dealId,conversion?.media,costIssue?.companyId))&&
         header(await page(current.db,dealId,null))===work.version&&
         await reader.revision(director,dealId,period)===revision)
       const confirm=()=>{
+        check(reader.issuedCosts===issued)
+        verifyIssue?.()
         verifyOwner?.()
         verify?.()
         partner?.confirm()

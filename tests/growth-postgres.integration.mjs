@@ -1364,6 +1364,19 @@ async function caseWorkflow(left,right,crm,writer,sample,another,signIn,signInRe
     }),error=>error===rollback)
     assert.deepEqual(await assignedCrmTarget(right,assignment.ownerId,dealId),target)
     assert.deepEqual(await readContact(reentry),contact)
+    step='case / signed-in sales owner reads the accepted receipt and exact outgoing email, no delivery or reply'
+    const {withAcceptedCommunication}=require('./fixtures/growth-communication-pg.ts')
+    await withAcceptedCommunication(left,expectedKey,communication,async(read,withdraw)=>{
+      const consult=createAssignedSalesCase((staff,selected)=>resolveSales(staff,selected,left,read),reentry.identify)
+      const observed=await consult({action:'communication',dealId})
+      assert.deepEqual(observed,{state:'hold',next:'再送せず受付・到達と相手の記録を確認',
+        history:{link:null,submission:'accepted',arrival:null,reply:null,manual:null},
+        canSend:false,canRetry:false,canContact:false,canOrder:false})
+      withdraw()
+      const hidden=await consult({action:'communication',dealId})
+      assert.deepEqual([hidden.state,hidden.history,hidden.canSend,hidden.canRetry],['hold',null,false,false])
+    })
+    assert.deepEqual(await readContact(reentry),contact)
     step='case / withdrawal during the next read hides the original, no arrival or inbound lookup'
     withdrawOn=attributions+2
     const withheld=await readContact(reentry)

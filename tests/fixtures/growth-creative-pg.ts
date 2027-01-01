@@ -8,6 +8,7 @@ import { databaseTime } from '../../src/lib/growth/clock'
 import { createCaseCreativeHandoff } from '../../src/lib/growth/creative-handoff'
 import { createCreativeLibrary, type CreativeLibraryRecords } from '../../src/lib/growth/creative-library'
 import { connectCreativeService, type AssignedCreative } from '../../src/lib/growth/creative-owner'
+import { caseRecheck, createIssuedReviewSource } from '../../src/lib/growth/creative-recheck'
 import type { RecoveryRoster } from '../../src/lib/growth/creative-recovery'
 import { checkCreativeCommit, type CreativeSession } from '../../src/lib/growth/creative-transaction'
 import { assignedCrmTarget } from '../../src/lib/growth/crm-account'
@@ -169,7 +170,17 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       if(pin)checkCreativeCommit(tx,()=>pin.abort())
       return {campaign,event,assignment,record,product,policy:pilot,invalidated:pin?.signal??invalidated}
     }}
-    return connectCreativeService(session,host,dealId,identify,roster)
+    const worker=connectCreativeService(session,host,dealId,identify,roster)
+    if(!revise||edition===initial||expected.actorId!==reviewer.actorId)return worker
+    const issuer=host.quota?{dealId,invalidated,service:{...host,quota:host.quota}}:null
+    const source=createIssuedReviewSource(async(login,selected)=>
+      login.actor===reviewer.actorId&&selected===dealId?{session,read:()=>issuer}:null,identify)
+    const route=caseRecheck(dealId,reviewer.actorId,source,identify)
+    const desk:typeof worker.desk={...worker.desk,
+      recheck(selected){assert.equal(selected,dealId);return route.lookup()},
+      decideRevision(selected,...args){assert.equal(selected,dealId);return route.submit(...args)},
+    }
+    return {...worker,desk}
   }
 
   const writer=()=>connection(writerLogin,sales)
@@ -246,8 +257,11 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       assert.equal('correction' in await write().desk.open(dealId),false)
       assert.equal('correction' in await connection(manager,director,updated).desk.open(dealId),false)
       assert.equal((await write().desk.save(dealId,pending.version,adopt)).state,'hold')
+      const opened=await review().recheck(dealId)
+      assert.ok(opened.state==='review'&&opened.text===pending.text&&opened.previous===pending.correction.note)
       const outcome=exercise?await exercise(dealId,review):'adopted'
-      if(!exercise)assert.equal((await review().save(dealId,pending.version,adopt)).state,'saved')
+      if(!exercise)assert.deepEqual(await review().decideRevision(dealId,opened.stamp,opened.version,accepted),
+        {state:'adopted',stamp:opened.stamp})
       assert.ok(outcome==='held'||outcome==='adopted')
       for(const desk of [write().desk,review(),connection(manager,director,updated).desk]){
         const view=await desk.open(dealId)

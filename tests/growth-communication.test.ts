@@ -16,6 +16,8 @@ const request={id:id(911),receipt_id:attempt.id,provider_id:'synthetic-outbound'
 const arrival=(state:'delivered'|'undelivered')=>({request,
   result:{provider_id:request.provider_id,resultRef:'synthetic-event',state,at:receivedAt+30}})
 const date=(offset:number)=>new Date(receivedAt+offset).toISOString()
+const outgoing={id:attempt.communication_id,deal_id:dealId,author_user_id:String(actorId),
+  author_role:'staff',channel:'email',occurred_at:date(20)}
 const reply={id:id(910),updatedAt:date(41),matchedBy:actorId,channel:'email',
   inbound:{id:id(912),email_id:'synthetic-inbound'},receipt_id:attempt.id} as const
 const client={party:'client',purpose:'growth',language:'ja',recipientId:lead.contactId,attachments:[]} as const
@@ -32,6 +34,7 @@ function exercise(){
     evidence:{key,version:1,invalidated:revoked.signal,permission:'allowed',approved:client,recorded:client,
       linkId:null,attempt:null,arrival:null,reply:null,manual:null} as Evidence,
     submission:null as null|'accepted'|'unknown'|'rejected'|'attempting',authorRole:'staff',
+    outgoing:{...outgoing} as typeof outgoing|null,
     related:false,inbound:reply.inbound.email_id as string,reads:0,change:()=>{},sql:[] as string[]}
   const db={
     rpc(name:string){
@@ -65,7 +68,7 @@ function exercise(){
           created_at:date(1),expires_at:date(3600000),status:'active'},
         phase1_talk_receipts:{...attempt,deal_id:dealId,created_by:actorId,party:'client',factory_id:null,
           status:s.submission,created_at:date(10),finished_at:s.submission==='attempting'?null:date(20),
-          communication_id:s.submission==='accepted'?id(908):null},
+          communication_id:s.submission==='accepted'?id(908):null,outgoing:s.submission==='accepted'?s.outgoing:null},
         inbound_mails:{...reply.inbound,email_id:s.inbound,deal_id:dealId,party:'client',
           communication_id:reply.id,received_at:date(40)},
         deal_communications:s.evidence.reply?{id:id(910),deal_id:dealId,author_user_id:null,
@@ -74,7 +77,12 @@ function exercise(){
           {id:id(909),deal_id:dealId,author_user_id:actorId,author_role:s.authorRole,
           channel:'email',occurred_at:date(1),updated_at:date(2),delivery:s.related?{id:attempt.id}:null},
       }
-      return {select(fields:string){assert.doesNotMatch(fields,/body|subject|token/);return this},
+      return {select(fields:string){
+          assert.doesNotMatch(fields,/body|subject|token|address|provider_id/)
+          if(table==='phase1_talk_receipts')assert.ok(fields.includes(
+            'outgoing:deal_communications!communication_id(id,deal_id,author_user_id,author_role,channel,occurred_at)'))
+          return this
+        },
         eq(){return this},is(){return this},in(){return this},gte(){return this},lte(){return this},order(){return this},
         limit(n:number){return n===1?{error:null,count:3,data:[{version:3,owner_id:s.owner}]}:
           {error:null,count:2,data:[{version:1,action:'open',actor_id:actorId,request_id:target.requestId,
@@ -263,6 +271,27 @@ test('連絡 | 本人・担当・停止・原本の取消・対象の差替え�
     assert.deepEqual(await check(),denied,change)
     assert.ok(s.reads>0)
   }
+})
+
+test('受付と送信記録 | 原本の欠測・別の担当や案件・異なるメールは保留し再照会でも照合する',async()=>{
+  const {reader,s,check}=exercise()
+  s.submission='accepted'
+  s.evidence={...s.evidence,attempt}
+  reader.original=bindCommunicationRecords({attribution:reader.original})
+  assert.deepEqual((await check()).history,{...empty,submission:'accepted'})
+  s.outgoing=null
+  assert.deepEqual(await check(),denied)
+  for(const replacement of [{id:id(954)},{deal_id:id(955)},{author_user_id:reviewer.actorId},
+    {author_role:'client'},{channel:'phone'},{occurred_at:date(20).replace('Z','001Z')}]){
+    s.outgoing={...outgoing,...replacement}
+    assert.deepEqual(await check(),denied)
+  }
+  s.outgoing={...outgoing}
+  s.evidence={...s.evidence,reply}
+  let reads=0
+  s.change=()=>{if(++reads===2)s.outgoing=null}
+  assert.deepEqual(await check(),denied)
+  assert.equal(reads,2)
 })
 
 test('連絡原本 | 発行元不明は受付まで。原受付・配信番号・受信記録の一致だけを本人に返す',async()=>{

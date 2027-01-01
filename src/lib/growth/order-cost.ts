@@ -17,6 +17,51 @@ function check(ok:unknown):asserts ok{
 }
 const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
 
+// #19 authorizes the current director to read the issued projection. The
+// historical purchaser's permission never transfers to this caller. Keep
+// the issue revision distinct from the statement and the sales revision.
+type Issue=Readonly<{companyId:string;evidenceId:string;revision:number;saleRevision:number;ownerId:string}>
+export type ReadIssuedOrderCosts=(actor:StaffScope,target:Selection & Pick<Issue,'companyId'>)=>
+  Promise<(OrderCostResult & Issue)|null>
+
+function scoped(result:OrderCostResult,director:StaffScope,target:Selection){
+  requireActive(result.invalidated)
+  check(result.directorId===director.actorId&&result.currency==='JPY'&&result.tax==='excluded'&&
+    result.statementRevision===target.statementRevision&&result.invoiceRevision===target.invoiceRevision&&
+    same(result.ref,target.ref)&&same(result.period,target.period)&&Array.isArray(result.lines))
+}
+
+// Only the accounting owner can resolve all orders in an issued document.
+// Compare them with the independently verified #9 lines, never send guessed
+// order IDs to accounting or expose the returned orders to sales.
+export async function confirmIssuedCosts(read:ReadIssuedOrderCosts,actor:StaffScope,selected:Selection,
+  issue:Issue,lines:readonly {quote_id:string;price_revision:string;costJpy:number|null}[]){
+  check(typeof window==='undefined'&&actor.role==='admin'&&canonicalId(actor.actorId)&&canonicalId(issue.companyId)&&
+    typeof issue.evidenceId==='string'&&issue.evidenceId.trim()&&issue.evidenceId.trim()===issue.evidenceId&&
+    Number.isSafeInteger(issue.revision)&&issue.revision>0)
+  const target=structuredClone({...selected,companyId:issue.companyId})
+  const result=await read(actor,structuredClone(target))
+  check(result&&result.companyId===target.companyId&&result.evidenceId===issue.evidenceId&&
+    result.revision===issue.revision&&result.saleRevision===issue.saleRevision&&result.ownerId===issue.ownerId&&
+    lines.length&&lines.length===result.lines.length)
+  scoped(result,actor,target)
+  const {invalidated}=result,stamp=stableRecord(result)
+  const quotes=new Map(lines.map(line=>[line.quote_id,line]))
+  const orders=new Set<string>()
+  for(const item of result.lines){
+    const line=quotes.get(item.quoteId)
+    check(line&&canonicalId(item.orderId)&&!orders.has(item.orderId)&&line.price_revision===item.priceRevision&&
+      item.state==='confirmed'&&Number.isSafeInteger(item.costJpy)&&item.costJpy>=0&&line.costJpy===item.costJpy)
+    quotes.delete(item.quoteId)
+    orders.add(item.orderId)
+  }
+  check(!quotes.size)
+  return ()=>{
+    requireActive(invalidated)
+    check(result.invalidated===invalidated&&stamp===stableRecord(result))
+  }
+}
+
 async function mapping(db:SupabaseClient,director:StaffScope,{ref,invoiceRevision}:Selection){
   const {actorId}=director
   const {clientId,dealId,agreementId,seq}=ref
@@ -70,11 +115,9 @@ export async function readAssignedCosts(source:CostSource,actor:StaffScope,selec
     const result=await orderCosts(director,structuredClone({...scope,orders}))
     check(result)
     const {invalidated,lines}=result
-    requireActive(invalidated)
+    scoped(result,director,scope)
     const stamp=stableRecord(result)
-    check(result.directorId===director.actorId&&result.currency==='JPY'&&result.tax==='excluded'&&
-      result.statementRevision===statementRevision&&result.invoiceRevision===invoiceRevision&&
-      same(result.ref,ref)&&same(result.period,period)&&Array.isArray(lines)&&lines.length===orders.length)
+    check(lines.length===orders.length)
     const issued=new Map(lines.map(l=>[l.orderId,l]))
     const verified=orders.map(order=>{
       const entry=issued.get(order.orderId)

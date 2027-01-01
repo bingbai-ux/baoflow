@@ -190,17 +190,23 @@ async function history(db:Session['db'],file:Evidence){
   if(attempt!==null){
     check(canonicalId(attempt.id)&&latest&&latest.revision===attempt.revision&&
       instant(latest.at)>=receivedAt&&instant(latest.at)<=now)
+    // #9 writes the accepted outgoing message and receipt at the same
+    // instant. Read both through the staff login and the exact FK. This
+    // establishes the sender, never a provider result or a matched reply.
     const {data:r,error}=await db.from('phase1_talk_receipts')
-      .select('id,deal_id,revision,party,factory_id,status,created_at,created_by,finished_at,communication_id')
+      .select(`id,deal_id,revision,party,factory_id,status,created_at,created_by,finished_at,communication_id,
+        outgoing:deal_communications!communication_id(id,deal_id,author_user_id,author_role,channel,occurred_at)`)
       .eq('deal_id',dealId).eq('id',attempt.id).maybeSingle()
     check(!error&&r?.id===attempt.id&&r.deal_id===dealId&&r.created_by===actorId&&r.revision===latest.revision&&
       r.communication_id===attempt.communication_id&&r.party===a.party&&r.factory_id===latest.factoryId&&
       r.status===latest.state&&instant(r.created_at)===instant(latest.at)&&
       (r.status==='attempting'?r.finished_at===null:instant(r.finished_at)>=instant(r.created_at)&&instant(r.finished_at)<=now))
     if(r.status==='accepted'){
-      check(canonicalId(r.communication_id)&&manual?.id!==r.communication_id)
+      check(canonicalId(r.communication_id)&&manual?.id!==r.communication_id&&
+        same(r.outgoing,{id:r.communication_id,deal_id:dealId,author_user_id:actorId,
+          author_role:'staff',channel:'email',occurred_at:r.finished_at}))
       acceptedAt=instant(r.finished_at)
-    }else check(r.communication_id===null)
+    }else check(r.communication_id===null&&r.outgoing===null)
   }else check(!latest||(instant(latest.at)<receivedAt&&latest.state==='accepted'))
   if(arrival!==null){
     const {request,result}=arrival

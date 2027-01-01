@@ -30,6 +30,7 @@ type Entry=Readonly<{actorId:string;at:number;fromVersion:number;step:Step}>
 type Link=Readonly<{selection:string;history?:readonly Entry[]} & Step>
 type Assignment=Readonly<{
   campaign:Campaign;writerId:string;reviewerId:string;version:number;link:Link|null
+  reviewEvidence?:Readonly<{version:string;current(at:number):void}>
 }>
 type Change=Readonly<{link:Link;review:null|{binding:Binding;attempt:number;assessment:Assessment}}>
 export interface CreativeStore extends Pick<CampaignReader,'report'> {
@@ -171,13 +172,16 @@ async function inspectAssignment(actor:StaffScope,id:string,assigned:Assignment,
       copy.assessment.decision===({adopted:'recommend',returned:'revise',held:'hold'} as const)[link.stage])
   }
 
-  const token=digest([actor,version,key,previous,edition,...(project?[project.version]:[])])
+  const {reviewEvidence}=assigned
+  const token=digest([actor,version,key,previous,edition,...(project?[project.version]:[]),
+    ...(reviewEvidence?[reviewEvidence.version]:[])])
   async function confirm(recheckActor?:()=>Promise<void>){
     await project?.reread(copy)
     if(recheckActor)await recheckActor()
     const verified=await copy?.recheck()
     function validate(at:number){
       verified?.()
+      reviewEvidence?.current(at)
       project?.current(at)
       const latest=history?.at(-1)
       if(latest)check(latest.at<=at)
@@ -277,6 +281,7 @@ export function createCaseCreativeStore(reader:Omit<CaseCreativeStore,'commit'>,
         check(saved.link&&digest(saved.link)===digest(link)&&saved.key===current.key&&
           digest(saved.project?.version)===digest(current.project?.version)&&
           sameEdition(saved.edition,current.edition)&&
+          saved.assigned.reviewEvidence?.version===current.assigned.reviewEvidence?.version&&
           digest(saved.copy?.assessment??null)===digest(review?.assessment??null))
         const final=await saved.confirm()
         final.validate(await databaseTime(tx))
