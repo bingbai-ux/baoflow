@@ -1,6 +1,5 @@
 // Test-only projection. The customer never supplies signed records or a
 // connection. The isolated server can only reopen a prepared synthetic case.
-import {PGlite} from '@electric-sql/pglite'
 import {lstatSync,mkdirSync,realpathSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
@@ -87,7 +86,15 @@ export const checkoutFixture=exerciseIssuer({
     const dir=issuerPath()
     requireCase(!active)
     active=true
-    try{return new PGlite(dir)}catch(error){active=false;throw error}
+    try{
+      // The same native Node package used by the isolated fixture must
+      // resolve its own WASM. A browser bundle rewrites its file URLs.
+      const fromWorkspace=process.getBuiltinModule('node:module').createRequire(join(process.cwd(),'package.json'))
+      const {PGlite}=fromWorkspace('@electric-sql/pglite')
+      const db=new PGlite(dir)
+      await db.waitReady
+      return db
+    }catch(error){active=false;throw error}
   },
   async evidence(sql,claim){
     const {rows}=await sql.query('select sample from exercise_inspection where id=$1 and active',[claim.observed.sourceId])

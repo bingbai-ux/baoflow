@@ -167,6 +167,7 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
   const showPortal=async(db:SupabaseClient,step:'read'|'save'|'lookup'='read')=>{
     const {data,error}=await db.auth.getSession()
     if(error||!data.session)throw Error('Missing customer login')
+    let probe='login'
     const authContext=await browser.newContext({baseURL:'http://127.0.0.1:3200',serviceWorkers:'block'})
     try{
       await authContext.route('**/*',r=>new URL(r.request().url()).hostname==='127.0.0.1'?r.continue():r.abort())
@@ -189,22 +190,28 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
         if(!${approved})throw Error('Missing isolated receipt provider')
         const key=(name:string)=>review.getByRole('button',{name,exact:true})
         if(step==='save'){
+          probe='initial price'
           await key('もう一度注文する').click({timeout:12000})
+          probe='confirmed selection'
           await key('同じ仕様でカートに入れる').click({timeout:12000})
+          probe='cart'
           const cart=review.getByRole('main',{name:'再注文の確認'})
           await expect(cart).toContainText('2,787円')
           const fits=()=>review.evaluate(()=>[document.documentElement,...document.querySelectorAll('dialog[open]')]
             .every(el=>el.scrollWidth<=el.clientWidth+1))
           expect(await fits()).toBe(true)
           await review.screenshot({path:${JSON.stringify(join(root,'history-cart.png'))}})
+          probe='review'
           await key('注文内容を確認').click()
           await expect(cart.getByRole('heading',{name:'注文内容の確認'})).toBeVisible()
           await expect(cart).toContainText('注文・決済は発生しません。')
           await expect(cart).toContainText('2,787円')
           expect(await fits()).toBe(true)
           await review.screenshot({path:${JSON.stringify(join(root,'history-confirm.png'))}})
+          probe='save'
           await key('確認を完了').click()
         }
+        probe='read receipt'
         await expect(review.getByRole('heading',{name:'購入確認の控え',exact:true})).toBeVisible({timeout:12000})
         await expect(key('もう一度注文する')).toHaveCount(0)
         const saved=review.locator('.co-reference bdi')
@@ -217,6 +224,8 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
         }
         return id
       }
+    }catch{
+      throw Error('HQ authenticated reorder: '+step+' / '+probe)
     }finally{await authContext.close()}
   }
   const {tsImport}=await import('tsx/esm/api')
