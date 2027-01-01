@@ -851,7 +851,7 @@ async function installAssigned(left){
   const {readFileSync}=await import('node:fs')
   const {createHash}=await import('node:crypto')
   const pins={
-    'scripts/perf/jobs/draft.sql': 'c48cb3bba57834f94a4ea73d9604bba521c082ff38b729bddcec487dffac0a5c',
+    'scripts/perf/jobs/draft.sql': 'e7c42e05acd5ba9ad206095d82b79e0136a2ca53a3b52c20b800bd4d655dfd09',
     'scripts/phase1/sales-scope.sql': '494df14fab24a31216ab6a1f894ba93ad0effe9c4e700caf6b1eda5044f90872'
   }
   await setupJobs(left)

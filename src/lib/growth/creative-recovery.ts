@@ -141,7 +141,10 @@ async function receipt(tx:Transaction,d:Ticket,lock:boolean){
        and ((status='queued' and attempts=0) or status='review'
          or (status in ('running','done','failed') and attempts=1))
        and (status='running')=(lease_until is not null)
-       and (case when status='done' then result_id=request_id else result_id is null end)
+       and (case when status='done' then result_id=request_id
+              and jsonb_typeof(creative_archive->'copy')='object'
+              and jsonb_typeof(creative_archive->'units')='number'
+            else result_id is null and creative_archive @> '{"copy":null,"units":null}' end)
     ${lock?'for update nowait':''}`,[d.jobId,writerId,requestId,campaignId,revision,attempt,JSON.stringify(expected)])
   verify(rows.length===1&&['queued','running','done','review','failed'].includes(rows[0].status)&&
     typeof rows[0].expired==='boolean')
