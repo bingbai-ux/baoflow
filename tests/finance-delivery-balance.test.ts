@@ -5,7 +5,7 @@ import { PurchaseStock } from '../src/lib/finance/purchase-stock'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase,
   readReplenishmentByPurchase } from '../src/lib/finance/delivery-balance'
-import { bindStockUsageCatalog, createSupplyReader, issuedCaseSupply, issuedPurchaseSupply, readCaseSupply, readCaseUsageCatalog, readPurchaseSupply,
+import { bindOrderedStockCatalog, bindStockUsageCatalog, createSupplyReader, issuedCaseSupply, issuedPurchaseSupply, readCaseSupply, readCaseUsageCatalog, readPurchaseSupply,
   type PurchaseSupplyRecords, type SupplyIssuer, type SupplyRecords } from '../src/lib/finance/supply-records'
 import { carton, paperCup, priceBook } from './fixtures/standard-cup'
 
@@ -315,6 +315,48 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
       safetyUnits:4,warningDays:7,coverDays:2,minimumUnits:4,multiple:4}}),
     async usage(purchase){usageReads++;return {purchase,invalidated,record:entries()}},
   }
+  await t.test('営業の採用品を倉庫の発注・工場・顧客と照合し、取下げ後の復活では旧照会を無効にする',async()=>{
+    const assignment={salesId:actor,dealId:ref.dealId,orderId:uuid(4),from:received}
+    const purchase={...ref,...assignment,agreementRevision:'rev',variantId:'cup',specRevision:'spec',
+      itemId:selected.id,updatedAt:selected.updatedAt,unit:'個',asOf:today}
+    const first=await sources.catalog(purchase)
+    assert.ok(first)
+    const {adopted,master}=first.record
+    const key={companyId:buyer.clientId,dealId:ref.dealId,variantId:'cup',specRevision:'spec',quantity:100,
+      factoryId:'factory',productId:'cup-line',quoteId:'quote',priceRevision:'price'}
+    const entry={key,originalId:'original',decisionId:'adopted'}
+    const adoption={...entry,...master,salesId:actor,orderId:purchase.orderId,agreementRevision:'rev'}
+    const withdrawn=new AbortController()
+    let current=adoption,signal=withdrawn.signal
+    const issue=bindOrderedStockCatalog(async selection=>{
+      assert.deepEqual(selection,{id:ref.dealId,order:purchase.orderId})
+      return current
+    },async scope=>{
+      assert.deepEqual(scope,assignment)
+      return {...structuredClone(entry),purchase,adopted,invalidated:signal}
+    })
+    assert.equal(await issue('permission',assignment),null)
+    const {records}=issuedPurchaseSupply(assignment,issue)
+    const snapshot=await records.catalog(purchase)
+    assert.ok(snapshot)
+    assert.deepEqual(snapshot.record,{master,adopted,offer:{...master,price:null}})
+    const lookup=bindStockUsageCatalog(buyer,purchase,snapshot,records)
+    const found=await lookup(buyer,purchase.itemId)
+    assert.ok(found)
+    for(const change of [{salesId:'another'},{orderId:uuid(6)},{agreementRevision:'revision-2'},
+      {key:{...key,companyId:'billing'}},{key:{...key,factoryId:'elsewhere'}},{originalId:'other'},
+      {decisionId:'other'},{packing:{...packing,packingRevision:'other'}}]){
+      current={...adoption,...change}
+      assert.equal(await records.catalog(purchase),null)
+    }
+    current=adoption
+    withdrawn.abort()
+    assert.equal(await records.catalog(purchase),null)
+    signal=new AbortController().signal
+    assert.ok(await records.catalog(purchase))
+    assert.equal(found.invalidated.aborted,true)
+    assert.equal(await lookup(buyer,purchase.itemId),null)
+  })
   await t.test('本人の在庫商品を採用版で再読。許諾・申告・売価を渡さず、同一在庫の版違いは保留',async()=>{
     const purchase={...ref,salesId:actor,orderId:uuid(4),agreementRevision:'rev',variantId:'cup',specRevision:'spec',
       itemId:selected.id,updatedAt:selected.updatedAt,unit:'個',asOf:today,from:received}

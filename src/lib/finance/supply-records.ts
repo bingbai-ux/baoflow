@@ -36,6 +36,12 @@ export interface SupplyRecords {
 
 type CatalogRead=Awaited<ReturnType<SupplyRecords['catalog']>>
 
+function stockAdoption(purchase:Purchase,adopted:Report['adopted'],master:Report['master']){
+  return adopted.clientId===purchase.clientId && adopted.itemId===purchase.itemId && adopted.unit===purchase.unit &&
+    adopted.specRevision===purchase.specRevision && [adopted.locationId,adopted.productReference,
+      adopted.packingReference,master.product.catalogId].every(id) && matchesPurchaseMaster(purchase,adopted,master)
+}
+
 // The server retains the buyer, purchase and adoption shown for this shelf.
 // Commerce reauthenticates the buyer and checks their stock unit. No staff
 // grant or usage declaration is needed to identify the buyer's own item.
@@ -47,10 +53,7 @@ export function bindStockUsageCatalog(scope:Report['buyer'],purchase:Purchase,se
   function matches(row:NonNullable<CatalogRead>){
     const {master,adopted,offer}=row.record
     return stableSnapshot(row.purchase)===stamp && stableSnapshot([adopted,master])===edition &&
-      adopted.clientId===clientId && adopted.itemId===purchase.itemId && adopted.unit===purchase.unit &&
-      adopted.specRevision===purchase.specRevision && [adopted.locationId,adopted.productReference,
-        adopted.packingReference,master.product.catalogId].every(id) &&
-      matchesPurchaseMaster(purchase,adopted,master) && matchesStockMaster(master,offer)
+      stockAdoption(purchase,adopted,master) && matchesStockMaster(master,offer)
   }
   return async (owner:Report['buyer'],itemId:string)=>{
     if(typeof window!=='undefined'||!records||typeof catalog!=='function'||!selected||
@@ -202,6 +205,49 @@ export type IssuedSupplyRow=Readonly<{
 export type SupplyIssuer=(name:SourceName,assignment:Assignment)=>Promise<Readonly<{
   rows:readonly IssuedSupplyRow[];invalidated:AbortSignal
 }>|null>
+
+type CupLineKey=Readonly<{
+  dealId:string;companyId:string;factoryId:string;productId:string;variantId:string
+  specRevision:string;quoteId:string;priceRevision:string;quantity:number
+}>
+type AdoptionPin=Readonly<{key:CupLineKey;originalId:string;decisionId:string}>
+type ReadForStock=(selection:Readonly<{id:string;order:string}>)=>Promise<(AdoptionPin & Report['master'] &
+  Pick<Purchase,'salesId'|'orderId'|'agreementRevision'>)|null>
+type WarehouseCatalog=(assignment:Assignment)=>Promise<(AdoptionPin & Readonly<{
+  purchase:Purchase;adopted:Report['adopted'];invalidated:AbortSignal
+}>)|null>
+
+// The warehouse retains the exact adoption pinned to the stock item. It
+// must invalidate that binding on withdrawal or replacement, even if later
+// restored. The order reader independently rechecks the assigned salesperson.
+export function bindOrderedStockCatalog(readForStock:ReadForStock,warehouse:WarehouseCatalog):SupplyIssuer{
+  return async(name,assignment)=>{
+    if(typeof window!=='undefined'||name!=='catalog'||!assignment)return null
+    try{
+      const {salesId,dealId,orderId,from}=assignment
+      if(![salesId,dealId,orderId].every(id)||!isoDay(from))return null
+      const row=await warehouse({salesId,dealId,orderId,from})
+      if(!row||!(row.invalidated instanceof AbortSignal)||row.invalidated.aborted)return null
+      const {purchase,adopted,key,originalId,decisionId,invalidated}=row
+      // companyId is the deal's client_id, never a billing company.
+      if(purchase.salesId!==salesId||purchase.dealId!==dealId||purchase.orderId!==orderId||purchase.from!==from||
+        ![purchase.clientId,purchase.agreementId,purchase.agreementRevision,purchase.itemId,purchase.updatedAt,
+          key.factoryId,key.productId,key.variantId,key.specRevision,key.quoteId,key.priceRevision,originalId,decisionId].every(id)||
+        !amount(purchase.seq,1)||!isoDay(purchase.asOf)||!amount(key.quantity,1)||key.dealId!==dealId||
+        key.companyId!==purchase.clientId||key.variantId!==purchase.variantId||key.specRevision!==purchase.specRevision)return null
+      const pinned=stableSnapshot(row)
+      const selected=await readForStock({id:dealId,order:orderId})
+      if(!selected||row.invalidated!==invalidated||invalidated.aborted||stableSnapshot(row)!==pinned||
+        assignment.salesId!==salesId||assignment.dealId!==dealId||assignment.orderId!==orderId||assignment.from!==from||
+        selected.salesId!==salesId||selected.orderId!==orderId||selected.agreementRevision!==purchase.agreementRevision||
+        selected.originalId!==originalId||selected.decisionId!==decisionId||stableSnapshot(selected.key)!==stableSnapshot(key))return null
+      const master={product:selected.product,packing:selected.packing}
+      if(!stockAdoption(purchase,adopted,master))return null
+      const catalog={adopted,master,offer:{...master,price:null}}
+      return {rows:[structuredClone({purchase,records:{catalog}})],invalidated}
+    }catch{return null}
+  }
+}
 
 // The logged-in reader resolves the actual agreement, item and stock
 // version via #9 before requesting any facts. Send the owners only an
