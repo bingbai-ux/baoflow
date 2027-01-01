@@ -163,7 +163,8 @@ async function prepare(c:Case){
   const catalog=await syntheticCatalog(facts)
   const V1=designed(facts,catalog,c.sha)
   const designs={V1,V2:designed(facts,catalog,c.revisedSha,V1.source.artwork.draft)}
-  const receipts=new Map<Version,{input:Receipt;prior:Proof['history'];observed?:Proof['history'][number]}>()
+  const receipts=new Map<Version,{input:Receipt;prior:Proof['history'];observed?:Proof['history'][number]
+    lookup:'none'|'opened'|'verified'}>()
   let verified:Proof['history'][number]|undefined
   async function current(){
     const now=await observe(c)
@@ -190,14 +191,23 @@ async function prepare(c:Case){
     const seen=receipts.get(version)
     if(!seen){
       check(step==='open'&&!registered,'unregistered first observation')
-      receipts.set(version,{input:structuredClone(input),prior:structuredClone(prior)})
+      receipts.set(version,{input:structuredClone(input),prior:structuredClone(prior),lookup:'none'})
     }else check(same(seen.input,input)&&same(seen.prior,prior),'same request and displayed history')
     if(registered)check(first.version===version&&first.digest===digest&&!first.decisions.length&&
       (!seen?.observed||same(seen.observed,first)),'registered version')
-    if(step==='open')return {opening:{catalog,design:designs[version],previousProofId:prior[0]?.id??null,
-      mode:registered?'receipt':'submission'}}
+    if(step==='open'){
+      // A second POST in this exercise must find the first V2, including
+      // the exact V1 return. It may never fall back to another submission.
+      if(seen){
+        check(version==='V2'&&registered&&seen.observed&&seen.lookup==='none','previously registered V2 only')
+        seen.lookup='opened'
+      }
+      return {opening:{catalog,design:designs[version],previousProofId:prior[0]?.id??null,
+        mode:registered?'receipt':'submission'}}
+    }
     if(step==='active'&&!registered)return {active:true}
     check(step==='submitted'&&registered&&seen,'post-registration lookup')
+    if(seen.lookup==='opened')seen.lookup='verified'
     seen.observed=structuredClone(first)
     return {proof:latest}
   }
@@ -205,6 +215,7 @@ async function prepare(c:Case){
     const currentProof=await current(),item=receipts.get(version)
     check(item?.observed&&id===item.input.fileId&&same(currentProof.history,[item.observed,...item.prior]),
       'route and existing customer proof agree')
+    check(item.lookup===(version==='V1'?'none':'verified'),'V2 rechecked through receipt only')
     if(version==='V1')verified=structuredClone(item.observed)
   }
   return {read,verify}

@@ -5,7 +5,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import type { CupDesigner } from '../src/components/product/cup-designer'
 import { buyer, factoryPacking, paperCup, priceBook } from './fixtures/standard-cup'
 import { draftCupCatalog, type CupCatalogCell } from '../src/lib/product/catalog-evidence'
-import { readCustomerCupStudio, type CustomerCupStudioSource } from '../src/lib/product/catalog-adoption'
+import { readCustomerCupQuote, readCustomerCupStudio, type CustomerCupStudioSource } from '../src/lib/product/catalog-adoption'
 import { inspectCup, inspectQuoteCup, sampleD1 } from '../src/lib/product/catalog'
 import { cupMesh } from '../src/lib/product/geometry'
 import { designForQuote, quoteArtwork, revise } from '../src/lib/product/artwork'
@@ -129,6 +129,16 @@ test('本人の紙カップ | 管理者採用版と有効な表示許可から3D
   assert.throws(()=>quoteArtwork.designForQuote(scope,item.product,'green',draft,draft.ref.revision))
   assert.throws(()=>designForQuote(scope,paperCup,'green',declared,draft.ref.revision))
   assert.equal(quoteArtwork.designForQuote(scope,item.product,'green',declared,draft.ref.revision).rights,'pending')
+  const request={...key,edition:result.props.quoteEdition,quantity:item.carton.unitsPerCarton+1}
+  const review=(overrides:Partial<CustomerCupStudioSource>={})=>readCustomerCupQuote(db,request,{...source,...overrides})
+  const blocked={state:'held',manufacture:false,purchase:false,publish:false}
+  assert.deepEqual(await review(),{state:'draft',...request,unit:item.carton.unit,cartons:2,partial:true,
+    manufacture:false,purchase:false,publish:false})
+  assert.deepEqual(await readCustomerCupQuote(db,{...request,quantity:0},source),blocked)
+  assert.deepEqual(await readCustomerCupQuote(db,{...request,quantity:1,design:declared} as typeof request,source),blocked)
+  assert.deepEqual(await review({forBuyer:async()=>[]}),blocked)
+  assert.deepEqual(await review({forBuyer:async()=>[{...grant,expiresAt:period.validFrom}]}),blocked)
+  assert.deepEqual(await readCustomerCupQuote(db,{...request,edition:'0'.repeat(64)},source),blocked)
   const held={state:'held',props:null,manufacture:false,purchase:false,publish:false}
   assert.deepEqual(await readCustomerCupStudio(db,key),held)
   assert.deepEqual(await open({forBuyer:async()=>[grant,grant]}),held)

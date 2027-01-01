@@ -2,12 +2,13 @@ import { isDeepStrictEqual as same } from 'node:util'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { QcContext, QcReview, QcSubmission } from '../factory-workflow/qc-types'
 import { factoryTask } from '../factory-workflow/work'
-import { inspectionTotals, isStaffOrder, type Queue, type StaffOrder } from '../fulfillment/model'
+import { isStaffOrder, type Queue, type StaffOrder } from '../fulfillment/model'
 import { artworkId } from '../process/artwork'
 import { reviewForOrder, type FactoryMarks } from '../process/factory-review'
 import { isQuantityUnit, SPEC_TEMPLATES, type QuantityUnit, type SpecKind } from '../process/package-spec'
 import type { ProductionSelection } from './packing-check'
 import { compareQualityOriginals, type ReadQualityOriginals } from './quality-originals'
+import { qualityShipments } from './quality-shipment'
 
 export type { ReadQualityOriginals } from './quality-originals'
 
@@ -99,21 +100,6 @@ function inspection(po: Purchase, qc: History, order: StaffOrder) {
   return { rounds, versions, lastReset, approved, current: order.qc_current }
 }
 
-function delivery(order: StaffOrder) {
-  let open = 0, hadDefects = false
-  const seen = new Set<string>()
-  for (const plan of order.plans) {
-    requireRecord(uuid(plan.id) && !seen.has(plan.id) && Array.isArray(plan.inspections) && Array.isArray(plan.open) &&
-      plan.open.every(item => count(item.defective) && item.defective > 0))
-    seen.add(plan.id)
-    const totals = inspectionTotals(plan)
-    requireRecord(totals && count(totals.remaining) && count(totals.held))
-    open += totals.held
-    hadDefects ||= plan.inspections.some(item => item.defective > 0)
-  }
-  return { open, hadDefects }
-}
-
 async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnType<typeof assigned>>,
   readOriginals?: ReadQualityOriginals | null) {
   const [choices, qc, queue, lots, samples] = await Promise.all([
@@ -139,7 +125,6 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
     order.unit === po.unit && order.quantity === po.quantity && order.inspection_required === po.inspection &&
     typeof order.production === 'boolean' && Array.isArray(order.lots) && Array.isArray(order.plans))
   const { rounds, versions, lastReset, approved, current } = inspection(po, qc.data, order)
-  const received = delivery(order)
   const lotById = new Map(order.lots.map(lot => [lot.id, lot]))
   requireRecord(lotById.size === order.lots.length && lots.length === order.lots.length)
   let allocated = 0, recheck = 0
@@ -166,7 +151,6 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
       (food.inspection_required === false && po.inspection === false))))
   const latest = rounds.at(-1)
   const rejection = rounds.findLast(row => row.decision === 'rejected')
-  const incident = !!rejection || received.hadDefects || received.open > 0
   const required = food?.approved ? food.inspection_required : po.inspection
   // The current factory rating applies to new orders only. Physical records
   // are instead tied to the frozen agreement, inspection version and lot.
@@ -198,12 +182,20 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
   }
   const evidence = readOriginals ? await audit(readOriginals) : null
   const originals = evidence?.result
+  const corrections = evidence?.corrections ?? []
+  const { trace, shipments, received } = await qualityShipments(db, order, owner.company, po.factory_id,
+    versions, links, rounds, corrections)
+  const incident = !!rejection || received.hadDefects || received.open > 0
   function next() {
     if (received.open) return '顧客検収で保留中の品と対象ロットの是正状況を確認'
     if (latest?.decision === 'rejected') return latest.scope === 'new_quantity'
       ? '追加分の指摘箇所の是正と再提出を工場に確認' : '全数の是正と再提出を工場に確認'
     if (latest?.decision === 'pending') return '最新の完工報告と検品写真・動画を照合'
-    if (recheck) return '全数差し戻し前のロットと再検品記録を照合'
+    if (recheck && links.some(l => l.version < lastReset && !corrections.some(c =>
+      c.lotId === l.id && c.quantity === l.quantity && c.rejectedVersion === lastReset &&
+      c.reinspection === 'matched'))) return '全数差し戻し前のロットと再検品記録を照合'
+    if (shipments.some(p => corrections.some(c => c.lotId === p.lotId && c.reinspection === 'matched' &&
+        !p.linkedRejections.includes(c.rejectedVersion)))) return '再検査の対象数量と出荷時の検品版を便ごとに照合'
     if (approved && !current) return '承認時の検品資料が現在も揃っているか確認'
     if (assessment?.blocked) return '工場の現行評価とこの発注への影響を確認'
     if (po.sample !== false) return '対象発注のサンプル要否と現物確認の原本を照合'
@@ -226,12 +218,12 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
     return '対象規格に使用した設備の原本を確認'
   }
   return {
-    trace: { evidence, links, versions, rounds, site: marks.all, mark, sample, foodId: food?.id, plans: order.plans.map(p => p.id) },
+    trace: { evidence, links, versions, rounds, site: marks.all, mark, sample, foodId: food?.id, plans: trace },
     result: {
       state: 'read' as const, ...restrictions, next: next(), quantity: po.quantity, unit: po.unit,
       factory: { newOrderReview: assessment.text, revision: mark?.revision ?? null, equipmentOriginal: originals?.equipment.state ?? 'unknown' },
       inspection: { latest: latest ?? null, approved, current, productionRecorded: order.production },
-      lots: { count: links.length, allocated, recheck }, received,
+      lots: { count: links.length, allocated, recheck }, received, shipments, corrections,
       followUp: { rejection: rejection ?? null, correction: !incident ? 'no_recorded_issue' :
         originals?.correction === 'matched' && !received.hadDefects && !received.open ? 'linked' : 'unverified',
         prevention: incident ? 'unverified' : 'no_recorded_issue' },

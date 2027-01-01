@@ -295,6 +295,23 @@
 .cup-result {padding:28px 0}
 .cup-result p {font-size:14px}
 .cup-result button {margin-top:24px}
+.cup-result label {display:block;margin-top:20px;font-weight:600}
+.cup-result input {
+  display:block;
+  margin-top:8px;
+  min-height:46px;
+  width:100%;
+  box-sizing:border-box;
+  border:var(--rule);
+  border-radius:8px;
+  padding:0 12px;
+  color:var(--ink);
+  background:var(--fc-surface-card);
+  font:16px var(--work-font);
+}
+.cup-result input:focus-visible {outline:2px solid var(--active)}
+.cup-result button.cup-edit {width:100%;min-height:44px;margin-top:8px;color:var(--accent)}
+.cup-result [role=alert] {color:var(--ink)}
 .cup-facts {padding:18px 22px 24px}
 .cup-facts h3 {margin-top:17px;justify-content:space-between;font-size:15px}
 .cup-facts dl {

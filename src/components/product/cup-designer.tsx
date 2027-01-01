@@ -6,6 +6,8 @@ import { WorkDialog } from '@/components/ui/work-dialog'
 import type { CatalogOffer, DesignRef } from '@/lib/contracts/catalog'
 import type { ClientScope } from '@/lib/contracts/work'
 import { artworkId } from '@/lib/process/artwork'
+import { validQuantity } from '@/lib/process/offer-format'
+import type { ReadCupQuote } from '@/lib/product/catalog-adoption'
 import { inspectCup, inspectQuoteCup, type CupDetail } from '@/lib/product/catalog'
 import { designForQuote as sampleQuote, inks, localProof, revise as sampleRevise, quoteArtwork, type Colour, type Draft } from '@/lib/product/artwork'
 import { cupChecklist, type ReadCupReview } from '@/lib/product/revision'
@@ -66,8 +68,8 @@ function imageSurfaceAvailable() {
   } catch { return false }
 }
 
-type Actions={mark:HTMLImageElement|null;onContinue?:Next;onStandard?:()=>void;review?:ReadCupReview}
-function Studio({item,scope,mark,onContinue,review,onStandard}:{item:Item;scope:ClientScope}&Actions) {
+type Actions={mark:HTMLImageElement|null;onContinue?:Next;onStandard?:()=>void;review?:ReadCupReview;quoteEdition?:string;readQuote?:ReadCupQuote}
+function Studio({item,scope,mark,onContinue,review,onStandard,quoteEdition,readQuote}:{item:Item;scope:ClientScope}&Actions) {
   const [ink,setInk]=useState<Colour>('indigo')
   const [proof,setProof]=useState<Proof|null>(null)
   const [busy,setBusy]=useState(false)
@@ -88,7 +90,37 @@ function Studio({item,scope,mark,onContinue,review,onStandard}:{item:Item;scope:
     setReferenceOnly(true)
     if (!imageSurfaceAvailable()) setNoImages(true)
   },[])
-  useLayoutEffect(()=>{if(ready) summary.current?.focus()},[ready])
+  const [units,setUnits]=useState('')
+  const [estimate,setEstimate]=useState<Extract<Awaited<ReturnType<ReadCupQuote>>,{state:'draft'}>|null>(null)
+  const [quoteError,setQuoteError]=useState('')
+  const requested=/^[0-9]+$/.test(units)?Number(units):null
+  const approved=product.basis.kind==='approved'
+  useLayoutEffect(()=>{if(ready) summary.current?.focus()},[ready,estimate])
+
+  async function checkQuote() {
+    if(!approved||!quoteEdition||!readQuote||!carton||!validQuantity(requested)||busy||estimate)return
+    const ticket=++serial.current
+    setBusy(true)
+    setQuoteError('')
+    try {
+      const {sku,specRevision,unit}=product
+      const result=await readQuote({sku,specRevision,edition:quoteEdition,quantity:requested})
+      if(ticket!==serial.current)return
+      if(result.state!=='draft'||result.sku!==sku||result.specRevision!==specRevision||
+        result.edition!==quoteEdition||result.quantity!==requested||result.unit!==unit||
+        result.cartons!==Math.floor((requested-1)/carton.unitsPerCarton)+1||
+        result.partial!==(requested%carton.unitsPerCarton!==0)||
+        result.purchase!==false||result.manufacture!==false||result.publish!==false) {
+        setQuoteError('規格や閲覧権限を確認できません。商品を開き直してください。')
+        return
+      }
+      setEstimate(result)
+    } catch {
+      if(ticket===serial.current)setQuoteError('数量を確認できませんでした。接続を確認してもう一度お試しください。')
+    } finally {
+      if(ticket===serial.current)setBusy(false)
+    }
+  }
 
   function replace(next:Proof|null) {
     latest.current=next?.draft.ref.revision??''
@@ -170,7 +202,7 @@ function Studio({item,scope,mark,onContinue,review,onStandard}:{item:Item;scope:
     </header>
     <div className="cup-layout">
       {referenceOnly?<CupReference dimensions={dimensions}/>:
-        <CupPreview mark={mark} dimensions={dimensions} ink={ink} print={proof?.print??null} unavailable={unavailable}/>}
+        <CupPreview blank={approved} mark={mark} dimensions={dimensions} ink={ink} print={proof?.print??null} unavailable={unavailable}/>}
       <div className="cup-config">
         <div className="cup-stock">
           <h2>標準仕様 <span>{product.specification.drawing?.version}</span></h2>
@@ -179,7 +211,30 @@ function Studio({item,scope,mark,onContinue,review,onStandard}:{item:Item;scope:
             <PackageOpen size={17} aria-hidden/>{carton?`1箱 ${carton.unitsPerCarton}${carton.unit}`:'梱包未確認'}<span>素材・梱包の詳細</span><ChevronRight size={16} aria-hidden/>
           </button>
         </div>
-        {ready?<div className="cup-result">
+        {ready&&approved?<div className="cup-result" aria-busy={busy}>
+          <h2 ref={summary} tabIndex={-1}>{estimate?'見積依頼の下書き':'見積の数量'}</h2>
+          <p>{inks[ink].label} · {proof?`画像 第${proof.draft.edition}版 · 権利審査前`:'画像なし'}</p>
+          {proof&&<p>{proof.layout.widthMm.toFixed(1)} × {proof.layout.heightMm.toFixed(1)} mm · {proof.placement.downMm===0?'中央':
+            '中央から'+(proof.placement.downMm<0?'上':'下')+Math.abs(proof.placement.downMm)+' mm'}（目安）</p>}
+          {estimate?<><p><b>{estimate.quantity.toLocaleString('ja-JP')}{estimate.unit}</b> · {estimate.cartons.toLocaleString('ja-JP')}箱分</p>
+            {estimate.partial&&<p>端数の梱包は要確認です。希望数量はそのままです。</p>}
+            <p>金額は要見積です。画像も依頼も送信していません。</p>
+            <button className="work-primary" type="button" onClick={()=>setEstimate(null)}>条件を見直す</button></>:
+          readQuote&&quoteEdition?<form onSubmit={event=>{event.preventDefault();void checkQuote()}}>
+            <label>希望数量（{product.unit}）
+              <input type="text" inputMode="numeric" autoComplete="off" value={units} disabled={busy}
+                onChange={event=>{setUnits(event.currentTarget.value);setQuoteError('')}}/>
+            </label>
+            {units&&!validQuantity(requested)&&<p role="alert">数量は1以上の半角整数で入力してください。</p>}
+            {quoteError&&<p role="alert">{quoteError}</p>}
+            <button className="work-primary" type="submit" disabled={busy||!validQuantity(requested)}>
+              {busy?'規格と数量を確認中…':'見積条件を確認'}</button>
+          </form>:<p role="alert">見積の確認先が未接続です。画像も依頼も送信していません。</p>}
+          <button className="cup-edit" type="button" onClick={()=>{
+            serial.current++
+            setBusy(false);setQuoteError('');setEstimate(null);setReady(false)
+          }}>デザインに戻る</button>
+        </div>:ready?<div className="cup-result">
           <h2 ref={summary} tabIndex={-1}>見積の準備ができました</h2>
           <p>{proof?`${inks[ink].label}・画像 第${proof.draft.edition}版・権利審査前`:`${inks[ink].label}・画像なし・単色印刷`}</p>
           <p>見積のみ。画像の送信や発注は行っていません。</p>
@@ -243,7 +298,7 @@ function Studio({item,scope,mark,onContinue,review,onStandard}:{item:Item;scope:
               {proof?'このデザインで見積へ':'画像なしで見積へ'}<ArrowRight size={17} aria-hidden/>
             </button>
             <p role="status">{busy?'画像を確認しています。':error?(noImages?'画像の選択を取り消すと見積へ進めます。':'画像を選び直すか、選択を取り消してください。'):positionError?'位置を調整してください。':proof?
-              (proof.draft.declared?'権利審査前のため、見積のみ可能です。':'画像の使用権を確認してください。'):referenceOnly?'参考図の寸法で見積を確認します。':'サンプル柄は見積に含まれません。'}</p>
+              (proof.draft.declared?'権利審査前のため、見積のみ可能です。':'画像の使用権を確認してください。'):referenceOnly?'参考図の寸法で見積を確認します。':approved?'選んだ色で単色印刷の見積を確認します。':'サンプル柄は見積に含まれません。'}</p>
             {onStandard&&<button type="button" className="cup-standard" disabled={busy}
               onClick={()=>onStandard()}>別の審査済み見本で数量を選ぶ<ChevronRight size={16} aria-hidden/></button>}
           </div>
@@ -254,7 +309,7 @@ function Studio({item,scope,mark,onContinue,review,onStandard}:{item:Item;scope:
   </section>
 }
 
-export function CupDesigner({scope,offer,detail,mark,onContinue,review,onStandard,quoteOnly}:{
+export function CupDesigner({scope,offer,detail,mark,onContinue,review,onStandard,quoteOnly,quoteEdition,readQuote}:{
   scope:ClientScope;offer:CatalogOffer;detail:CupDetail;quoteOnly?:true
 }&Actions) {
   const item=useMemo(()=>{
@@ -265,6 +320,6 @@ export function CupDesigner({scope,offer,detail,mark,onContinue,review,onStandar
     return <p role="alert" className="cup-stop">この商品の規格・寸法・閲覧権限を確認できません。商品を選び直してください。</p>
   const identity=[scope.actorId,scope.clientId,item.product.basis.kind,item.product.sku,item.product.specRevision,
     item.carton?.packingRevision,item.materialRevision,detail.basis.reference,item.dimensions,item.product.specification.drawing]
-  if(quoteOnly)return <Studio key={JSON.stringify(identity)} item={item} scope={scope} mark={null}/>
+  if(quoteOnly)return <Studio key={JSON.stringify([...identity,quoteEdition])} item={item} scope={scope} mark={null} quoteEdition={quoteEdition} readQuote={readQuote}/>
   return <Studio key={JSON.stringify(identity)} item={item} scope={scope} mark={mark} onContinue={onContinue} onStandard={onStandard} review={review}/>
 }

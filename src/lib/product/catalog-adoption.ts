@@ -99,7 +99,10 @@ function studioProps(scope:ClientScope,o:CupCatalogOriginal,grant:StudioGrant) {
     material:{sku,specRevision,name:material.name,revision:material.revision,coating:material.coating,
       gramsPerSqM:material.gramsPerSqM,thickness:material.thickness,basis:basis(material.revision)}}
   inspectQuoteCup(offer,surface)
-  return {scope,offer,detail:surface,quoteOnly:true,mark:null} as const
+  // This is an equality check only. Authenticate and load the active grant
+  // again before confirming a quantity, even if these labels still match.
+  const quoteEdition=fingerprint([grant,o.validFrom,o.expiresAt])
+  return {scope,offer,detail:surface,quoteOnly:true,mark:null,quoteEdition} as const
 }
 
 export async function readCustomerCupStudio(db:SupabaseClient,selection:ProductKey,
@@ -127,6 +130,30 @@ export async function readCustomerCupStudio(db:SupabaseClient,selection:ProductK
        !same(key,selection)||!currentCatalog(original)||!currentCatalog(grant))return unavailable
     return {state:'quote',props,...restricted} as const
   }catch{return unavailable}
+}
+
+// The editor only asks for the current product and quantity. Local graphics,
+// ink settings and customer declarations never leave the device. This is not
+// a submission, a manufacturing approval or an entry into the order cart.
+export type CupQuoteCheck=ProductKey & Readonly<{edition:string;quantity:number}>
+export type ReadCupQuote=(input:CupQuoteCheck)=>ReturnType<typeof readCustomerCupQuote>
+export async function readCustomerCupQuote(db:SupabaseClient,input:CupQuoteCheck,
+  source?:CustomerCupStudioSource|null) {
+  const unavailable={state:'held',...restricted} as const
+  try {
+    if(typeof window!=='undefined'||!source)return unavailable
+    const {sku,specRevision,edition,quantity}=input
+    const request={sku,specRevision,edition,quantity}
+    if(!same(request,input)||typeof edition!=='string'||!/^[0-9a-f]{64}$/.test(edition)||
+       !validQuantity(quantity))return unavailable
+    const current=await readCustomerCupStudio(db,{sku,specRevision},source)
+    if(current.state!=='quote'||current.props.quoteEdition!==edition||!same(request,input))return unavailable
+    const {unit,unitsPerCarton}=current.props.offer.packing
+    // A partial carton is a request for review. Never increase the number
+    // of units to the next full carton or infer prices from another tier.
+    return {state:'draft',...request,unit,cartons:Math.floor((quantity-1)/unitsPerCarton)+1,
+      partial:quantity%unitsPerCarton!==0,...restricted} as const
+  } catch {return unavailable}
 }
 
 function fingerprint(value:unknown) {

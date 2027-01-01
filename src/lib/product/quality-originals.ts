@@ -72,6 +72,7 @@ export async function compareQualityOriginals(read:ReadQualityOriginals, request
   const entries=new Map<string,Original>()
   const corrected=new Map<string,number>()
   const retested=new Map<string,number>()
+  const actions=new Set<string>()
   const key=(kind:Original['kind'],lotId:string,finding='')=>kind+'/'+lotId+'/'+finding
   for(const record of records??[]){
     const {target,kind}=record
@@ -81,9 +82,10 @@ export async function compareQualityOriginals(read:ReadQualityOriginals, request
     if(kind==='equipment')requireLink(uuid(record.auditId) && uuid(record.equipmentId))
     else if(kind==='food')requireLink(food && same(food,record.check) && uuid(record.laboratoryId))
     else {
-      requireLink((kind==='correction' || kind==='reinspection') && findings.some(f=>same(f,record.finding)) &&
+      requireLink(!actions.has(record.id) && (kind==='correction' || kind==='reinspection') && findings.some(f=>same(f,record.finding)) &&
         validQuantity(record.quantity) && record.quantity<=lot.quantity &&
         (record.finding.scope==='all' || lot.version>record.finding.version))
+      actions.add(record.id)
       const totals=kind==='correction'?corrected:retested
       const issue=record.finding.submissionId
       const amount=(totals.get(issue)??0)+record.quantity
@@ -112,5 +114,15 @@ export async function compareQualityOriginals(read:ReadQualityOriginals, request
   const covered=(totals:Map<string,number>)=>findings.every(f=>totals.get(f.submissionId)===f.affected)
   const correction=summary(select('correction'),covered(corrected),today).state
   const reinspection=summary(select('reinspection'),correction==='matched' && covered(retested),today).state
-  return {records,result:{equipment:certificates('equipment'),food:certificates('food'),correction,reinspection}}
+  // Retain the quantity and edition for each actual link. Never apply one
+  // lot's result to every lot merely because the order-level totals match.
+  const corrections=(records??[]).flatMap(c=>{
+    if(c.kind!=='correction')return []
+    const lotId=c.target.lot.id
+    const retest=entries.get(key('reinspection',lotId,c.finding.submissionId))
+    const state=summary(retest?[c,retest]:[c],!!retest,today).state
+    return [{lotId,rejectedVersion:c.finding.version,quantity:c.quantity,correction:status(c,today),
+      reinspection:state,approvalVersion:retest?.kind==='reinspection'&&state==='matched'?retest.approval.version:null}]
+  })
+  return {records,corrections,result:{equipment:certificates('equipment'),food:certificates('food'),correction,reinspection}}
 }

@@ -68,7 +68,12 @@ function openStudio(mesh:ReturnType<typeof cupMesh>,onLost:()=>void) {
   catch {return null}
 }
 
-export function CupPreview({dimensions,ink,print,mark,unavailable}:{
+// An adopted product has no sample artwork. Keep its full 3D mesh and
+// coating, with no ink until the customer selects a local image.
+const unprinted:PrintMask={width:1,height:1,alpha:new Uint8ClampedArray(1)}
+
+export function CupPreview({dimensions,ink,print,mark,unavailable,blank=false}:{
+  blank?:boolean
   mark?:HTMLImageElement|null
   dimensions:CupDimensions;ink:Colour;print:PrintMask|null;unavailable:()=>void
 }) {
@@ -139,8 +144,8 @@ export function CupPreview({dimensions,ink,print,mark,unavailable}:{
     const target=canvas.current
     if(spin==='hidden'||spin==='playing'&&(document.hidden||target?.closest('[hidden]')))return
     const painted=paintSurface(target,ctx=>{
-      if (!print&&!sample.current) sample.current=samplePrint(mark,mesh.dimensions)
-      const mask=print??sample.current
+      if (!blank&&!print&&!sample.current) sample.current=samplePrint(mark,mesh.dimensions)
+      const mask=print??(blank?unprinted:sample.current)
       if(light.current&&mask){
         try {
           light.current.draw(ctx,pose,mask,inks[ink].rgb,finish,ruler,magnify,dim&&expanded&&!ruler)
@@ -164,7 +169,7 @@ export function CupPreview({dimensions,ink,print,mark,unavailable}:{
     if (!painted) {unavailable();return}
     target?.addEventListener('contextlost',unavailable)
     return ()=>target?.removeEventListener('contextlost',unavailable)
-  },[mesh,pose,ink,print,mark,size,finish,unavailable,expanded,magnify,ruler,simple,dim,spin])
+  },[mesh,pose,ink,print,mark,blank,size,finish,unavailable,expanded,magnify,ruler,simple,dim,spin])
   function stop(){
     cancelAnimationFrame(anim.current)
     setSpin('idle')
@@ -224,7 +229,7 @@ export function CupPreview({dimensions,ink,print,mark,unavailable}:{
   const viewer=<figure className="cup-studio" data-studio={simple?'basic':'paper'} data-detail={magnify} data-dim={dim&&expanded&&!ruler&&!simple}>
 
     <figcaption>
-      <span className="cup-sample"><Rotate3D size={17} aria-hidden/>{print?'選択中の画像':'サンプル柄'}</span>
+      <span className="cup-sample"><Rotate3D size={17} aria-hidden/>{print?'選択中の画像':blank?'無地':'サンプル柄'}</span>
       {expanded&&!simple&&<label className="cup-finish cup-light">照明
         <select value={dim&&!ruler?'evening':'day'} disabled={ruler}
           onChange={e=>setDim(e.currentTarget.value==='evening')}>
