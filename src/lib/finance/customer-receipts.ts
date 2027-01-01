@@ -235,12 +235,52 @@ export async function readCaseFinance(db:SupabaseClient,dealId:string,today:stri
   return {...review,canPay:false,canPost:false} as const
 }
 
+type Binding=ReturnType<ReceiptCheck['binding']>
+type FundingKey=Readonly<OrderRef & Binding['invoiceKey'] & Pick<Binding,'actorId'|'companyId'|'asOf'>>
+// Server-owned registry. Retain the reader across revisions of the agreement.
+// Return the independently published scope and revoke the whole selection
+// on replacement. Bank, journal and monthly approvals keep their own guards.
+export type CaseFundingResolver=(key:FundingKey)=>Promise<Readonly<{
+  key:FundingKey;reader:CashPositionReader;freshness:CashFreshness;invalidated:AbortSignal
+}>|null>
+
+async function fundingSource(db:SupabaseClient,b:Binding,resolve:CaseFundingResolver){
+  // The first receipt read can span several pages. Check assignment again
+  // before looking up a company's independent financial records.
+  const scope=await readReceiptScope(db,b.ref)
+  check(scope.role==='admin' && scope.actorId===b.actorId && scope.issuerId===b.companyId &&
+    scope.revision===b.invoiceKey.agreementRevision,reason)
+  const key={...b.ref,...b.invoiceKey,actorId:b.actorId,companyId:b.companyId,asOf:b.asOf}
+  try{
+    const selection=await resolve({...key})
+    if(!selection || !same(selection.key,key))return null
+    const {reader,freshness,invalidated}=selection
+    if(!(reader instanceof CashPositionReader) || !freshness?.closing || !(invalidated instanceof AbortSignal))return null
+    const active=()=>!invalidated.aborted && selection.invalidated===invalidated &&
+      selection.reader===reader && selection.freshness===freshness && same(selection.key,key)
+    if(!active())return null
+    const current:CashFreshness={
+      get closing(){return freshness.closing},
+      get storage(){return freshness.storage},
+      nowMs:()=>freshness.nowMs(),
+      async current(...args){
+        const close=active() && await freshness.current(...args)
+        return close && active()?{...close,invalidated:AbortSignal.any([invalidated,close.invalidated])}:null
+      },
+    }
+    return {reader,current,active,async recheckAssignment(){
+      check(same(scope,await readReceiptScope(db,b.ref)),reason)
+    }}
+  }catch{return null}
+}
+
 // The current position needs a separate, live source even on a first read
 // after restart. Never downgrade to the historical reconciliation when absent.
 export async function readCurrentCaseFinance(db:SupabaseClient,dealId:string,today:string,
-  reader:CashPositionReader|null,freshness:CashFreshness|null){
+  reader:CashPositionReader|CaseFundingResolver|null,freshness?:CashFreshness|null){
+  const resolve=typeof reader==='function' && freshness===undefined?reader:undefined
   const result=await inspectCase(db,typeof dealId==='string'?dealId:'',today,
-    freshness?reader:null,true,freshness??undefined)
+    freshness && reader instanceof CashPositionReader?reader:null,true,freshness??undefined,resolve)
   return {...result,statement:'statement' in result?result.statement??null:null,canPay:false,canPost:false} as const
 }
 
@@ -280,13 +320,14 @@ function financeReview(terms:NonNullable<ReceiptCheck['paymentConditions']>,
 }
 
 async function inspectCase(db:SupabaseClient,target:string|FundingSelection,today:string,
-  reader:CashPositionReader|null,finance:boolean,freshness?:CashFreshness){
+  reader:CashPositionReader|null,finance:boolean,freshness?:CashFreshness,resolve?:CaseFundingResolver){
   const unknown={state:'unverified',position:null} as const
   try{
     const selected=typeof target==='string'?{id:target,order:null}:{...target}
     const {id:dealId,order}=selected
     if(typeof target!=='string')check(Object.keys(selected).length===2 && id(dealId) && id(order),reason)
-    const joined=await beginReceiptCheck(db,dealId,today,null,reader instanceof CashPositionReader,order,finance)
+    const withFunding=reader instanceof CashPositionReader || !!resolve
+    const joined=await beginReceiptCheck(db,dealId,today,null,withFunding,order,finance)
     if(typeof target!=='string')check(same(target,selected),reason)
     const current=async()=>{
       const [summary,entries]=await Promise.all([
@@ -306,12 +347,18 @@ async function inspectCase(db:SupabaseClient,target:string|FundingSelection,toda
     let closing
     let funding:typeof unknown|{state:'matched';revision:number;asOf:string;
       position:{differenceJpy:number;maximumTiedJpy:number;negativeDays:number}}=unknown
-    const binding=reader instanceof CashPositionReader ? joined.binding(first.entries.receipts) : null
-    if(reader && binding?.role==='admin' && !customer.recordedRefundJpy && !customer.invoiceDifferenceJpy &&
+    const binding=withFunding?joined.binding(first.entries.receipts):null
+    let selectedSource:Awaited<ReturnType<typeof fundingSource>>=null
+    if(binding?.role==='admin' && !customer.recordedRefundJpy && !customer.invoiceDifferenceJpy &&
       !customer.reports.some(r=>r.status==='pending') && binding.fullyReceived){
+      if(resolve && typeof window==='undefined'){
+        selectedSource=await fundingSource(db,binding,resolve)
+        reader=selectedSource?.reader??null
+        freshness=selectedSource?.current
+      }
       const reports=first.entries.reports.filter(r=>r.status==='confirmed')
         .map(r=>({reportId:r.id,amountJpy:r.amount_jpy}))
-      const result=await reader.read({actorId:binding.actorId,role:binding.role},{...binding,reports,freshness,
+      const result=await reader?.read({actorId:binding.actorId,role:binding.role},{...binding,reports,freshness,
         async recheck(offerSnapshot){await (final??=finish(offerSnapshot))},
       }).catch(()=>null)
       // A #9 recheck failure must hold the entire response, including the
@@ -325,7 +372,9 @@ async function inspectCase(db:SupabaseClient,target:string|FundingSelection,toda
       }
     }
     const orders=await (final??finish())
-    if(closing && !closing.active()){
+    // The last independent close can finish after #9's own recheck.
+    if(final && selectedSource)await selectedSource.recheckAssignment()
+    if(closing && (!closing.active() || (selectedSource && !selectedSource.active()))){
       bank=null
       funding=unknown
       closing=null

@@ -5,7 +5,8 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { SettlementCheck } from '../src/lib/finance/settlement-check'
 import type { ProviderCollectionReader } from '../src/lib/finance/provider-collections'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { readCaseFinance, readCaseFunding, readCaseReceipts, readCurrentCaseFinance } from '../src/lib/finance/customer-receipts'
+import { readCaseFinance, readCaseFunding, readCaseReceipts, readCurrentCaseFinance,
+  type CaseFundingResolver } from '../src/lib/finance/customer-receipts'
 import { buyer, cupOffer, exerciseNow, order100, sales } from './fixtures/standard-cup'
 import { mapping, officer, supplierExercise } from './fixtures/finance'
 import { balance, bill, plan, statement, terms } from './fixtures/finance-warehouse'
@@ -910,6 +911,53 @@ test('O09 | 担当者の合意版・自社入出金と独立した締め後の�
   }}})
   assert.equal(replaced.statement,null)
   assert.deepEqual(await open(),view)
+})
+
+test('O09 | 同じ担当の会社・合意・請求に限って資金原本を選択し、訂正と一括失効を照合',async()=>{
+  const {bank,open,close,closing}=await currentCase()
+  const reader=new CashPositionReader(identity,bank)
+  const key={clientId,dealId,agreementId,seq,companyId,actorId:officer.actorId,asOf:'2027-01-10',
+    invoiceId:'inv',approvalId:'approved',agreementRevision:'D1'}
+  const grant=new AbortController()
+  let reads=0,revoke=false
+  const freshness={closing,nowMs:()=>Date.parse(close.through),current:async()=>{
+    reads++
+    if(revoke && reads===2)grant.abort()
+    return close
+  }}
+  const source={key,reader,freshness,invalidated:grant.signal}
+  const selected:unknown[]=[]
+  const inspect=(value:Awaited<ReturnType<CaseFundingResolver>>,db=caseConnection(financeCase()).db)=>
+    readCurrentCaseFinance(db,dealId,key.asOf,async query=>{selected.push(query);return value})
+  const moved=financeCase()
+  const denied=await inspect(source,caseConnection(moved,(table,n)=>{
+    if(table==='profiles' && n===2)moved.deals[0].sales_user_id='other'
+  }).db)
+  assert.equal(denied.receipts.state,'held')
+  assert.equal(selected.length,0)
+  for(const missing of [null,{...source,key:{...key,companyId:'other'}},{...source,key:{...key,invoiceId:'old'}}]){
+    const result=await inspect(missing)
+    assert.equal(result.receipts.state,'read')
+    assert.deepEqual([result.statement,result.review?.bank,result.funding],[null,null,unknown])
+  }
+  assert.equal(reads,0)
+  assert.deepEqual(await inspect(source),await open())
+  assert.equal(reads,2)
+  assert.deepEqual(selected.at(-1),key)
+  const reassigned=financeCase()
+  let updates=0
+  const changed=await inspect({...source,freshness:{...freshness,current:async()=>{
+    if(++updates===2)reassigned.profiles[0].role='sales'
+    return close
+  }}},caseConnection(reassigned).db)
+  assert.equal(changed.receipts.state,'held')
+  assert.deepEqual([changed.statement,changed.review,changed.funding],[null,null,unknown])
+  reads=0
+  revoke=true
+  const revoked=await inspect(source)
+  assert.ok(grant.signal.aborted)
+  assert.deepEqual([revoked.statement,revoked.review?.bank,revoked.funding],[null,null,unknown])
+  assert.equal(revoked.receipts.state,'read')
 })
 
 test('O09 | 会社・合意・締め・訂正原票の矛盾や失効時は資金不明。確認済の請求と相手先受取を維持',async()=>{
