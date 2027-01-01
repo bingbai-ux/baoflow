@@ -1,0 +1,215 @@
+import type { SupabaseClient } from '@supabase/supabase-js'
+import type { OrderRef } from '../contracts/operations'
+import { isQuantityUnit, type QuantityUnit } from '../process/package-spec'
+import { completedNotes } from '../shipping/completed-notes'
+import { readPages } from '../supabase/read-pages'
+import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
+import { readInvoicePackets, readReceiptScope } from './factory-receipts'
+
+type Scope=Awaited<ReturnType<typeof readReceiptScope>>
+type Purchase={id:string;deal_id:string;factory_id:string;status:'ordered'|'cancelled';source_quote_id:string;
+  quantity:number;variant:string;spec:string;revision:string;unit:QuantityUnit;frozen:number}
+type Quote={id:string;deal_id:string;status:string;factory_id:string;variant_id:string;spec_revision:string;
+  price_revision:string|null;quantity:number;quantity_unit:string}
+type Lot={id:string;deal_id:string;order_id:string;quantity:number;unit:string}
+type One<T>=T|T[]|null
+type Plan={id:string;order_id:string;deal_id:string;client_id:string;factory_id:string;quantity:number;
+  phase1:boolean;unit:string;created_at:string;
+  fulfillment_loads:One<{lot_id:string;shipping_ref:string;pickup_on:string}>;
+  shipment_delivery_documents:One<{id:string;document_number:string;plan:string;client:string;units:string;
+    qty:string;ref:string;received:string}>;
+  shipment_mail_receipts:{id:string;event_key:string;status:string}[]}
+type Event={id:string;plan_id:string;kind:'factory_dispatched'|'carrier_delivered';occurred_at:string}
+type Receipt={id:string;plan_id:string;received_on:string;quantity:number;created_by:string}
+type Inspection=Omit<Receipt,'quantity'> & {accepted:number;defective:number;resolves:string|null}
+const reason='注文と配送・検収の記録を確認してください'
+const events=['factory_dispatched','carrier_delivered']
+const day=(timestamp:string)=>new Date(timestamp).toLocaleDateString('sv-SE',{timeZone:'Asia/Tokyo'})
+function one<T>(value:One<T>){
+  check(value!==undefined,reason)
+  if(!Array.isArray(value))return value
+  check(value.length===0 || (value.length===1 && value[0]!=null),reason)
+  return value[0]??null
+}
+
+async function evidence(db:SupabaseClient,ref:OrderRef,scope:Scope){
+  const invoice=await readInvoicePackets(db,ref,scope)
+  const response=await db.from('client_document_responses').select('packet_id,decision')
+    .eq('packet_id',invoice.approvalId).single()
+  check(!response.error && response.data?.packet_id===invoice.approvalId && response.data.decision==='approved',reason)
+  const stage=await db.from('deals').select('id,client_id,sales_user_id,archived_at,simple_status')
+    .eq('id',ref.dealId).single()
+  const deal=stage.data
+  check(!stage.error && deal?.id===ref.dealId && deal.client_id===ref.clientId && deal.sales_user_id===scope.actorId &&
+    deal.archived_at===null && ['paid','data_confirmed','in_production','shipped','delivered'].includes(deal.simple_status),reason)
+
+  // Keep all plans, including a missing load, and all orders, including a cancellation.
+  // An inner join or pre-filter could silently remove an unresolved shipment.
+  async function forDeal<T extends {id:string;deal_id:string}>(table:string,fields:string){
+    const result=await readPages<T>((from,to)=>{
+      const query=db.from(table).select(fields,{count:'exact'}).eq('deal_id',ref.dealId)
+      if(table==='deal_quotes')query.eq('status','approved')
+      return query.order('id').range(from,to).returns<T[]>()
+    })
+    check(!result.error && result.rows.every(row=>id(row.id) && row.deal_id===ref.dealId),reason)
+    return result.rows
+  }
+  const [orders,quotes,lots,plans]=await Promise.all([
+    forDeal<Purchase>('factory_purchase_orders','id,deal_id,factory_id,status,source_quote_id,quantity,'+
+      'variant:snapshot->>variant_id,spec:snapshot->>spec_revision,revision:snapshot->>agreement_revision,'+
+      'unit:snapshot->>quantity_unit,frozen:snapshot->quantity'),
+    forDeal<Quote>('deal_quotes','id,deal_id,status,factory_id,variant_id,spec_revision,price_revision,quantity,quantity_unit'),
+    forDeal<Lot>('fulfillment_lots','id,deal_id,order_id,quantity,unit'),
+    forDeal<Plan>('shipment_plans','id,order_id,deal_id,client_id,factory_id,quantity,created_at,'+
+      'phase1:snapshot->phase1,unit:snapshot->>quantity_unit,fulfillment_loads(lot_id,shipping_ref,pickup_on),'+
+      'shipment_delivery_documents(id,document_number,plan:snapshot->>plan_id,client:snapshot->>client_id,'+
+      'units:snapshot->>quantity_unit,qty:snapshot->>quantity,ref:snapshot->>shipping_ref,received:snapshot->>received_on),'+
+      'shipment_mail_receipts(id,event_key,status)'),
+  ])
+  check(orders.length===scope.lines.length && quotes.length===orders.length &&
+    orders.every(o=>o.status==='ordered') && plans.every(p=>p.client_id===ref.clientId && p.phase1===true),reason)
+  const notices=plans.flatMap(p=>p.shipment_mail_receipts)
+  check(new Set(notices.map(n=>n.id)).size===notices.length,reason)
+  const reports:Event[]=[],milestones:Event[]=[],receipts:Receipt[]=[],inspections:Inspection[]=[]
+  for(let start=0;start<plans.length;start+=64){
+    const ids=plans.slice(start,start+64).map(p=>p.id)
+    async function forPlans<T extends {id:string;plan_id:string}>(table:string,fields:string,onlyEvents=false){
+      const result=await readPages<T>((from,to)=>{
+        const query=db.from(table).select(fields,{count:'exact'}).in('plan_id',ids)
+        if(onlyEvents)query.in('kind',events)
+        return query.order('id').range(from,to).returns<T[]>()
+      })
+      check(!result.error && result.rows.every(row=>id(row.id) && ids.includes(row.plan_id)),reason)
+      return result.rows
+    }
+    const [r,m,c,i]=await Promise.all([
+      forPlans<Event>('fulfillment_reports','id,plan_id,kind,occurred_at',true),
+      forPlans<Event>('shipment_milestones','id,plan_id,kind,occurred_at',true),
+      forPlans<Receipt>('shipment_customer_receipts','id,plan_id,quantity,received_on,created_by'),
+      forPlans<Inspection>('fulfillment_inspections','id,plan_id,accepted,defective,resolves,received_on,created_by'),
+    ])
+    reports.push(...r)
+    milestones.push(...m)
+    receipts.push(...c)
+    inspections.push(...i)
+  }
+  for(const rows of [reports,inspections,receipts])check(new Set(rows.map(r=>r.id)).size===rows.length,reason)
+  check(stableSnapshot(reports)===stableSnapshot(milestones),reason)
+  return {stage:deal.simple_status as string,invoice,orders,quotes,lots,plans,reports,receipts,inspections}
+}
+
+type Evidence=Awaited<ReturnType<typeof evidence>>
+
+function reconcilePlan(plan:Plan,data:Evidence,today:string){
+  const belongs=(row:{plan_id:string})=>row.plan_id===plan.id
+  const timeline=data.reports.filter(belongs)
+  check(timeline.every(r=>events.includes(r.kind)) && new Set(timeline.map(r=>r.kind)).size===timeline.length,reason)
+  const sent=timeline.find(r=>r.kind==='factory_dispatched'),arrived=timeline.find(r=>r.kind==='carrier_delivered')
+  const created=instantNs(plan.created_at)
+  check(day(plan.created_at)<=today && (sent || data.stage==='in_production'),reason)
+  if(sent)check(instantNs(sent.occurred_at)>=created && day(sent.occurred_at)<=today,reason)
+  if(arrived)check(sent && instantNs(arrived.occurred_at)>=instantNs(sent.occurred_at) && day(arrived.occurred_at)<=today,reason)
+
+  // A receipt mirrors only the accepted part of an inspection. A recheck must
+  // resolve one exact, previously defective part on this same plan.
+  const receipts=new Map(data.receipts.filter(belongs).map(r=>[r.id,r]))
+  const checks=data.inspections.filter(belongs)
+  const resolved=new Set<string>()
+  let accepted=0,defects=0,resolvedDefects=0,last=''
+  for(const i of checks){
+    check(arrived && id(i.created_by) && isoDay(i.received_on) && day(arrived.occurred_at)<=i.received_on &&
+      i.received_on<=today && amount(i.accepted) && amount(i.defective) && i.accepted+i.defective>0,reason)
+    if(i.resolves!==null){
+      const prior=checks.find(p=>p.id===i.resolves)
+      check(prior && prior.resolves===null && !resolved.has(prior.id) && prior.defective===i.accepted &&
+        i.defective===0 && prior.received_on<=i.received_on,reason)
+      resolved.add(prior.id)
+      resolvedDefects+=i.accepted
+    }
+    defects+=i.defective
+    if(!i.accepted)continue
+    const r=receipts.get(i.id)
+    check(r && r.quantity===i.accepted && r.received_on===i.received_on && r.created_by===i.created_by,reason)
+    receipts.delete(i.id)
+    accepted+=r.quantity
+    if(last<r.received_on)last=r.received_on
+  }
+  const openDefects=defects-resolvedDefects
+  check(!receipts.size && amount(accepted) && amount(openDefects) && accepted+openDefects<=plan.quantity,reason)
+  const full=accepted===plan.quantity
+  const doc=one(plan.shipment_delivery_documents)
+  const mail=one(plan.shipment_mail_receipts)
+  check(Array.isArray(plan.shipment_mail_receipts) && (!doc || (full && doc.received===last &&
+    doc.client===plan.client_id && doc.plan===plan.id && doc.qty===String(accepted) && doc.units===plan.unit &&
+    doc.ref===one(plan.fulfillment_loads)?.shipping_ref && id(doc.id) && id(doc.document_number))) &&
+    (!mail || (doc && id(mail.id) && mail.event_key===plan.id+':delivery' &&
+      ['reserved','accepted','unknown','rejected'].includes(mail.status))),reason)
+  if(data.stage==='delivered')check(full && doc && mail?.status==='accepted',reason)
+  return {accepted,openDefects,resolvedDefects,full}
+}
+
+function project(data:Evidence,scope:Scope,ref:OrderRef,today:string){
+  const {orders,quotes,lots,plans,stage}=data
+  const delivered=stage==='delivered',shipped=delivered || stage==='shipped'
+  check((shipped || stage==='in_production' || !plans.length) &&
+    [...plans,...lots].every(row=>orders.some(o=>o.id===row.order_id)),reason)
+  const shippingRefs=new Set<string>()
+  // Preserve agreement order. Never add differently specified SKUs or units.
+  const lines=scope.lines.map((line,index)=>{
+    const q=quotes.find(r=>r.id===line.quote_id)
+    const o=orders.find(r=>r.source_quote_id===line.quote_id)
+    check(q && o && q.status==='approved' && q.variant_id===data.invoice.lines[index].variantId &&
+      o.variant===q.variant_id && id(o.spec) && q.spec_revision===o.spec && id(o.factory_id) &&
+      o.factory_id===q.factory_id && o.revision===scope.revision &&
+      (q.price_revision===null?q.id:q.price_revision)===line.price_revision &&
+      isQuantityUnit(o.unit) && o.unit===q.quantity_unit && o.unit===line.quantity_unit &&
+      o.quantity===line.quantity && o.frozen===o.quantity && o.quantity===q.quantity,reason)
+    const remaining=new Map<string,number>()
+    let allocated=0
+    for(const lot of lots.filter(l=>l.order_id===o.id)){
+      check(lot.unit===o.unit && amount(lot.quantity,1),reason)
+      remaining.set(lot.id,lot.quantity)
+      allocated+=lot.quantity
+    }
+    check(allocated<=o.quantity,reason)
+    const result={unit:o.unit,ordered:o.quantity,planned:0,accepted:0,openDefects:0,resolvedDefects:0,planCount:0,receivedCount:0}
+    for(const p of plans.filter(p=>p.order_id===o.id)){
+      const load=one(p.fulfillment_loads)
+      check(load && p.factory_id===o.factory_id && p.unit===o.unit && amount(p.quantity,1) && id(load.shipping_ref) &&
+        !shippingRefs.has(load.shipping_ref) && isoDay(load.pickup_on),reason)
+      shippingRefs.add(load.shipping_ref)
+      const left=remaining.get(load.lot_id)
+      check(left!==undefined && p.quantity<=left,reason)
+      remaining.set(load.lot_id,left-p.quantity)
+      const counts=reconcilePlan(p,data,today)
+      result.planCount++
+      result.planned+=p.quantity
+      result.accepted+=counts.accepted
+      result.openDefects+=counts.openDefects
+      result.resolvedDefects+=counts.resolvedDefects
+      if(counts.full)result.receivedCount++
+    }
+    if(shipped)check(result.planned===o.quantity,reason)
+    return result
+  })
+  if(delivered)check(completedNotes(ref.dealId,ref.clientId,orders.map(o=>({
+    id:o.id,deal_id:o.deal_id,status:o.status,quantity:o.quantity,snapshot:{spec_revision:o.spec,quantity_unit:o.unit},
+  })),plans),reason)
+  return {state:'read',delivery:delivered?'delivered':'pending',warehouseOnHand:null,lines} as const
+}
+
+// Today's evidence, as observed twice by the assigned staff member. This does
+// not authorize collection or provide an inventory, consumption or freight fact.
+export async function readDeliveryBalance(db:SupabaseClient,reference:OrderRef,today:string){
+  try{
+    check(typeof today==='string' && isoDay(today),reason)
+    const ref=structuredClone(reference)
+    const scope=await readReceiptScope(db,ref)
+    const first=await evidence(db,ref,scope)
+    const result=project(first,scope,ref,today)
+    check(stableSnapshot(first)===stableSnapshot(await evidence(db,ref,scope)) &&
+      stableSnapshot(scope)===stableSnapshot(await readReceiptScope(db,ref)) &&
+      stableSnapshot(ref)===stableSnapshot(reference),reason)
+    return result
+  }catch{return {state:'held'} as const}
+}
