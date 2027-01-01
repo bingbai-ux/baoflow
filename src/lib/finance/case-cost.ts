@@ -79,7 +79,9 @@ function matchOriginals(issuer:string,originals:Omit<CostOriginals,'invalidated'
     latest.set(line.orderId,version)
   }
   check(latest.size===lines.length,reason)
-  for(const line of lines)check(same(latest.get(line.orderId)?.line,line)&&latest.delete(line.orderId),reason)
+  const remaining=new Set(latest.keys())
+  for(const line of lines)check(same(latest.get(line.orderId)?.line,line)&&remaining.delete(line.orderId),reason)
+  return latest
 }
 
 // Server-only input to the outcome reader. It still verifies the distinct
@@ -207,5 +209,113 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
       const {state,need}=await review(...args)
       return {state,need}
     },
+  }
+}
+
+// A manager who is not the assigned seller cannot use the direct accounting
+// path above. A distinct, already issued cost statement may be read only for
+// the exact campaign and accounting period for which access was verified.
+// Never fall back to this path when a direct read fails.
+type PublicationTarget=Omit<OrderCostTarget,'orders'> & Readonly<{companyId:string}>
+type Release=PublicationTarget & Readonly<{
+  ownerId:string;directorId:string;publisherId:string;officeId:string;saleRevision:number
+  evidenceId:string;revision:number
+}>
+type Retained<T>=Readonly<{release:Release;invalidated:AbortSignal} & T>
+type ReleasedLine=OrderCostTarget['orders'][number] & Readonly<{issueId:string;costJpy:number|null}>
+type ReadPublication<T>=(actor:StaffScope,scope:PublicationTarget)=>Promise<Retained<T>|null>
+
+// Only trusted server owners can supply these records. Authorization checks
+// the exact historical decision and the viewer's current direct or delegated
+// inspection right. The accounting owner retains the approved mapping and
+// per-order issue IDs. All sources must revoke on any change, including expiry.
+export interface CostPublications extends Pick<CaseCostRecords,'publisher'|'costs'> {
+  access:ReadPublication<{purpose:'case-contribution';atDecision:'matched';asOf:'matched'}>
+  publication:ReadPublication<{state:'issued';orders:readonly ReleasedLine[]}>
+}
+type PublishedResult=OrderCostResult & Pick<Release,'companyId'|'evidenceId'|'revision'|'ownerId'|'saleRevision'>
+
+export function publishedOrderCosts(db:SupabaseClient,records:CostPublications|null){
+  return async function read(actor:StaffScope,target:PublicationTarget):Promise<PublishedResult|null>{
+    if(typeof window!=='undefined'||!records)return null
+    try{
+      admin(actor)
+      const director=Object.freeze({...actor}),requested=structuredClone(target)
+      const {ref,invoiceRevision,period,companyId,statementRevision}=requested
+      const {clientId,agreementId,dealId,seq}=ref
+      check([clientId,agreementId,dealId,invoiceRevision,companyId].every(id)&&amount(seq,1)&&
+        amount(statementRevision,1)&&isoDay(period.from)&&isoDay(period.through)&&period.from<=period.through&&
+        same(requested,{ref:{clientId,agreementId,dealId,seq},invoiceRevision,period:{from:period.from,through:period.through},
+          companyId,statementRevision}),reason)
+      const {access,publication,publisher,costs}=records
+      check(publisher&&id(publisher.id)&&!Object.is(access,publication),reason)
+      const {originals,id:issuer}=publisher
+      const current=()=>records.access===access&&records.publication===publication&&records.publisher===publisher&&
+        publisher.id===issuer&&publisher.originals===originals&&records.costs===costs
+      async function authorize(){
+        const login=await db.auth.getUser()
+        check(!login.error&&login.data.user?.id===director.actorId,reason)
+        const profile=await db.from('profiles').select('id,role').eq('id',director.actorId).single()
+        check(!profile.error&&profile.data?.id===director.actorId&&profile.data.role==='admin'&&current(),reason)
+        const grant=capture(await access.call(records,director,structuredClone(requested)))
+        const {release,purpose,atDecision,asOf}=grant.data
+        const {directorId,ownerId,publisherId,officeId,saleRevision,evidenceId,revision,...scope}=release
+        check(purpose==='case-contribution'&&atDecision==='matched'&&asOf==='matched'&&
+          directorId===director.actorId&&id(ownerId)&&directorId!==ownerId&&publisherId===issuer&&
+          id(officeId)&&amount(saleRevision,1)&&id(evidenceId)&&!/\s/.test(evidenceId)&&
+          amount(revision,1)&&same(scope,requested),reason)
+        const deal=await db.from('deals').select('id,client_id,sales_user_id,archived_at').eq('id',dealId).single()
+        check(!deal.error&&deal.data?.id===dealId&&deal.data.client_id===clientId&&
+          deal.data.sales_user_id===ownerId&&deal.data.archived_at===null,reason)
+        const bill=await db.from('order_agreements')
+          .select('id,deal_id,seq,status,issuer:snapshot->issuer->>id,revision:snapshot->>revision,lines:snapshot->lines')
+          .eq('deal_id',dealId).eq('status','agreed').single()
+        const a=bill.data
+        check(!bill.error&&a?.id===agreementId&&a.deal_id===dealId&&a.seq===seq&&a.status==='agreed'&&
+          a.issuer===companyId&&a.revision===invoiceRevision&&Array.isArray(a.lines)&&a.lines.length&&
+          current()&&!grant.invalidated.aborted,reason)
+        return {grant,lines:structuredClone(a.lines) as Line[]}
+      }
+      const first=await authorize()
+      const {release}=first.grant.data
+      const readPublication=async()=>capture(await publication.call(records,director,structuredClone(requested)))
+      const issue=await readPublication()
+      check(current()&&!first.grant.invalidated.aborted&&same(issue.data.release,release)&&
+        issue.data.state==='issued'&&issue.data.orders.length===first.lines.length,reason)
+      const args:Request=[director,dealId,Object.freeze({...period})]
+      const [extract,history]=await Promise.all([costs.call(records,...args),originals.call(publisher,...args)])
+      const ledger=capture(extract),source=capture(history)
+      const {lines:entries,...binding}=ledger.data
+      const {directorId,officeId,saleRevision,evidenceId,revision,ownerId}=release
+      check(same(binding,{...requested,directorId,officeId,saleRevision,complete:true,
+        kind:'cost-of-sales',currency:'JPY',tax:'excluded'})&&entries.length===first.lines.length,reason)
+      const versions=matchOriginals(issuer,source.data,ledger.data)
+      const byQuote=new Map(issue.data.orders.map(line=>[line.quoteId,line]))
+      const lines:OrderCostResult['lines'][number][]=[]
+      for(const signed of first.lines){
+        const adopted=byQuote.get(signed.quote_id)
+        check(adopted&&byQuote.delete(signed.quote_id)&&id(adopted.quoteId)&&id(adopted.priceRevision)&&
+          adopted.priceRevision===signed.price_revision,reason)
+        const {orderId,quoteId,priceRevision}=adopted
+        const latest=versions.get(orderId)
+        check(latest&&versions.delete(orderId)&&latest.issueId===adopted.issueId&&latest.line.quoteId===quoteId&&
+          latest.line.postedOn>=period.from&&latest.line.netJpy===adopted.costJpy,reason)
+        lines.push(adopted.costJpy===null?{orderId,quoteId,priceRevision,state:'missing',costJpy:null}:
+          {orderId,quoteId,priceRevision,state:'confirmed',costJpy:adopted.costJpy})
+      }
+      const [second,newCosts,newHistory]=await Promise.all([
+        readPublication(),costs.call(records,...args),originals.call(publisher,...args),
+      ])
+      const nextLedger=capture(newCosts),nextSource=capture(newHistory)
+      const last=await authorize()
+      const invalidated=AbortSignal.any([first.grant.invalidated,issue.invalidated,ledger.invalidated,source.invalidated,
+        second.invalidated,nextLedger.invalidated,nextSource.invalidated,last.grant.invalidated])
+      check(!invalidated.aborted&&current()&&!byQuote.size&&!versions.size&&same(first.lines,last.lines)&&
+        same(first.grant.data,last.grant.data)&&same(issue.data,second.data)&&same(director,actor)&&same(requested,target)&&
+        same(nextLedger.data,ledger.data)&&same(nextSource.data,source.data)&&
+        same(ledger.data,capture(extract).data)&&same(source.data,capture(history).data),reason)
+      return {directorId,ref,period,invoiceRevision,statementRevision,currency:'JPY',tax:'excluded',
+        companyId,evidenceId,revision,ownerId,saleRevision,lines,invalidated}
+    }catch{return null}
   }
 }

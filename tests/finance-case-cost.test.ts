@@ -4,7 +4,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import type { OrderCostTarget } from '../src/lib/contracts/order-cost'
 import { accountingReview, mockAccounting, type JournalApproval, type JournalReceipt } from '../src/lib/finance/accounting'
 import type { SupplierRecords } from '../src/lib/finance/case-accounting'
-import { createCostCheckedAccounting, type CaseCostRecords, type CostOriginals, type PostedCosts } from '../src/lib/finance/case-cost'
+import { createCostCheckedAccounting, publishedOrderCosts, type CostPublications, type CaseCostRecords, type CostOriginals, type PostedCosts } from '../src/lib/finance/case-cost'
 import { checkedSettlementIntent, settlementBinding } from '../src/lib/finance/settlement'
 import { reviewTransfer, type TransferDraft, type TreasuryPolicy } from '../src/lib/finance/treasury'
 
@@ -150,7 +150,7 @@ function example(){
   const records:CaseCostRecords={sales:{revision:async()=>sale.revision,statement:async()=>sale},
     publisher:{id:'cost-office',originals:async()=>originals},
     costs:async()=>ledger,supplier:id=>{calls.push(id);return sources.get(id)??null}}
-  return {checked:createCostCheckedAccounting(db,records),records,deal,tables,sales,costs,journals,sale,postings,calls,
+  return {db,checked:createCostCheckedAccounting(db,records),records,deal,tables,sales,costs,journals,sale,postings,calls,
     ledger,history,originals,publication}
 }
 
@@ -282,4 +282,47 @@ test('原価の発行元不明・訂正の欠落や取違え・再読時の差�
     edit(x)
     assert.equal(await x.checked.orderCosts(actor,target),null,String(i))
   }
+})
+
+test('G07/K08 営業と異なる管理者に発行した対象期間・成約だけを照会し同額差替えを区別',async()=>{
+  const x=example(),permission=new AbortController()
+  x.deal.sales_user_id='sales'
+  assert.equal(await x.checked.orderCosts(actor,target),null)
+  const scope={ref,period,invoiceRevision:target.invoiceRevision,statementRevision:3,companyId:'company'}
+  const release={...scope,ownerId:'sales',directorId:'director',officeId:'office',publisherId:'cost-office',
+    evidenceId:'cost-release',revision:2,saleRevision:1}
+  const issue=orders.map((o,i)=>({...o,issueId:o.quoteId+'-2',costJpy:i?0:700}))
+  const approved=structuredClone(release)
+  const resources:CostPublications={
+    publisher:x.records.publisher,costs:x.records.costs,
+    access:async()=>({release:approved,purpose:'case-contribution',atDecision:'matched',asOf:'matched',
+      invalidated:permission.signal}),
+    publication:async()=>({release,state:'issued',orders:issue,invalidated:x.publication.signal}),
+  }
+  const read=publishedOrderCosts(x.db,resources)
+  const value=await read(actor,scope)
+  assert.ok(value)
+  const {invalidated,...result}=value
+  assert.deepEqual(result,{...scope,ownerId:'sales',directorId:'director',saleRevision:1,evidenceId:'cost-release',revision:2,
+    currency:'JPY',tax:'excluded',lines:[{...orders[0],state:'confirmed',costJpy:700},{...orders[1],state:'confirmed',costJpy:0}]})
+  assert.deepEqual(x.calls,[])
+  assert.equal(await read({role:'sales',actorId:'sales'},scope),null)
+  assert.equal(await read({...actor,actorId:'another'},scope),null)
+  assert.equal(await read(actor,{...scope,companyId:'other'}),null)
+  release.revision++
+  assert.equal(await read(actor,scope),null)
+  release.revision--
+  x.history.push({issueId:'a-3',status:'issued',replaces:'a-2',line:{...x.postings[0],revision:3}})
+  x.postings[0].revision=3
+  assert.equal(await read(actor,scope),null)
+  issue[0].issueId='a-3'
+  release.revision++
+  approved.revision++
+  assert.equal((await read(actor,scope))?.revision,3)
+  x.deal.sales_user_id='moved'
+  assert.equal(await read(actor,scope),null)
+  x.deal.sales_user_id='sales'
+  permission.abort()
+  assert.ok(invalidated.aborted)
+  assert.equal(await read(actor,scope),null)
 })
