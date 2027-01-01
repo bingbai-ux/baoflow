@@ -1,6 +1,7 @@
 // Private #11 entry for a server-appointed creative worker. Original identity
 // and the *current* permission to claim it have different lifetimes: only
 // the former may be read after a withdrawal or a lost acknowledgement.
+import { stableRecord } from './archive'
 import type { Transaction } from './crm-save'
 import { requireActive } from './job-store'
 import { retainCreativeClaim } from './creative-transaction'
@@ -38,6 +39,36 @@ export class AssignedClaimUnconfirmed extends Error {
 function check(test:unknown):asserts test{
   if(!test)throw Error('制作の元受付・旧処理の停止・専用担当を確認してください')
 }
+// Resolve only the retained work item on this writer. #11 has no worker
+// appointment registry: the independent owner must still provide the
+// original request and appointment, including after an unknown response.
+// A completed or stopped ticket remains identifiable for recovery lookup.
+// Its status never implies permission to claim it again.
+export function readAssignedDraftOriginal(read:CreativeDispatch['original']):CreativeDispatch['original']{
+  return async(tx,dealId)=>{
+    check(typeof window==='undefined'&&canonicalId(dealId))
+    const ticket=await read(tx,dealId)
+    if(!ticket)return null
+    const {invalidated,jobId,ownerId,requestId,sourceId,revision,rootId,campaignRevision}=ticket
+    requireActive(invalidated)
+    const snapshot=stableRecord(ticket)
+    check(ticket.dealId===dealId&&[ownerId,requestId,sourceId,rootId].every(canonicalId)&&
+      typeof jobId==='string'&&/^[1-9]\d*$/.test(jobId)&&
+      Number.isSafeInteger(revision)&&revision>0&&Number.isSafeInteger(campaignRevision)&&campaignRevision>0)
+    const archive={dealId,writerId:ownerId,campaignId:sourceId,campaignRevision,rootId,requestId,revision}
+    const {rows}=await tx.query<{id:string}>(`
+      select id::text from bao_jobs.work
+        where owner_id=auth.uid() and owner_id=$1 and kind='draft' and request_id=$2
+          and source_id=$3 and revision=$4 and sales_archive is null
+          and creative_archive @> $5::jsonb limit 2`,
+      [ownerId,requestId,sourceId,revision,JSON.stringify(archive)])
+    requireActive(invalidated)
+    if(rows.length!==1||rows[0].id!==jobId)return null
+    check(ticket.invalidated===invalidated&&stableRecord(ticket)===snapshot)
+    return ticket
+  }
+}
+
 export type AssignedClaim=(tx:Transaction,key:Receipt)=>Promise<{id:string;invalidated:AbortSignal}|null>
 
 export function bindCreativeDispatch(dealId:string,read:()=>CreativeDispatch|null|undefined){

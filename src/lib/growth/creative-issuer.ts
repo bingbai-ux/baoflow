@@ -1,7 +1,7 @@
 // Private case service. Pin the set of issuers, never the data they return.
 // Each owner still reads its own current original on the supplied transaction.
 import { stableRecord } from './archive'
-import type { CreativeDispatch } from './creative-assigned'
+import { readAssignedDraftOriginal, type CreativeDispatch } from './creative-assigned'
 import { connectCreativeService } from './creative-owner'
 import type { CreativeQuotaReader } from './creative-quota'
 import type { RecoveryRoster } from './creative-recovery'
@@ -54,9 +54,14 @@ export function connectIssuedCreativeService(session:CreativeSession,dealId:stri
     check(issued.roster===roster&&service.dispatch===dispatch)
     return [dispatch.original,dispatch.pin,dispatch.claimAssignedDraft,roster.original,roster.pin,roster.stopped]
   })
+  const selected:CreativeDispatch={
+    original:guarded(readAssignedDraftOriginal(dispatch.original.bind(dispatch))),
+    pin:guarded(dispatch.pin.bind(dispatch)),
+    claimAssignedDraft:dispatch.claimAssignedDraft,
+  }
   return connectCreativeService(session,{
     ...service,...bindings,
-    get dispatch(){active();return dispatch},
+    get dispatch(){active();return selected},
     get quota(){active();return bindings.quota},
   },dealId,identify,{
     original:guarded(roster.original.bind(roster)),pin:guarded(roster.pin.bind(roster)),

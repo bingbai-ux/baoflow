@@ -3,7 +3,8 @@ import test from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
 import type { StaffScope } from '../src/lib/contracts/work'
 import { databaseTime } from '../src/lib/growth/clock'
-import { AssignedClaimUnconfirmed,bindCreativeDispatch,type CreativeDispatch } from '../src/lib/growth/creative-assigned'
+import { AssignedClaimUnconfirmed,bindCreativeDispatch,readAssignedDraftOriginal,type CreativeDispatch } from '../src/lib/growth/creative-assigned'
+import type { Transaction } from '../src/lib/growth/crm-save'
 import { connectIssuedCreativeService,type CreativeIssuer } from '../src/lib/growth/creative-issuer'
 import type { AssignedCreative } from '../src/lib/growth/creative-owner'
 import type { RecoveryRoster } from '../src/lib/growth/creative-recovery'
@@ -27,6 +28,49 @@ test('専用取得で任命元や原受付が欠けると通常処理に戻ら�
   const gate=bindCreativeDispatch(dealId,()=>source)
   await assert.rejects(gate.claim({query:reject},{...original,requestId:id(815)}),/専用担当/)
   await assert.rejects(gate.match({query:reject},{...original,jobId:'2'}),/専用担当/)
+})
+
+test('別接続で任命元が保持する受付だけを照合し、後着の改稿や撤回後の処理を選ばない',async()=>{
+  const stop=new AbortController(),next=new AbortController()
+  const originalTicket={...original,invalidated:stop.signal}
+  const renewed={...original,appointmentId:id(816),appointmentRevision:3,invalidated:next.signal}
+  const {ownerId,revision,jobId}=original
+  let reads=0,claims=0,ids=[jobId],withdraw=false
+  function connection():Transaction{
+    return {async query<T>(sql:string,args:unknown[]=[]){
+      reads++
+      assert.match(sql,/select id::text from bao_jobs.work/)
+      assert.match(sql,/owner_id=auth.uid\(\)/)
+      assert.match(sql,/creative_archive @> /)
+      assert.doesNotMatch(sql,/claim|update|insert|recover|copy|order by/i)
+      assert.deepEqual(args.slice(0,4),[ownerId,requestId,campaignId,revision])
+      assert.deepEqual(JSON.parse(String(args[4])),{dealId,writerId:ownerId,campaignId,
+        campaignRevision:1,rootId:requestId,requestId,revision})
+      if(withdraw)next.abort()
+      return {rows:ids.map(id=>({id})) as T[]}
+    }}
+  }
+  const first=connection(),second=connection()
+  const deny=async()=>{claims++;throw Error('再取得禁止')}
+  const owner=new Map([[first,originalTicket],[second,renewed]])
+  const source:CreativeDispatch={claimAssignedDraft:deny,pin:deny,
+    original:readAssignedDraftOriginal(async tx=>owner.get(tx)??null)}
+  const {match}=bindCreativeDispatch(dealId,()=>source)
+  const old=await match(first,original)
+  assert.equal(old.appointmentId,appointmentId)
+  stop.abort()
+  assert.throws(old.current)
+  assert.equal((await match(second,original)).appointmentId,renewed.appointmentId)
+  await assert.rejects(match(connection(),original))
+  assert.equal(reads,2)
+  for(const conflicts of [[],['2'],[jobId,'2']]){
+    ids=conflicts
+    await assert.rejects(match(second,original))
+  }
+  ids=[jobId]
+  withdraw=true
+  await assert.rejects(match(second,original))
+  assert.deepEqual([reads,claims],[6,0])
 })
 
 // Invoked by the isolated #11 + #16 review with the existing candidate.sql,
