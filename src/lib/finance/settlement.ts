@@ -56,6 +56,19 @@ export function settlementBinding(reviewKey:string,order:ApprovedOrder){
     t.mode,t.balance_due,t.upfront_jpy,t.shipment_required_jpy])
 }
 
+// Apply the same signer, separation, MFA and timing rules to a retained
+// decision as to a reservation. Reconstructing an intent never submits it.
+export function checkedSettlementIntent(actor:StaffScope,current:TransferDraft,order:ApprovedOrder,
+  policy:TreasuryPolicy,approvals:readonly Approval[],prior:readonly PriorAttempt[]){
+  const {reviewKey}=reviewTransfer(actor,current,policy)
+  const binding=settlementBinding(reviewKey,order)
+  const checked=approvals.map(a=>{
+    check(a.reviewKey===binding,'承認対象の契約または支払条件が変わりました。送金条件を再承認してください')
+    return {...a,reviewKey}
+  })
+  return authorizeTransfer(actor,current,policy,checked,prior)
+}
+
 export async function reviewSettlement(actor: StaffScope, requestId: string, reader: SettlementReader) {
   const {review,binding}=await inspect(actor,requestId,reader)
   return {...review,reviewKey:binding}
@@ -73,12 +86,8 @@ export async function reserveSettlement(actor: StaffScope, requestId: string, re
   check(id(requestId),'受付番号を確認してください')
   const approvals=[...structuredClone(await reader.approvals(actor,requestId))]
     .sort((a,b)=>a.approvalId<b.approvalId?-1:a.approvalId>b.approvalId?1:0)
-  const {current,order,policy,review,binding,bytes,prior}=await inspect(actor,requestId,reader)
-  const checked=approvals.map(a=>{
-    check(a.reviewKey===binding,'承認対象の契約または支払条件が変わりました。再承認してください')
-    return {...a,reviewKey:review.reviewKey}
-  })
-  const intent=authorizeTransfer(actor,current,policy,checked,prior)
+  const {current,order,policy,bytes,prior}=await inspect(actor,requestId,reader)
+  const intent=checkedSettlementIntent(actor,current,order,policy,approvals,prior)
   const state=await store.reserve({intent,order,bill:current.bill,quote:current.quote,
     policyRevision:policy.revision,approvals,operatorId:actor.actorId},bytes)
   return {state,requestId,next:'reconcile' as const}

@@ -3,9 +3,9 @@ import { requireAgreement, type ApprovedOrder, type OrderRef } from '../contract
 import type { OperationsPort, StaffScope } from '../contracts/work'
 import { matchedVersions, type JournalReceipt, type Mapping, type Source, type Synchronization } from './accounting'
 import { admin, amount, check, id, isoDay, matches, stableSnapshot } from './check'
-import { cashReceipts, type CollectionRevision } from './collections'
-import { settlementBinding, type SettlementRecord } from './settlement'
-import { reconcileTransfer, reviewTransfer, type CheckedPayable, type PayoutReceipt,
+import { cashReceipts, CollectionObservations, receiptInventory, type CashCollections } from './collections'
+import { checkedSettlementIntent, type SettlementRecord } from './settlement'
+import { reconcileTransfer, type CheckedPayable, type PayoutReceipt,
   type TransferFact, type TreasuryPolicy } from './treasury'
 import { warehouseContext, type WarehouseContext } from './warehouse'
 
@@ -28,7 +28,7 @@ export type CashPosting=OrderRef & Readonly<{
   book:Book|null
 }>
 export type CashCase=Readonly<{
-  asOf:string; assignment:Assignment; order:ApprovedOrder; collections:CollectionRevision|null
+  asOf:string; assignment:Assignment; order:ApprovedOrder; collections:CashCollections|null
   suppliers:readonly Supplier[]|null; postings:readonly CashPosting[]|null
   warehouse:(WarehouseContext & {companyId:string; invoiceId:string; reportRevision:number; book:Book|null})|null
 }>
@@ -41,6 +41,7 @@ export type CashHead=OrderRef & Readonly<{
 }>
 export type CashIndex=Readonly<{
   head:CashHead; assignment:Assignment; collectionRevision:number; collectionIds:readonly string[]
+  detailDigest:string
   invoices:readonly {supplierId:string;invoiceId:string;version:number;digest:string;requestId:string;
     payableIds:readonly string[];transferRevision:number|null;quoteId:string}[]
   statements:readonly (Omit<CashPosting,keyof OrderRef|'companyId'|'fundingId'|'book'> & {
@@ -49,6 +50,16 @@ export type CashIndex=Readonly<{
   warehouse:{invoiceId:string;version:number;reportRevision:number;evidenceId:string;contractRevision:string;
     planRevision:number|null;stockUpdatedAt:string;externalId:string|null}|null
 }>
+
+// The source certifies immutable details, not just IDs and revision numbers.
+// The reader compares its own page with that independently retained value.
+// Sorting changes no source arrays and preserves the order of correction chains.
+export function cashDetailDigest(data:CashCase,inventory:ReturnType<typeof receiptInventory>[]|null=
+  data.collections && [...(data.collections.prior??[]),data.collections].map(receiptInventory)){
+  const body={asOf:data.asOf,assignment:data.assignment,order:data.order,warehouse:data.warehouse,inventory,
+    suppliers:data.suppliers?.map(stableSnapshot).sort(),postings:data.postings?.map(stableSnapshot).sort()}
+  return createHash('sha256').update(stableSnapshot(body)).digest('hex')
+}
 export interface CashReader extends Pick<OperationsPort,'agreement'|'stock'|'payable'|'transfer'> {
   index(actor:StaffScope,ref:OrderRef):Promise<CashIndex|null>
   // Digest of the complete index retained independently at the source.
@@ -92,16 +103,10 @@ function supplierEvidence(actor:StaffScope,input:CashCase,supplier:Supplier){
   check(stableSnapshot(order)===stableSnapshot(input.order) && bill.companyId===a.companyId &&
     bill.lines.every(line=>line.dealId===a.dealId) && policy.revision===record.policyRevision,
   '仕入の法人・注文版・配賦を確認してください')
-  const review=reviewTransfer(actor,{requestId:intent.requestId,bill,quote,payables},policy)
-  const binding=settlementBinding(review.reviewKey,order)
-  check(intent.reviewKey===review.reviewKey && intent.debitJpy===review.debitJpy &&
-    record.approvals.length>=review.required && record.approvals.every(decision=>decision.reviewKey===binding) &&
-    intent.approvedOn===review.reviewedOn && intent.approvedOn<=input.asOf &&
-    intent.companyId===a.companyId && intent.fundingId===a.fundingId && policy.fundingId===a.fundingId &&
-    intent.invoiceId===bill.invoiceId && intent.supplierId===bill.supplierId && intent.accountId===bill.accountId &&
-    intent.originalDigest===bill.digest && intent.kind===quote.kind && intent.routeId===quote.routeId &&
-    intent.arrivalOn===quote.arrivalOn && matches(intent.destination,bill.total) &&
-    stableSnapshot(intent.payableIds)===stableSnapshot(bill.lines.map(l=>l.payableId)),
+  const verified=checkedSettlementIntent(actor,{requestId:intent.requestId,bill,quote,payables},
+    order,policy,record.approvals,[])
+  check(id(record.operatorId) && stableSnapshot(intent)===stableSnapshot(verified) &&
+    intent.approvedOn<=input.asOf && intent.fundingId===a.fundingId,
   '保管された請求・送金条件が一致しません')
   const freight=payables.filter(p=>p.match.kind==='freight')
   const state=reconcileTransfer(intent,{kind:quote.kind,current:()=>fact},notices,receipt)
@@ -111,7 +116,7 @@ function supplierEvidence(actor:StaffScope,input:CashCase,supplier:Supplier){
     expectedArrivalOn:quote.arrivalOn,receipt:state==='reconciled' && receipt && receipt.receivedOn<=input.asOf?receipt:null}
 }
 
-function reviewCashPosition(actor:StaffScope,input:CashCase){
+function reviewCashPosition(actor:StaffScope,input:CashCase,incoming:ReturnType<typeof cashReceipts>|null){
   admin(actor)
   const {assignment:a,order,asOf,collections,suppliers,postings,warehouse}=input
   check(a.actorId===actor.actorId && amount(a.revision,1) && [a.companyId,a.fundingId,a.officeId].every(id) &&
@@ -156,7 +161,6 @@ function reviewCashPosition(actor:StaffScope,input:CashCase){
       originalId:row.originalId,carryingJpy:row.carryingJpy,settledJpy:row.settledJpy,feeJpy:row.feeJpy,versions})
   }
 
-  const incoming=collections && cashReceipts(actor,order,collections)
   if(!incoming || !amount(collections?.revision,1) || incoming.holds.length || incoming.remainingJpy!==0)
     missing.add('入金原本・残金')
   for(const {statementId,reportId,fact:f} of incoming?.statements??[]){
@@ -166,16 +170,18 @@ function reviewCashPosition(actor:StaffScope,input:CashCase){
     f.requestId,statementId,f.providerId,f.version,f.bankNetJpy,tokyo.format(f.capturedMs))
   }
   const outgoing=[]
-  const invoices=new Set<string>(),digests=new Set<string>(),payables=new Set<string>()
+  const invoices=new Set<string>(),digests=new Set<string>(),payables=new Set<string>(),originals=new Set<string>()
   const transfers=new Set<string>(),receipts=new Set<string>()
   const requests=new Set(collections?.requests.map(r=>r.requestId))
   if(!suppliers?.length)missing.add('仕入請求原本')
   for(const supplier of suppliers??[]){
     const {intent,bill}=supplier.record
     const key=JSON.stringify([bill.supplierId,bill.invoiceId])
-    check(!invoices.has(key) && !digests.has(bill.digest) && !requests.has(intent.requestId),
+    const document=JSON.stringify([bill.supplierId,bill.originalId])
+    check(!invoices.has(key) && !originals.has(document) && !digests.has(bill.digest) && !requests.has(intent.requestId),
       '仕入請求・送金依頼が重複しています')
     invoices.add(key)
+    originals.add(document)
     digests.add(bill.digest)
     requests.add(intent.requestId)
     for(const line of bill.lines){
@@ -260,18 +266,28 @@ function covered(index:CashIndex,data:CashCase){
 async function original<T>(read:()=>Promise<T|null>){
   try{return await read()}catch{return null}
 }
-async function currentRecords(actor:StaffScope,reader:CashReader,data:CashCase){
-  const order=await original(()=>reader.agreement(actor,data.assignment))
-  if(!order || stableSnapshot(order)!==stableSnapshot(data.order))return false
+type TransferObservation={revision:number;returned:boolean}
+async function currentRecords(actor:StaffScope,reader:CashReader,data:CashCase,observed:Map<string,TransferObservation>){
   for(const {payables,record,fact} of data.suppliers??[]){
     for(const {payable} of payables){
       const p=await original(()=>reader.payable(actor,payable.payableId,payable.revision))
       if(!p || (p.state!=='settled' && p.state!=='approved') ||
         stableSnapshot({...p,state:payable.state})!==stableSnapshot(payable))return false
     }
-    const transfer=await original(()=>reader.transfer(actor,record.intent.requestId))
-    if(!fact || !transfer || transfer.requestId!==fact.requestId || transfer.state!==fact.state ||
-      transfer.reference!==fact.reference || !matches(transfer.amount,fact.amount))return false
+    // OperationsPort's basic evidence alone cannot establish a current
+    // revision or exclude returns. Require the richer retained TransferFact.
+    const {intent}=record
+    const transfer:Partial<TransferFact>|null=await original(()=>reader.transfer(actor,intent.requestId))
+    if(!fact || !transfer || transfer.verified!==true || transfer.requestId!==intent.requestId ||
+      transfer.companyId!==intent.companyId || transfer.accountId!==intent.accountId ||
+      transfer.routeId!==intent.routeId || !id(transfer.reference) || transfer.reference!==fact.reference ||
+      !transfer.amount || !matches(transfer.amount,intent.destination) ||
+      !amount(transfer.revision,1) || !amount(transfer.returnedMinor))return false
+    const previous=observed.get(intent.requestId)
+    if(previous && (previous.returned || transfer.revision<previous.revision))return false
+    const returned=transfer.returnedMinor>0
+    observed.set(intent.requestId,{revision:transfer.revision,returned})
+    if(returned || stableSnapshot(transfer)!==stableSnapshot(fact))return false
   }
   const stock=data.warehouse?.balance.stock
   return !stock || stableSnapshot(await original(()=>reader.stock(actor,stock.id)))===stableSnapshot(stock)
@@ -283,10 +299,12 @@ function held(reason:string){
 }
 
 // One instance per order at the reader, independent of the signed-in officer.
-// Retain only the last observed version, never a second financial ledger.
+// Keep version checks and unresolved observations, never a second ledger.
 export class CashPositionReader {
   #revision=0
   #digest=''
+  #collections?:CollectionObservations
+  #transfers=new Map<string,TransferObservation>()
   constructor(private readonly ref:OrderRef,private readonly reader:CashReader){}
 
   #sameOrder(head:CashHead|undefined){
@@ -318,13 +336,39 @@ export class CashPositionReader {
     const raw=await original(()=>this.reader.read(actor,this.ref))
     if(!raw)return held('案件原本を取得できません')
     const data={...structuredClone({...raw,collections:null}),collections:raw.collections && {
-      ...raw.collections,requests:structuredClone(raw.collections.requests)}}
+      ...raw.collections,requests:structuredClone(raw.collections.requests),
+      prior:raw.collections.prior?.map(row=>({...row,requests:structuredClone(row.requests)}))}}
     requireAgreement(data.order,this.ref,data.order.source)
-    const result=reviewCashPosition(actor,data)
-    if(!covered(start,data))return held('全件一覧と入出金・請求・倉庫の対応を確認してください')
-    if(!await currentRecords(actor,this.reader,data))return held('受注・債務・支払・在庫の最新版を確認してください')
+    if(stableSnapshot(start.assignment)!==stableSnapshot(data.assignment))return held('担当を確認してください')
+    const order=await original(()=>this.reader.agreement(actor,data.assignment))
+    if(!order || stableSnapshot(order)!==stableSnapshot(data.order))return held('受注の最新版を確認してください')
+    if(start.head.revision!==this.#revision)return held('照合中に担当・原本の版が変わりました')
+    let incoming=null
+    let pending
+    if(data.collections){
+      try{
+        this.#collections??=new CollectionObservations(data.order)
+        pending=this.#collections.pendingCashRead(data.order)
+        incoming=cashReceipts(actor,data.order,data.collections,data.asOf,pending)
+      }catch{return held('入金の履歴・照合日・異議と返金を確認してください')}
+    }
+    const result=reviewCashPosition(actor,data,incoming)
+    if(!covered(start,data) || start.detailDigest!==cashDetailDigest(data,incoming?.inventory??null))
+      return held('全件一覧と入出金・請求・倉庫の対応を確認してください')
+    this.#collections=pending
+    if(!await currentRecords(actor,this.reader,data,this.#transfers))
+      return held('受注・債務・支払・在庫の最新版を確認してください')
     const end=await this.#proof(actor)
     if(!end || stableSnapshot(start)!==stableSnapshot(end))return held('照合中に担当・原本の版が変わりました')
+    // Another read may have observed a return while the current one awaited
+    // individual records, before the source could publish the next index.
+    try{
+      this.#collections?.requireResolution(end.collectionRevision,incoming?.holds??[])
+    }catch{return held('照合中に入金の版・返金・異議が変わりました')}
+    for(const {record,fact} of data.suppliers??[]){
+      const seen=this.#transfers.get(record.intent.requestId)
+      if(!seen || seen.returned || seen.revision!==fact?.revision)return held('照合中に支払の版・返金が変わりました')
+    }
     return {...result,revision:end.head.revision}
   }
 }

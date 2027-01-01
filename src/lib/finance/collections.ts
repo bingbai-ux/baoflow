@@ -1,6 +1,6 @@
 import { requireAgreement, type ApprovedOrder, type OrderRef } from '../contracts/operations'
 import type { ClientScope, StaffScope, OperationsPort } from '../contracts/work'
-import { admin, amount, check, id, stableSnapshot } from './check'
+import { admin, amount, check, id, isoDay, stableSnapshot } from './check'
 
 export type Method = 'checkout' | 'bank'
 export type Collection = Readonly<{
@@ -109,16 +109,6 @@ export function reconcileCollections(current: ApprovedOrder, requests: readonly 
   return reconcile(current,requests,sources,checks)
 }
 
-// A read-only projection. Never expose manufacturing or shipment decisions
-// from a record read. Existing exercise entry points remain synthetic only.
-export function cashReceipts(actor:StaffScope,current:ApprovedOrder,row:CollectionRevision){
-  admin(actor)
-  const statements:BankMatch[]=[]
-  const {remainingJpy,holds}=reconcile(current,row.requests,row.sources,undefined,undefined,
-    {source:current.source,statements})
-  return {remainingJpy,holds,statements}
-}
-
 function validateRequest(current:ApprovedOrder,r:Collection,source:ApprovedOrder['source']='synthetic'){
   requireAgreement(current,r.order,source)
   requireAgreement(r.order,current,source)
@@ -189,6 +179,38 @@ function reconcile(current: ApprovedOrder, requests: readonly Collection[], sour
 // The complete order history comes from the source, never from a staff session.
 // It includes the current revision so a stale head cannot masquerade as a fresh read.
 export type CollectionRevision={revision:number;requests:readonly Collection[];sources:Sources}
+export type CashCollections=CollectionRevision & {prior?:readonly CollectionRevision[]}
+
+// Materialize the source inventory once at certification. During read-back
+// only the already captured bank, provider and notice values are projected.
+export function receiptInventory(row:CollectionRevision){
+  const {bank,checkout}=row.sources
+  return {revision:row.revision,entries:row.requests.map(request=>({
+    request,bank:bank.match(request),
+    payment:request.method==='checkout'?checkout.lookup(request):null,
+    notices:request.method==='checkout'?checkout.notifications(request):[],
+  }))}
+}
+type CashRead={
+  source:ApprovedOrder['source']; statements:BankMatch[]
+  inventory:ReturnType<typeof receiptInventory>[]
+}
+
+// No production/shipping decisions leave this read. The existing collection
+// history and unresolved exceptions apply to both synthetic and record reads.
+export function cashReceipts(actor:StaffScope,current:ApprovedOrder,row:CashCollections,asOf:string,
+  observations:CollectionObservations){
+  admin(actor)
+  check(isoDay(asOf),'入金の照合日を確認してください')
+  const cash:CashRead={source:current.source,statements:[],inventory:[]}
+  const {review}=reviewHistory(current,row,()=>[...(row.prior??[]),row],observations,()=>admin(actor),undefined,cash)
+  const end=Date.parse(asOf+'T00:00:00+09:00')+86400000
+  check(cash.inventory.every(version=>version.entries.every(({request,bank,payment,notices})=>
+    request.openedMs<end && (!bank || bank.fact.capturedMs<end) && (!payment || payment.capturedMs<end) &&
+    notices.every(n=>n.fact.capturedMs<end))),'照合日より後の入金があります')
+  return {remainingJpy:review.remainingJpy,holds:review.holds,statements:cash.statements,
+    inventory:cash.inventory.sort((a,b)=>a.revision-b.revision)}
+}
 export type CollectionReader = {
   access():{actor:StaffScope|null;assignment:(OrderRef & {actorId:string;revision:number})|null}
   read():Promise<CollectionRevision>
@@ -219,7 +241,8 @@ const missing='受付の履歴と最新版を照合してください'
 const changed='同じ版の照合結果が一致しません'
 // Read each source once. A failed sibling must not erase a verified fact.
 // Only the complete set is eligible for reconciliation or display.
-function collect(order:ApprovedOrder,row:CollectionRevision,observations:CollectionObservations,authorized:()=>void):Sources {
+function collect(order:ApprovedOrder,row:CollectionRevision,observations:CollectionObservations,authorized:()=>void,
+  source:ApprovedOrder['source']='synthetic'):Sources {
   const receipts=new Map<string,BankMatch|null>(),payments=new Map<string,Payment|null>()
   const notices=new Map<string,readonly CheckoutNotice[]>(),seen=new Map<string,string>(),errors:unknown[]=[]
   const attempt=(read:()=>void)=>{
@@ -228,7 +251,7 @@ function collect(order:ApprovedOrder,row:CollectionRevision,observations:Collect
     authorized()
   }
   for(const r of row.requests){
-    try{validateRequest(order,r)}catch(error){errors.push(error);continue}
+    try{validateRequest(order,r,source)}catch(error){errors.push(error);continue}
     if(receipts.has(r.requestId))continue
     const note=(origin:string,fact:Payment)=>{
       if(!validFact(fact,r))return
@@ -238,19 +261,19 @@ function collect(order:ApprovedOrder,row:CollectionRevision,observations:Collect
       seen.set(key,stamp)
     }
     attempt(()=>{
-      const match=row.sources.bank.match(r)
+      const match=structuredClone(row.sources.bank.match(r))
       receipts.set(r.requestId,match)
       const payment=bankPayment(r,match,new Set(),new Set())
       if(payment)note('statement',payment)
     })
     if(r.method!=='checkout')continue
     attempt(()=>{
-      const payment=row.sources.checkout.lookup(r)
+      const payment=structuredClone(row.sources.checkout.lookup(r))
       payments.set(r.requestId,payment)
       if(payment)note('provider',payment)
     })
     attempt(()=>{
-      const batch=row.sources.checkout.notifications(r)
+      const batch=structuredClone(row.sources.checkout.notifications(r))
       notices.set(r.requestId,batch)
       for(const n of batch)if(n.verified===true && id(n.eventId))note('notice:'+n.eventId,n.fact)
     })
@@ -262,9 +285,9 @@ function collect(order:ApprovedOrder,row:CollectionRevision,observations:Collect
   }}
 }
 
-function inspect(order:ApprovedOrder,row:CollectionRevision){
+function inspect(order:ApprovedOrder,row:CollectionRevision,cash?:Pick<CashRead,'source'|'statements'>){
   const originals:Original[]=[]
-  const review=reconcile(order,row.requests,row.sources,undefined,originals)
+  const review=reconcile(order,row.requests,row.sources,undefined,originals,cash)
   const stamp=JSON.stringify([row.requests.map(r=>[r.requestId,r.method,r.expectedJpy,r.openedMs,r.expiresMs]),
     originals.map(o=>[o.requestId,o.statementId,o.facts.map(paymentKey)]),review])
   return {review,stamp,originals}
@@ -277,8 +300,19 @@ export class CollectionObservations {
   #latest=0
   readonly #versions=new Map<number,string>()
   readonly #facts=new Map<number,Map<string,string>>()
-  readonly #open=new Set<Hold>()
+  #open=new Set<Hold>()
   constructor(order:ApprovedOrder){this.#order=termsKey(order)}
+  // A partial cash page must not pin unconfirmed amounts as the baseline.
+  // Exceptions are shared immediately, even if a sibling read fails.
+  pendingCashRead(order:ApprovedOrder){
+    const next=new CollectionObservations(order)
+    check(next.#order===this.#order,missing)
+    next.#latest=this.#latest
+    next.#open=this.#open
+    for(const [version,stamp] of this.#versions)next.#versions.set(version,stamp)
+    for(const [version,facts] of this.#facts)next.#facts.set(version,facts)
+    return next
+  }
   begin(order:ApprovedOrder,revision:number){
     check(this.#order===termsKey(order) && amount(revision,1),missing)
     this.#latest=Math.max(this.#latest,revision)
@@ -319,6 +353,11 @@ export async function readCollections(order:ApprovedOrder,reader:CollectionReade
   authorized()
   const {observations}=reader
   const head=await reader.read()
+  return reviewHistory(order,head,()=>reader.history(),observations,authorized,previous)
+}
+
+function reviewHistory(order:ApprovedOrder,head:CollectionRevision,historyFor:()=>readonly CollectionRevision[],
+  observations:CollectionObservations,authorized:()=>void,previous?:Snapshot,cash?:CashRead):Snapshot{
   const {revision,requests}=head
   authorized()
   // A missing middle entry invalidates the read. Still bind every independently
@@ -328,15 +367,17 @@ export async function readCollections(order:ApprovedOrder,reader:CollectionReade
       if(row!==head)check(row.requests.length>0 && row.requests.every(r=>sameOrder(order,r.order)),missing)
       observations.begin(order,row.revision)
       check(row.requests.length>0,missing)
-      const sources=collect(order,row,observations,authorized)
-      const value=inspect(order,{...row,sources})
+      const sources=collect(order,row,observations,authorized,cash?.source)
+      const captured={...row,sources}
+      if(cash)cash.inventory.push(receiptInventory(captured))
+      const value=inspect(order,captured,cash && {source:cash.source,statements:row===head?cash.statements:[]})
       observations.remember(row.revision,value)
       return {ok:true,value} as const
     }catch(error){return {ok:false,error} as const}
   }
   const current=capture(head)
   authorized()
-  const history=reader.history()
+  const history=historyFor()
   authorized()
   const captured=history.map(row=>{
     authorized()
