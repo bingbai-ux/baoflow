@@ -34,7 +34,8 @@ if((process.argv.length!==2 && !film && !business) || process.env.BAO_TEST_STACK
   [file,'.next',...(business?['finance.png','quality.png','purchases.png','account.png','shipment.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Expected the pinned isolated integration workspace')
 for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),
-  ...(business?['tests/hq-journal.mjs','src/lib/finance/case-accounting.ts','src/lib/finance/closing-records.ts']:[]),
+  ...(business?['tests/hq-journal.mjs','src/lib/finance/case-accounting.ts','src/lib/finance/closing-records.ts',
+    'src/lib/finance/purchase-settlement.ts','src/lib/finance/delivery-balance.ts']:[]),
   'src/lib/commerce/delivered-source.ts','src/lib/product/packing-check.ts',
   'src/lib/product/customer-proof.ts','src/lib/finance/customer-receipts.ts','tests/hq-pair-agreement.mjs','tests/hq-pair-shipment.mjs']){
   if(!existsSync(path)||realpathSync(path)!==join(root,path)||!git('ls-files','--',path))
@@ -381,7 +382,7 @@ ${factory}
   expect((await readPurchaseSettlement(client,picked,date(),null)).purchase).toBeNull()
   await verifyPairJournals({staff,client,supplier,company,dealId,agreementId,journalIds,asOf:date()})
   verifyRender()
-  console.log('PASS HQ supplier / assigned admin read a single payable. No transfer, retry or posting authority.')
+  console.log('PASS HQ supplier / assigned admin checked the selected purchase and both orders. No transfer, retry or posting authority.')
 })
 `
 }

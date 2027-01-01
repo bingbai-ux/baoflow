@@ -6,9 +6,10 @@ import {isDeepStrictEqual as same} from 'node:util'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {usdUnits} from '../src/lib/factory-workflow/types.ts'
 import {accountingReview,mockAccounting} from '../src/lib/finance/accounting.ts'
-import {readCaseAccounting} from '../src/lib/finance/case-accounting.ts'
+import {readCaseAccounting,readSupplierAccounting} from '../src/lib/finance/case-accounting.ts'
 import {id,instantNs,isoDay} from '../src/lib/finance/check.ts'
 import {createJournalApprovals} from '../src/lib/finance/closing-records.ts'
+import {readDeliveryBalance,readOrderSupplyByPurchase} from '../src/lib/finance/delivery-balance.ts'
 import {beginReceiptCheck} from '../src/lib/finance/factory-receipts.ts'
 import {checkedSettlementIntent,settlementBinding} from '../src/lib/finance/settlement.ts'
 import {reviewTransfer} from '../src/lib/finance/treasury.ts'
@@ -164,16 +165,33 @@ async function exercise({staff,client,supplier,company,dealId,agreementId,journa
     scope.totalJpy===5573&&scope.subtotalJpy===5066&&scope.taxJpy===507,'one two-line customer invoice')
   const offer=await scope.offer()
   const purchases=await start.finish(offer.snapshot)
-  const samples=[]
-  for(const ids of journalIds){
+  // Bind the independent owners by purchase ID, never by the position of
+  // equal amounts in the invoice. Only #19 may enumerate the case's orders.
+  const owners=new Map()
+  const [first,second]=journalIds.map(r=>r.orderId)
+  for(const ids of [...journalIds].reverse()){
     const po=purchases.find(o=>o.orderId===ids.orderId)
     check(po?.supplierId===supplier&&po.units===100&&po.unit==='個','selected order and supplier')
     const originals=await supplierRecords(staff,ids,po,actorId)
-    samples.push(syntheticRecords(scope,offer,po,originals))
+    owners.set(ids.orderId,syntheticRecords(scope,offer,po,originals))
   }
+  const owner=id=>owners.get(id)??null
+  const paired=(db,lookup)=>readSupplierAccounting(db,dealId,asOf,lookup)
+  let consulted=false
+  const denied=await paired(client,id=>{consulted=true;return owner(id)})
+  check(!consulted&&denied.state==='held'&&denied.orders===null&&denied.activeCount===null,
+    'customer cannot open the accounting sources')
+  const absent=await paired(staff,null)
+  check(absent.state==='held'&&absent.activeCount===null&&absent.orders?.length===2&&
+    absent.orders.every(row=>owners.has(row.orderId)&&row.purchase.receivedUsd==='10.0000'&&
+      row.invoice===null&&row.settlement===null&&row.journals===null&&row.activeCount===null),
+    'factory receipts cannot stand in for supplier bills, bank debits or journals')
+  const pair=await paired(staff,owner)
+  check(pair.state==='read'&&pair.activeCount===2&&pair.orders?.length===2&&
+    !pair.canPay&&!pair.canPost&&!pair.canIssue&&!pair.canRetry,'assigned case and both supplier histories')
   const journals=new Set()
-  for(const [i,{settlement,closing,correction,receivedOn,sentOn}] of samples.entries()){
-    const selected={id:dealId,order:journalIds[i].orderId}
+  for(const [orderId,{settlement,closing,correction,receivedOn,sentOn}] of owners){
+    const selected={id:dealId,order:orderId}
     const readFor=(db,records)=>readCaseAccounting(db,selected,asOf,records)
     const open=(sources=closing)=>readFor(staff,{settlement,approvals:createJournalApprovals(sources)})
     const empty=await readFor(staff,null)
@@ -183,6 +201,12 @@ async function exercise({staff,client,supplier,company,dealId,agreementId,journa
       approvals:createJournalApprovals(closing)})
     check(!consulted&&denied.state==='held'&&denied.journals===null&&denied.settlement===null,'customer held')
     const result=await open()
+    const row=pair.orders.find(row=>row.orderId===selected.order)
+    check(row?.state==='read'&&row.invoice?.version===1&&row.invoice.amount.currency==='USD'&&
+      row.invoice.amount.minor===1000&&row.purchase.agreedUsd==='10.0000'&&
+      row.purchase.reportedUsd==='10.0000'&&row.purchase.receivedUsd==='10.0000'&&
+      row.activeCount===1&&same(row.journals,result.journals)&&same(row.settlement,result.settlement),
+      'case row matches only its selected purchase and correction')
     const trace=result.journals?.[0],review=result.settlement
     check(result.state==='read'&&result.activeCount===1&&result.journals.length===1&&
       trace.state==='active'&&trace.originalExternalId===correction.before.externalId&&
@@ -193,17 +217,46 @@ async function exercise({staff,client,supplier,company,dealId,agreementId,journa
       !result.canPay&&!result.canIssue&&!result.canPost&&!result.canRetry,'one corrected posting per order')
     check(same(result,await open()),'fresh read does not add a second posting')
     for(const item of trace.versions)journals.add(item.externalId)
-    for(const corrections of [undefined,samples[1-i].closing.corrections]){
+    for(const corrections of [undefined,owner(orderId===first?second:first).closing.corrections]){
       const missing=await open({...closing,corrections})
       check(missing.state==='held'&&missing.activeCount===null&&missing.journals===null&&
         same(missing.settlement,review),'missing or cross-order correction preserves only the verified settlement')
     }
   }
   check(journals.size===4,'two disjoint correction histories')
+  for(const [wrong,other] of [[first,second],[second,first]]){
+    const sample=owner(wrong)
+    const corrections=wrong===first?undefined:owner(other).closing.corrections
+    const partial=await paired(staff,id=>id===wrong?{...sample,closing:{...sample.closing,corrections}}:owner(id))
+    const held=partial.orders?.find(r=>r.orderId===wrong)
+    check(partial.state==='held'&&partial.activeCount===null&&held?.state==='held'&&held.journals===null&&
+      held.activeCount===null&&same(held.settlement,pair.orders.find(r=>r.orderId===wrong).settlement)&&
+      same(partial.orders.find(r=>r.orderId===other),pair.orders.find(r=>r.orderId===other)),
+      'missing or crossed correction does not erase the debit or close a partial case')
+  }
+  const crossed=await paired(staff,id=>owner(id===first?second:first))
+  check(crossed.state==='held'&&crossed.activeCount===null&&crossed.orders?.length===2&&
+    crossed.orders.every(r=>r.invoice===null&&r.settlement===null&&r.journals===null),
+    'same supplier and amount cannot swap purchase files')
+  check(same(await paired(staff,owner),pair),'fresh case read retains exactly two current postings')
+
+  // These are the same signed order lines before shipment. A supplier
+  // acknowledgment is not a customer inspection, a stock count or POS usage.
+  const delivery=await readDeliveryBalance(staff,scope.ref,asOf)
+  check(delivery.state==='read'&&delivery.delivery==='pending'&&delivery.warehouseOnHand===null&&
+    delivery.lines.length===2&&delivery.lines.every(l=>l.ordered===100&&l.unit==='個'&&
+      l.planCount===0&&l.receivedCount===0),'signed pair has no customer delivery or warehouse count')
+  const from=new Date(Date.parse(asOf)-86400000).toISOString().slice(0,10)
+  for(const {orderId} of pair.orders){
+    let readUsage=false
+    const supply=await readOrderSupplyByPurchase(staff,dealId,orderId,asOf,from,
+      {source:'record',from,current:async()=>{readUsage=true;return null}})
+    check(!readUsage&&same(supply,{state:'held'}),'admin cannot borrow sales consent, count or usage corrections')
+  }
 }
 
 export async function verifyPairJournals(input){
   const actorId=await signedIn(input)
   await exercise(input,actorId)
-  console.log('PASS HQ assigned admin / #9 one JPY 5573 invoice, two USD 10 supplier receipts. Synthetic bills, approval history, bank and MF only: two current postings after re-read. Other order, missing correction and customer held.')
+  console.log('PASS HQ assigned admin / #9 JPY 5573 invoice, two USD 10 supplier receipts. Synthetic bills, approvals, bank and MF only. Two current postings after re-read. Customer, cross-order and incomplete evidence held. Stock and usage unknown.')
 }
