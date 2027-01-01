@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
-import { openCustomerProofSelection, preflightCustomerForm, readCustomerPrintValidity, readCustomerProof, type CustomerProofKey } from '../src/lib/product/customer-proof'
-import { revise } from '../src/lib/product/artwork'
+import { openCustomerProofSelection, openCustomerPrintForm, preflightCustomerForm, readCustomerPrintValidity, readCustomerProof, type CustomerProofKey } from '../src/lib/product/customer-proof'
+import { quoteArtwork, revise } from '../src/lib/product/artwork'
+import { checkAdoptedMaster, reviewContent } from '../src/lib/product/catalog'
+import { adoptedCup } from './fixtures/product-adoption'
 import { centred } from '../src/lib/product/placement'
 import { reviewedCup, type RecordOfReview } from '../src/lib/product/revision'
-import type { ReadActiveCupPrint, ReadPrintOriginals } from '../src/lib/product/submission'
+import type { CustomerPrintSource, ReadActiveCupPrint, ReadPrintOriginals } from '../src/lib/product/submission'
 import { cupReplyExample } from './fixtures/product-reply'
 import { buyer, paperCup, priceBook } from './fixtures/standard-cup'
 import type { Proof } from '../src/lib/process/artwork'
@@ -804,4 +806,84 @@ test('別発注同名・用途・面・素材・画像の差替え、失効、�
     data.actorId=data.profileId=id(201)
     return row
   }),held)
+})
+
+test('合成の採用原本と見積から本人の入稿開始・登録直前・登録後を同じ版で照合。改版や失効は保留',async()=>{
+  const {decision,original,studio,drawing,store,review}=await adoptedCup()
+  const {data,db,input,sourceRow:row}=await printReview(true)
+  const {product,carton,minimumUnits}=original
+  const materialRevision=studio.detail.material.revision
+  const master={product,detail:studio.detail,carton:{...carton,materialRevision},minimumUnits,diagram:drawing}
+  const {packingRevision}=carton.packing
+  const {specRevision}=product
+  const {factoryId}=carton
+  const content=reviewContent(master,checkAdoptedMaster(master))
+  assert.ok(content)
+  const draft={...quoteArtwork.revise(buyer,product,'green'),declared:true}
+  const artwork={...row.artwork,draft}
+  const {digest}=artwork
+  const pin={content,materialRevision,packingRevision,factoryId,specRevision,clientId:buyer.clientId,
+    designId:draft.ref.id,designRevision:draft.ref.revision}
+  const records=(['rights','material','drawing','packing','food'] as const).map((item,i)=>({
+    ...pin,item,state:'verified' as const,recordId:id(201+i),reviewerId:id(211+i)}))
+  const adoption={decision,shapeRevision:studio.shapeRevision}
+  const use={adoption,surface:{id:id(225),version:'F1',sha256:'c'.repeat(64)},purpose:'商品包装に印刷',
+    rights:records[0],validFrom:original.validFrom,validUntil:original.expiresAt}
+  data.proof.diagram=drawing
+  const details={material:product.material,processing:'マット加工',print_method:'オフセット',print_color_count:'1色'}
+  const order={...row.order,snapshot:{...row.order.snapshot,diagram:drawing,...details}}
+  const variant={...row.variant,...details}
+  const evidence={...row.evidence,artwork,records}
+  const active={...row,order,variant,master,artwork,evidence,use,activeRightsId:records[0].recordId}
+  const key={dealId,orderId,variantId,specRevision}
+  const displayed={...key,proofId:null,actorId:buyer.actorId,companyId:buyer.clientId}
+  const form=new FormData()
+  for(const [name,value] of Object.entries({dealId,orderId,variantId,requestId:id(226),revision:specRevision,version:input.version}))
+    form.set(name,value)
+  form.set('file',input.file)
+  const controller=new AbortController()
+  const quote={dealId,companyId:buyer.clientId,productId:row.product.id,factoryId,variantId,specRevision,
+    quoteId:order.source_quote_id,priceRevision:evidence.line.price_revision,quantity:order.quantity}
+  const link={key:quote,decisionId:decision.id,originalId:original.id,packingRevision}
+  const source:CustomerPrintSource={invalidated:controller.signal,submitted:async()=>null,
+    active:async()=>[active],catalog:{read:store.read,forQuote:async k=>{assert.deepEqual(k,quote);return [link]}}}
+  const start=()=>openCustomerPrintForm(db,displayed,source)
+  const save=async(change:()=>void=()=>{},sha=digest)=>{
+    const opening=await start()
+    assert.equal(opening.validity.state,'initial')
+    change()
+    return opening.beforeSave(db,form,sha)
+  }
+  const held={state:'held',upload:false,manufacture:false,order:false}
+  assert.equal((await openCustomerPrintForm(db,displayed)).validity.state,'held')
+  assert.deepEqual(await save(undefined,'c'.repeat(64)),held)
+  assert.deepEqual(await save(()=>{data.scope=false}),held)
+  data.scope=true
+  assert.deepEqual(await save(()=>{studio.detail.material.revision='changed'}),held)
+  assert.equal((await start()).validity.state,'held')
+  studio.detail.material.revision=materialRevision
+  assert.deepEqual(await save(()=>{use.validUntil=original.validFrom}),held)
+  assert.equal((await start()).validity.state,'held')
+  use.validUntil=original.expiresAt
+  assert.deepEqual(await save(()=>{link.decisionId=id(229)}),held)
+  link.decisionId=decision.id
+  const stale=await start()
+  assert.deepEqual(await save(),{...held,state:'matched'})
+
+  // Only project a synthetic successful #9 submission, no storage or RPC writes.
+  const proofId=id(230)
+  data.proof.history=[{id:proofId,version:input.version,digest,at:'2026-02-01T00:00:00Z',decisions:[]}]
+  data.order.proof='review'
+  assert.deepEqual(await stale.beforeSave(db,form,digest),held)
+  const print={...use,artwork,digest,version:input.version,key:{...key,proofId,clientId:buyer.clientId}}
+  const submitted={...active,evidence:{...evidence,link:{...pin,...key,proofId,digest,proof:structuredClone(data.proof)}}}
+  const adopted=structuredClone({order,product:row.product,master,print})
+  const originals={...source,submitted:async()=>({adopted,current:{source:submitted,print,sample:null},invalidated:controller.signal})}
+  const read=()=>readCustomerPrintValidity(db,{...key,proofId},originals)
+  assert.equal((await read()).state,'pending')
+  const status=await review({id:original.id,action:'inspect'})
+  assert.equal(status.state,'review')
+  const returned=await review({id:original.id,action:'return',reviewKey:status.reviewKey,reason:'合成差戻し'})
+  assert.equal(returned.state,'returned')
+  assert.equal((await read()).state,'held')
 })

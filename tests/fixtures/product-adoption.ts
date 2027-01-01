@@ -1,0 +1,67 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { PDFDocument } from 'pdf-lib'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { factoryPacking, paperCup } from './standard-cup'
+import type { CupCatalogRow, CupCatalogCell } from '../../src/lib/product/catalog-evidence'
+import { bindCupCatalog, type CupCatalogStore, type CupCatalogOriginal } from '../../src/lib/product/catalog-adoption'
+import { sampleD1 } from '../../src/lib/product/catalog'
+
+export const otherId='20000000-0000-4000-8000-000000000012'
+export const digest=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex')
+export async function book() {
+  const file=await PDFDocument.create()
+  file.addPage()
+  const page=file.addPage()
+  page.drawText('SKU / pcs   ml   rim mm   base mm   height mm   paper mm   g/m2',{y:720,size:12})
+  page.drawText('DEMO-CUP-350   350   90   55   110   0.35   320',{y:700,size:12})
+  page.drawText('Carton 100 pcs, minimum 100 pcs, 230 x 230 x 330 mm, gross 1380 g',{x:275,y:700,size:8})
+  page.drawText('DEMO-CUP-400   400   90   60   120   0.40   320',{y:680,size:12})
+  const bytes=await file.save()
+  const a:CupCatalogRow={kind:'synthetic',factoryId:factoryPacking.factoryId,sha256:digest(bytes),version:'F1',
+    page:2,row:2,sku:paperCup.sku,specRevision:paperCup.specRevision}
+  const b={...a,row:3,sku:'DEMO-CUP-400',specRevision:otherId}
+  const line=(source:CupCatalogRow,values:string[]):CupCatalogCell[]=>['capacity','rim','base','height','thickness','basisWeight']
+    .map((field,i)=>({...source,column:i+2,field,value:values[i],unit:['ml','mm','mm','mm','mm','g/m²'][i],quantityUnit:'個',legible:true}))
+  const first=line(a,['350','90','55','110','0.35','320'])
+  const second=line(b,['400','90','60','120','0.40','320'])
+  return {a,b,bytes,first,second,reading:{from:2,to:2,cells:[...second,...first]}}
+}
+
+export async function adoptedCup(){
+  // All records, including the approval and permission, are simulated in memory.
+  const {a,first,bytes}=await book()
+  const id=(n:number)=>'30000000-0000-4000-8000-'+String(n).padStart(12,'0')
+  const basis={kind:'approved' as const,reference:'Private supplier evidence'}
+  const row={...a,kind:'approved' as const}
+  const cartonCells=['unitsPerCarton','minimumUnits','length','width','height','grossGrams'].map((field,n)=>({
+    ...row,column:8+n,field,legible:true,quantityUnit:'個',value:['100','100','230','230','330','1380'][n],
+    unit:['個','個','mm','mm','mm','g'][n]}))
+  const drawing={id:id(1),sha256:'9'.repeat(64),version:'D1'}
+  const rights={id:id(2),factoryId:row.factoryId,specRevision:row.specRevision,sha256:row.sha256,
+    drawingId:drawing.id,drawingDigest:drawing.sha256,status:'cleared' as const}
+  const period={current:true,published:true,validFrom:'2026-01-01T00:00:00Z',expiresAt:'2100-01-01T00:00:00Z'}
+  const key={sku:row.sku,specRevision:row.specRevision}
+  const studio={shapeRevision:'test-shape-5',detail:{...sampleD1,rollRadiusMm:1.9,floorInsetMm:4.5,basis,
+    material:{...sampleD1.material,revision:'test-paper-8',basis}}}
+  const original:CupCatalogOriginal={...period,id:id(3),pdf:bytes,row,cartonCells,minimumUnits:100,drawing,rights,studio,
+    reading:{from:2,to:2,cells:first.map(c=>({...c,kind:'approved'}))},
+    product:{...paperCup,basis},carton:{...factoryPacking,packing:{...factoryPacking.packing,basis}}}
+  let entry:NonNullable<Awaited<ReturnType<CupCatalogStore['read']>>>={original,decision:null}
+  const store:CupCatalogStore={read:async originalId=>originalId===original.id?entry:null,forQuote:async()=>null,
+    decide:async(expected,decision)=>{
+      assert.deepEqual(expected,entry)
+      entry={original,decision}
+      return 'saved'
+    }}
+  const admin={auth:{getUser:async()=>({data:{user:{id:id(4)}}})},
+    from:()=>({select:()=>({eq:()=>({count:1,data:[{id:id(4),role:'admin'}]})})})} as unknown as SupabaseClient
+  const {review}=bindCupCatalog(admin,store)
+  const inspected=await review({id:original.id,action:'inspect'})
+  assert.equal(inspected.state,'review')
+  assert.equal(inspected.checked.state,'checked')
+  const adoption=await review({id:original.id,action:'adopt',reviewKey:inspected.reviewKey})
+  assert.equal(adoption.state,'adopted')
+  assert.ok(entry.decision)
+  return {id,basis,row,drawing,rights,studio,key,period,original,entry,store,adoption,decision:entry.decision,review}
+}

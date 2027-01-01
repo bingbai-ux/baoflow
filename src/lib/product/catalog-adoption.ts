@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual as same } from 'node:util'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { fitsProduct, sameProduct, type FactoryPacking, type Product } from '../contracts/catalog'
+import { fitsProduct, sameProduct, type FactoryPacking, type Product, type ProductKey } from '../contracts/catalog'
+import type { ClientScope } from '../contracts/work'
+import { customerWorkspace } from '../portal/customer-workspace'
 import { artworkId, artworkDigest, type Drawing } from '../process/artwork'
 import { cleanSpec, specIssues, type PackageSpec } from '../process/package-spec'
 import { validQuantity } from '../process/offer-format'
 import { readProductionCheck } from './packing-check'
-import { productTimestamp } from './catalog'
+import { inspectQuoteCup, productTimestamp, type CupDetail, type CupRevision } from './catalog'
 import { draftFactoryCup, draftFactoryFilm, type CupCatalogCell, type CupCatalogRow, type FilmCatalogRow } from './catalog-evidence'
 import { selectedCupLine, type CupLineKey, type CupLineSelection } from './catalog-selection'
 import { selectedFilmLine, type FilmLineKey, type FilmSelection } from './film-order'
@@ -26,6 +28,9 @@ export type CupCatalogOriginal = CatalogBasis & Readonly<{
   row:Located; reading:Reading; cartonCells:readonly CupCatalogCell<'approved'>[]
   product:Product; carton:FactoryPacking; minimumUnits:number
   drawing:Drawing|null; rights:Authority|null
+  // Optional for ordinary catalog records. If present, these dimensions
+  // and the exact material are included in the administrator's fingerprint.
+  studio?:Readonly<{shapeRevision:string;detail:CupDetail}>
 }>
 type Decision = Readonly<{
   id:string; originalId:string; actorId:string; content:string
@@ -45,14 +50,83 @@ export interface CupCatalogStore extends CatalogDecisions<CupCatalogOriginal> {
   forQuote(key:CupLineKey):Promise<readonly Link[]|null>
 }
 
+export type PrintCatalog=Pick<CupCatalogStore,'read'|'forQuote'>
+export type PrintAdoption=Readonly<{decision:Decision;shapeRevision:string}>
+
 const id = (x:unknown):x is string => typeof x==='string' && artworkId.test(x)
 const restricted = { purchase:false, manufacture:false, publish:false } as const
 type Issue = 'source'|'drawing'|'rights'|'specification'|'packing'|'expired'|'selection'|'decision'|'changed'
 const held = (reason:Issue)=>({state:'held',reason,...restricted} as const)
-function currentCatalog(original:CatalogBasis) {
+function currentCatalog(original:Pick<CatalogBasis,'validFrom'|'expiresAt'|'current'|'published'>) {
   const now = Date.now()*1000
   return original.current===true && original.published===true &&
     productTimestamp(original.validFrom)<=now && now<productTimestamp(original.expiresAt)
+}
+
+// A server-side permission to display one adopted revision, not permission
+// for a customer's artwork, publication, production or purchase.
+type StudioGrant=Pick<CatalogBasis,'validFrom'|'expiresAt'|'current'|'published'> & ProductKey & Readonly<{
+  buyer:ClientScope; purpose:'quote-preview'; decision:Decision; factoryId:string; catalogId:string
+  drawing:Drawing; rightsId:string; shapeRevision:string; materialRevision:string; packingRevision:string
+}>
+export interface CustomerCupStudioSource extends Pick<CupCatalogStore,'read'> {
+  forBuyer(buyer:ClientScope,key:ProductKey):Promise<readonly StudioGrant[]|null>
+}
+
+async function customer(db:SupabaseClient):Promise<ClientScope|null>{
+  const {data,error}=await db.auth.getUser()
+  if(error||!id(data.user?.id))return null
+  const {actorId,companyId}=await customerWorkspace(db)
+  return actorId===data.user.id&&id(companyId)?{role:'client',actorId,clientId:companyId}:null
+}
+
+// Only explicitly public labels and fields go to the browser. Do not pass
+// supplier references, drawings, price books or grants through to the editor.
+function studioProps(scope:ClientScope,o:CupCatalogOriginal,grant:StudioGrant) {
+  const {studio,product,carton}=o
+  if(!studio||!sameProduct(grant,product)||grant.catalogId!==product.catalogId||
+    grant.factoryId!==carton.factoryId||grant.packingRevision!==carton.packing.packingRevision||
+    !same(grant.drawing,o.drawing)||grant.rightsId!==o.rights?.id||
+    grant.materialRevision!==studio.detail.material.revision||grant.shapeRevision!==studio.shapeRevision)return null
+  const {detail,shapeRevision}=studio
+  const item=inspectQuoteCup({product,packing:carton.packing,price:null},detail)
+  const {sku,specRevision}=item.product
+  const {material,rollRadiusMm,floorInsetMm}=detail
+  const basis=(reference:string)=>({kind:'approved',reference} as const)
+  const offer={product:{...item.product,basis:basis(sku)},price:null,
+    packing:{...item.carton,basis:basis(item.carton.packingRevision)}}
+  const surface:CupDetail={sku,specRevision,rollRadiusMm,floorInsetMm,basis:basis(shapeRevision),
+    material:{sku,specRevision,name:material.name,revision:material.revision,coating:material.coating,
+      gramsPerSqM:material.gramsPerSqM,thickness:material.thickness,basis:basis(material.revision)}}
+  inspectQuoteCup(offer,surface)
+  return {scope,offer,detail:surface,quoteOnly:true,mark:null} as const
+}
+
+export async function readCustomerCupStudio(db:SupabaseClient,selection:ProductKey,
+  source?:CustomerCupStudioSource|null){
+  const unavailable={state:'held',props:null,...restricted} as const
+  try{
+    if(typeof window!=='undefined'||!source)return unavailable
+    const key={sku:selection.sku,specRevision:selection.specRevision}
+    if(!same(key,selection)||!id(key.specRevision)||!sameProduct(key,key))return unavailable
+    const scope=await customer(db)
+    if(!scope)return unavailable
+    const grants=structuredClone(await source.forBuyer({...scope},{...key}))
+    const grant=grants?.[0]
+    if(!Array.isArray(grants)||grants.length!==1||!grant||!same(scope,grant.buyer)||
+       !sameProduct(grant,key)||grant.purpose!=='quote-preview'||!currentCatalog(grant)||
+       grant.decision?.action!=='adopt'||!id(grant.decision.originalId))return unavailable
+    const originalId=grant.decision.originalId
+    const current=await load(source,originalId,inspect)
+    if(!current||current.checked.state!=='checked'||!same(grant.decision,current.entry.decision)||
+       current.content!==grant.decision.content)return unavailable
+    const original=current.entry.original
+    const props=studioProps(scope,original,grant)
+    if(!props||!same(current.entry,await source.read(originalId))||
+       !same(grants,await source.forBuyer({...scope},{...key}))||!same(scope,await customer(db))||
+       !same(key,selection)||!currentCatalog(original)||!currentCatalog(grant))return unavailable
+    return {state:'quote',props,...restricted} as const
+  }catch{return unavailable}
 }
 
 function fingerprint(value:unknown) {
@@ -134,6 +208,30 @@ async function load<T extends CatalogBasis,C>(store:CatalogDecisions<T>, origina
   const content=fingerprint(metadata)
   const checked=await inspect(entry.original)
   return {entry,content,checked,reviewKey:fingerprint([content,entry.decision])}
+}
+
+// A customer must not use selectedCupLine's sales credentials. Resolve the
+// same quote key from the already scoped order and its agreed invoice line.
+// The decision retained at review must still be the unique current decision.
+export async function readPrintAdoption(store:PrintCatalog,key:CupLineKey,pin:PrintAdoption){
+  if(typeof window!=='undefined'||!pin?.shapeRevision?.trim()||pin.decision?.action!=='adopt'||
+     pin.decision.reason!==null||!id(pin.decision.originalId))return null
+  const links=structuredClone(await store.forQuote({...key}))
+  const link=links?.[0]
+  if(!Array.isArray(links)||links.length!==1||!link||!same(link.key,key)||
+     link.originalId!==pin.decision.originalId||link.decisionId!==pin.decision.id)return null
+  const current=await load(store,link.originalId,inspect)
+  if(!current||current.checked.state!=='checked'||!same(current.entry.decision,pin.decision)||
+     current.content!==pin.decision.content)return null
+  const o=current.entry.original
+  if(!o.studio||o.studio.shapeRevision!==pin.shapeRevision||o.row.factoryId!==key.factoryId||
+     o.row.specRevision!==key.specRevision||o.carton.packing.packingRevision!==link.packingRevision)return null
+  const {detail}=o.studio
+  const master:CupRevision={product:o.product,detail,diagram:o.drawing,minimumUnits:o.minimumUnits,
+    carton:{...o.carton,materialRevision:detail.material.revision}}
+  return {master,current:()=>currentCatalog(o),validFrom:productTimestamp(o.validFrom),async recheck(){
+    return same(links,await store.forQuote({...key}))&&same(current.entry,await store.read(link.originalId))&&currentCatalog(o)
+  }}
 }
 
 type Intent = Readonly<{id:string} & (

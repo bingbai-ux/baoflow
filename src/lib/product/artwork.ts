@@ -13,7 +13,7 @@ export const inks = {
 } as const satisfies Record<string,{label:string;rgb:Ink}>
 export type Colour=keyof typeof inks
 export type Draft = Readonly<{
-  actorId:string; ink:Colour; ref:DesignRef; declared:boolean; edition:number
+  actorId:string; ink:Colour; ref:DesignRef; declared:boolean; edition:number; quoteOnly?:true
 }>
 
 // Browser-local exercise IDs are references only. Replacing an image, changing
@@ -25,26 +25,35 @@ function newId() {
   const hex=Array.from(bytes,n=>n.toString(16).padStart(2,'0')).join('')
   return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-')
 }
-export function revise(scope:ClientScope,product:Product,ink:Colour,previous?:Draft):Draft {
+type Origin='synthetic'|'approved'
+function reviseDraft(origin:Origin,scope:ClientScope,product:Product,ink:Colour,previous?:Draft):Draft {
   if (scope.role!=='client'||!artworkId.test(scope.actorId)||!artworkId.test(scope.clientId)||
-      !product.sku.trim()||!artworkId.test(product.specRevision)||product.basis.kind!=='synthetic'||
-      !(Object.hasOwn(inks,ink))||(previous && (!sameProduct(previous.ref,product)||
+      !product.sku.trim()||!artworkId.test(product.specRevision)||product.basis.kind!==origin||
+      !(Object.hasOwn(inks,ink))||(previous && (!!previous.quoteOnly!==(origin==='approved')||!sameProduct(previous.ref,product)||
         previous.ref.clientId!==scope.clientId||previous.actorId!==scope.actorId))) {
     throw Error('取引先と規格の版を確認してから、画像を選び直してください。')
   }
-  return {actorId:scope.actorId,ink,declared:false,edition:(previous?.edition??0)+1,ref:{
+  return {...(origin==='approved'?{quoteOnly:true as const}:{}),actorId:scope.actorId,ink,declared:false,edition:(previous?.edition??0)+1,ref:{
     clientId:scope.clientId,sku:product.sku,specRevision:product.specRevision,id:previous?.ref.id??newId(),
     revision:newId(),rights:'pending',
   }}
 }
-export function designForQuote(scope:ClientScope,product:Product,ink:Colour,draft:Draft,latest:string):DesignRef {
+function quoteDraft(origin:Origin,scope:ClientScope,product:Product,ink:Colour,draft:Draft,latest:string):DesignRef {
   const ref=draft.ref
   if (scope.role!=='client'||!artworkId.test(scope.actorId)||!artworkId.test(scope.clientId)||
       scope.actorId!==draft.actorId||scope.clientId!==ref.clientId||!sameProduct(ref,product)||
-      product.basis.kind!=='synthetic'||!artworkId.test(ref.id)||!artworkId.test(ref.revision)||
+      product.basis.kind!==origin||!!draft.quoteOnly!==(origin==='approved')||!artworkId.test(ref.id)||!artworkId.test(ref.revision)||
       ref.rights!=='pending'||!draft.declared||ref.revision!==latest||!Object.hasOwn(inks,ink)||ink!==draft.ink)
     throw Error('画像の版・使用権と選択中の規格を確認してください。')
   return {sku:ref.sku,specRevision:ref.specRevision,clientId:ref.clientId,id:ref.id,revision:ref.revision,rights:'pending'}
+}
+
+export const revise=reviseDraft.bind(null,'synthetic')
+export const designForQuote=quoteDraft.bind(null,'synthetic')
+// The preview permission covers the product only. The customer's artwork
+// always starts unreviewed, even if the product drawing has been authorized.
+export const quoteArtwork={
+  revise:reviseDraft.bind(null,'approved'),designForQuote:quoteDraft.bind(null,'approved'),
 }
 
 const formatError='PNGまたはJPEGの画像を選んでください。拡張子とファイルの内容もご確認ください。'

@@ -8,11 +8,12 @@ import type { ShippingOrder } from '../shipping/queue'
 import type { InvoiceLine } from '../process/invoice-format'
 import { validQuantity } from '../process/offer-format'
 import type { Deal, DealProduct, DealProductVariant } from '../types'
-import { designForQuote, type Draft } from './artwork'
-import { checkMaster, productTimestamp, type CupRevision } from './catalog'
-import { compareCupReuse } from './material-reuse'
+import { designForQuote, quoteArtwork, type Draft } from './artwork'
+import { checkMaster, checkAdoptedMaster, productTimestamp, type CupRevision } from './catalog'
+import { readPrintAdoption, type PrintAdoption, type PrintCatalog } from './catalog-adoption'
+import { compareAdoptedCup, compareCupReuse } from './material-reuse'
 import { artworkLayout, type Placement } from './placement'
-import { inspectCupRecords, cupChecks, type LinkedProof, type RecordOfReview } from './revision'
+import { inspectCupRecords, inspectAdoptedRecords, cupChecks, type LinkedProof, type RecordOfReview } from './revision'
 
 export type CupSubmissionKey = Readonly<{dealId:string; variantId:string; orderId:string}>
 type Artwork = Readonly<{
@@ -47,6 +48,8 @@ export type CupSubmissionReader = Readonly<{
 type PrintSource = Omit<CupSubmissionSource,'evidence'> & {evidence:Omit<Evidence,'link'>|null}
 type ActivePrint = PrintSource & Readonly<{
   activeRightsId:string|null
+  variant:Parameters<typeof compareCupReuse>[1]
+  use?:PrintUse & {adoption:PrintAdoption}
   evidence:Omit<Evidence,'link'> & {orderId:string; previousProofId:string|null}
 }>
 export type ReadActiveCupPrint = (key:CupSubmissionKey)=>Promise<readonly ActivePrint[]|null>
@@ -102,7 +105,7 @@ function matchesOrder({variant,order}:PrintSource,proof:Proof) {
     !!proof.label?.trim()&&proof.label===snapshot.item_name
 }
 
-function reviewPrint(source:PrintSource,proof:Proof,link:LinkedProof|null) {
+function reviewPrint(source:PrintSource,proof:Proof,link:LinkedProof|null,adopted=false) {
   const {viewer,variant,product,order,agreement,master,artwork,evidence}=source
   if (!agreement||!master||!artwork||!evidence) return null
   const {draft,digest,originalWidth,originalHeight,placement}=artwork
@@ -114,22 +117,25 @@ function reviewPrint(source:PrintSource,proof:Proof,link:LinkedProof|null) {
       originalWidth*originalHeight>16_000_000||draft.declared!==true||!validQuantity(draft.edition)) return null
 
   try {
-    artworkLayout(checkMaster(master).dimensions,artwork,placement)
-    const design=designForQuote(viewer,master.product,draft.ink,draft,evidence.artwork.draft.ref.revision)
-    return inspectCupRecords(master,viewer.clientId,design,evidence.records,link)
+    const check=adopted?checkAdoptedMaster:checkMaster
+    const select=adopted?quoteArtwork.designForQuote:designForQuote
+    const records=adopted?inspectAdoptedRecords:inspectCupRecords
+    artworkLayout(check(master).dimensions,artwork,placement)
+    const design=select(viewer,master.product,draft.ink,draft,evidence.artwork.draft.ref.revision)
+    return records(master,viewer.clientId,design,evidence.records,link)
   } catch {
     return null
   }
 }
 
-function compare(source:CupSubmissionSource,proof:Proof,requireLink=false) {
+function compare(source:CupSubmissionSource,proof:Proof,requireLink=false,adopted=false) {
   if (!matchesOrder(source,proof)) return quote('changed')
   if (proof.started) return quote('started')
   if (proofState(proof).returned) return quote('returned')
   const {agreement,master,artwork,evidence}=source
   if (!agreement||!master||!artwork||!evidence) return quote('unlinked')
   if (!same(evidence.link.proof,proof)) return quote('changed')
-  const result=reviewPrint(source,proof,evidence.link)
+  const result=reviewPrint(source,proof,evidence.link,adopted)
   if(!result||(requireLink&&!result.linked))return quote('changed')
   return quote(result.missing.length?'pending':'matched',result.missing)
 }
@@ -137,9 +143,12 @@ function compare(source:CupSubmissionSource,proof:Proof,requireLink=false) {
 type SubmittedKey=CupSubmissionKey & Readonly<{clientId:string;specRevision:string;proofId:string}>
 // Surface identifies the reviewed print sides AND printable mask. A drawing
 // position or a studio preview alone cannot establish either of them.
-type SubmittedPrint=Readonly<{
-  key:SubmittedKey;version:string;digest:string;artwork:Artwork
+type PrintUse=Readonly<{
   purpose:string;surface:Drawing;rights:RecordOfReview;validFrom:string;validUntil:string
+  adoption?:PrintAdoption
+}>
+type SubmittedPrint=PrintUse & Readonly<{
+  key:SubmittedKey;version:string;digest:string;artwork:Artwork
 }>
 // Server originals only. Resolve one frozen adoption and one active grant for
 // the actual current use. Invalidate on any replacement or withdrawal, even
@@ -154,8 +163,39 @@ export type ReadPrintOriginals=(key:SubmittedKey & {actorId:string})=>Promise<{
   invalidated:AbortSignal
 }|null>
 
+// Issued by the server for one customer selection. Invalidate the opening
+// on a change to the quote, adoption, grant or image, even if later reverted.
+export type CustomerPrintSource=Readonly<{
+  catalog:PrintCatalog;active:ReadActiveCupPrint;submitted:ReadPrintOriginals;invalidated:AbortSignal
+}>
+
+function validUse(source:PrintSource & {variant:Parameters<typeof compareCupReuse>[1]},proof:Proof,print:PrintUse){
+  const {rights,surface,purpose}=print
+  const active=source.evidence?.records.filter(r=>r.item==='rights')
+  return active?.length===1&&same(rights,active[0])&&rights.reviewerId!==source.viewer.actorId&&
+    id(surface.id)&&surface.id!==proof.diagram?.id&&artworkDigest.test(surface.sha256)&&
+    [purpose,surface.version,source.variant.print_method].every(s=>typeof s==='string'&&s.trim()&&
+      !/^(?:未確認|不明|未定|要確認|unknown|pending|tbd|-)$/i.test(s.trim()))&&
+    source.variant.print_color_count==='1色'
+}
+
+async function adoption(store:PrintCatalog,source:PrintSource,pin?:PrintAdoption){
+  const {order,product,variant,evidence,viewer}=source
+  if(!pin||!evidence||!id(evidence.line.price_revision)||!id(order.source_quote_id)||!id(order.factory_id)||
+     !id(variant.spec_revision)||pin.decision.actorId===viewer.actorId)return null
+  const found=await readPrintAdoption(store,{dealId:order.deal_id,companyId:viewer.clientId,
+    factoryId:order.factory_id,productId:product.id,variantId:variant.id,specRevision:variant.spec_revision,
+    quoteId:order.source_quote_id,priceRevision:evidence.line.price_revision,quantity:order.quantity},pin)
+  return found&&same(found.master,source.master)?found:null
+}
+
+function unchanged(reuse:ReturnType<typeof compareCupReuse>){
+  return [reuse.shape,reuse.material,reuse.materialRevision,reuse.drawingPosition,reuse.drawingRevision,
+    reuse.revision,reuse.processing].every(v=>v==='same')
+}
+
 export async function openSubmittedPrint(owner:ClientScope,
-  {proof,quantity,unit}:Pick<ShippingOrder,'quantity'|'unit'> & {proof:Proof},read:ReadPrintOriginals){
+  {proof,quantity,unit}:Pick<ShippingOrder,'quantity'|'unit'> & {proof:Proof},read:ReadPrintOriginals,catalog?:PrintCatalog){
   const {dealId,orderId,variantId,revision:specRevision}=proof
   const {latest,waiting,returned}=proofState(proof)
   if(!latest||returned||proof.started||proof.role!=='client'||owner.role!=='client')return null
@@ -170,25 +210,21 @@ export async function openSubmittedPrint(owner:ClientScope,
       print.digest!==latest.digest||!visible(owner,key,source)||!same(adopted.order,source.order)||
       !same(adopted.product,source.product)||source.order.quantity!==quantity||source.order.snapshot.quantity_unit!==unit||
       !same(print.artwork,source.artwork)||!source.evidence)return null
-  const {rights,surface,purpose}=print
-  const active=source.evidence.records.filter(r=>r.item==='rights')
-  if(active.length!==1||!same(rights,active[0])||rights.reviewerId===owner.actorId||
-      !id(surface.id)||surface.id===proof.diagram?.id||!artworkDigest.test(surface.sha256)||
-      ![purpose,surface.version,source.variant.print_method].every(s=>typeof s==='string'&&s.trim()&&
-        !/^(?:未確認|不明|未定|要確認|unknown|pending|tbd|-)$/i.test(s.trim()))||
-      source.variant.print_color_count!=='1色')return null
-  const reuse=compareCupReuse(adopted,source.variant,source.master,null)
-  if([reuse.shape,reuse.material,reuse.materialRevision,reuse.drawingPosition,reuse.drawingRevision,
-      reuse.revision,reuse.processing].some(v=>v!=='same'))return null
+  if(!validUse(source,proof,print))return null
+  const accepted=catalog&&await adoption(catalog,source,print.adoption)
+  if(catalog&&(!accepted||!same(accepted.master,adopted.master)||!await accepted.recheck()))return null
+  const reuse=catalog?compareAdoptedCup:compareCupReuse
+  if(!unchanged(reuse(adopted,source.variant,source.master,null)))return null
   if(sample&&(sample.state==='rejected'||!id(sample.recordId)||!same(sample.print,print)))return null
-  const {reason,missing}=compare(source,proof,true)
+  const {reason,missing}=compare(source,proof,true,!!catalog)
   if((reason!=='matched'&&reason!=='pending')||missing.length!==waiting.length||
       missing.includes('clientProof')!==waiting.includes('client')||
       missing.includes('factoryProof')!==waiting.includes('factory'))return null
   // This closure is evaluated after the customer's session and order are re-read.
   return ()=>{
     const now=Date.now()*1000,uploaded=productTimestamp(latest.at)
-    if(!(invalidated instanceof AbortSignal)||invalidated.aborted||invalidated!==originals.invalidated||
+    if((accepted&&(!accepted.current()||accepted.validFrom>uploaded))||
+        !(invalidated instanceof AbortSignal)||invalidated.aborted||invalidated!==originals.invalidated||
         !same(adopted,originals.adopted)||!same(current,originals.current)||
         !(productTimestamp(print.validFrom)<=uploaded&&uploaded<=now&&now<productTimestamp(print.validUntil))||
         !latest.decisions.every(d=>productTimestamp(d.at)<=now))return null
@@ -203,7 +239,8 @@ export async function openSubmittedPrint(owner:ClientScope,
 // Server-only. Recheck the active record after the file is read. A matching
 // review is not permission to use the work or either party's proof approval.
 export async function openCupPrintReview(owner:ClientScope,
-  {proof,quantity,unit}:Pick<ShippingOrder,'quantity'|'unit'> & {proof:Proof},read:ReadActiveCupPrint) {
+  {proof,quantity,unit}:Pick<ShippingOrder,'quantity'|'unit'> & {proof:Proof},read:ReadActiveCupPrint,
+  catalog?:PrintCatalog) {
   const {dealId,orderId,variantId}=proof
   if (owner.role!=='client'||proof.role!=='client'||proof.started||
       ![owner.actorId,owner.clientId,dealId,orderId,variantId].every(id)||
@@ -219,11 +256,22 @@ export async function openCupPrintReview(owner:ClientScope,
       'link' in evidence || evidence.orderId!==orderId || evidence.previousProofId!==(proof.history[0]?.id??null) ||
       !id(activeRightsId)||rights.length!==1||rights[0].recordId!==activeRightsId||
       !id(rights[0].reviewerId)||rights[0].reviewerId===owner.actorId) return null
-  const result=reviewPrint(source,proof,null)
+  const result=reviewPrint(source,proof,null,!!catalog)
   if (!result||result.missing.includes('rights')) return null
-  return async (digest:string,width:number,height:number)=>
-    digest===artwork.digest&&width===artwork.originalWidth&&height===artwork.originalHeight&&
-    same(rows,await read({...key}))
+  const {use,order,product}=source
+  const accepted=catalog&&await adoption(catalog,source,use?.adoption)
+  function current(){
+    const now=Date.now()*1000
+    return !catalog||!!(accepted?.current()&&use&&productTimestamp(use.validFrom)<=now&&now<productTimestamp(use.validUntil))
+  }
+  if(catalog&&(!accepted||!use||!validUse(source,proof,use)||
+     result.missing.some(m=>m==='drawing'||m==='material'||m==='packing')||
+     !unchanged(compareAdoptedCup({order,product,master:accepted.master},source.variant,source.master,null))||
+     !current()))return null
+  const check=async(digest:string,width:number,height:number)=>digest===artwork.digest&&
+    width===artwork.originalWidth&&height===artwork.originalHeight&&same(rows,await read({...key}))&&
+    (!accepted||await accepted.recheck())&&current()
+  return Object.assign(check,{current})
 }
 
 async function customerProof(reader:CupSubmissionReader,{dealId,orderId,variantId}:CupSubmissionKey){

@@ -3,7 +3,7 @@ import { artworkId } from '../process/artwork'
 import { validQuantity } from '../process/offer-format'
 import type { FrozenFields, PackageSpec } from '../process/package-spec'
 import type { DealProductVariant } from '../types'
-import { checkMaster, reviewContent, type CupRevision } from './catalog'
+import { checkMaster, checkAdoptedMaster, reviewContent, type CupRevision } from './catalog'
 import { finishes, type Finish } from './geometry'
 import type { CupSubmissionSource } from './submission'
 
@@ -36,10 +36,10 @@ function numeric(a:PackageSpec,b:PackageSpec,fields:string[]):Match {
   if(!fields.every(f=>valid(a.fields[f])&&valid(b.fields[f])))return 'unknown'
   return fields.every(f=>a.fields[f]===b.fields[f])?'same':'changed'
 }
-function catalog(master:CupRevision|null,revision:string,spec:PackageSpec){
+function catalog(check:typeof checkMaster,master:CupRevision|null,revision:string,spec:PackageSpec){
   if(!master?.product||master.product.specRevision!==revision||!same(master.product.specification,spec))return null
   try{
-    const item=checkMaster(master)
+    const item=check(master)
     if(!same(item.product.specification,spec))return null
     return {item,content:reviewContent(master,item)}
   }catch{return null}
@@ -47,7 +47,7 @@ function catalog(master:CupRevision|null,revision:string,spec:PackageSpec){
 
 // Only compare known attributes. A studio finish cannot fill a missing
 // processing field, and a drawing position does not describe the printable area.
-export function compareCupReuse(adopted:Adopted,variant:Current,current:CupRevision|null,finish:Finish|null){
+function compare(check:typeof checkMaster,adopted:Adopted,variant:Current,current:CupRevision|null,finish:Finish|null){
   const result={
     shape:'unknown' as Match,material:'unknown' as Match,drawingPosition:'unknown' as Match,
     processing:'unknown' as Match,revision:'unknown' as Revision,
@@ -83,7 +83,7 @@ export function compareCupReuse(adopted:Adopted,variant:Current,current:CupRevis
 
   // An unchanged diameter alone is not proof of the same wall, rolled lip,
   // paper, or floor. Use the same dimensions and evidence as the cup studio.
-  const old=catalog(master,prior.spec_revision,a),next=catalog(current,variant.spec_revision,b)
+  const old=catalog(check,master,prior.spec_revision,a),next=catalog(check,current,variant.spec_revision,b)
   if(!old||!next||!master||!current||order.factory_id!==master.carton.factoryId||
       master.product.sku!==current.product.sku||master.product.catalogId!==current.product.catalogId||
       !same(prior.diagram,master.diagram)){
@@ -111,3 +111,6 @@ export function compareCupReuse(adopted:Adopted,variant:Current,current:CupRevis
     result.processing==='same'&&result.studioFinish==='singleInk'&&variant.print_color_count==='1色'
   return result
 }
+
+export const compareCupReuse=compare.bind(null,checkMaster)
+export const compareAdoptedCup=compare.bind(null,checkAdoptedMaster)

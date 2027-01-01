@@ -6,8 +6,8 @@ import { WorkDialog } from '@/components/ui/work-dialog'
 import type { CatalogOffer, DesignRef } from '@/lib/contracts/catalog'
 import type { ClientScope } from '@/lib/contracts/work'
 import { artworkId } from '@/lib/process/artwork'
-import { inspectCup, type CupDetail } from '@/lib/product/catalog'
-import { designForQuote, inks, localProof, revise, type Colour, type Draft } from '@/lib/product/artwork'
+import { inspectCup, inspectQuoteCup, type CupDetail } from '@/lib/product/catalog'
+import { designForQuote as sampleQuote, inks, localProof, revise as sampleRevise, quoteArtwork, type Colour, type Draft } from '@/lib/product/artwork'
 import { cupChecklist, type ReadCupReview } from '@/lib/product/revision'
 import type { PrintMask } from '@/lib/product/geometry'
 import { artworkLayout, centred, wrapArtwork, type Artwork, type Placement } from '@/lib/product/placement'
@@ -15,6 +15,7 @@ import { CupPreview, CupReference } from './cup-preview'
 import './cup-designer.css'
 
 type Item=ReturnType<typeof inspectCup>
+const status=(item:Item)=>item.product.basis.kind==='approved'?'見積専用・製造不可':'合成見本・製造不可'
 type Proof={draft:Draft;print:PrintMask;art:Artwork;placement:Placement;layout:ReturnType<typeof artworkLayout>}
 // Display only. A selected ink is never evidence of a reviewed design.
 export type QuotePreview=Readonly<{ink:string; edition:number|null; position?:Readonly<{widthMm:number;heightMm:number;downMm:number}>}>
@@ -25,7 +26,7 @@ function Details({item,checks,close}:{item:Item;checks:ReturnType<typeof cupChec
   const {fields,drawing}=product.specification
   return <WorkDialog title="素材・梱包の詳細" close={close}>
     <div className="cup-facts">
-      <p>合成見本・製造不可</p>
+      <p>{status(item)}</p>
       <h3>本体<span>{product.basis.reference}</span></h3>
       <dl>
         <dt>品番</dt><dd>{product.sku}</dd>
@@ -43,7 +44,9 @@ function Details({item,checks,close}:{item:Item;checks:ReturnType<typeof cupChec
         <dt>総重量</dt><dd>{carton.grossGrams.toLocaleString('ja-JP')} g</dd>
         <dt>容積</dt><dd>{cubicMetres} m³</dd>
       </dl>:<p>梱包の版が未確認です。見積での確認が必要です。</p>}
-      <small>本体と梱包は未実測です。口縁の巻き半径 {dimensions.rollRadius} mm と底上げ {dimensions.floorInset} mm は立体表示のための仮寸法です。</small>
+      <small>{product.basis.kind==='approved'?
+        `口縁の巻き半径 ${dimensions.rollRadius} mm、底上げ ${dimensions.floorInset} mm。実物の色・質感は未確認です。`:
+        `本体と梱包は未実測です。口縁の巻き半径 ${dimensions.rollRadius} mm と底上げ ${dimensions.floorInset} mm は立体表示のための仮寸法です。`}</small>
       <details className="cup-records">
         <summary>製造前の確認<span>未確認 {checks.filter(c=>!c.verified).length} / {checks.length}</span></summary>
         <dl aria-label="製造前の確認項目">{checks.map(c=><Fragment key={c.label}>
@@ -80,6 +83,7 @@ function Studio({item,scope,mark,onContinue,review,onStandard}:{item:Item;scope:
   const serial=useRef(0),latest=useRef('')
   const radioGroup=useId(),help=useId()
   const {product,dimensions,carton}=item
+  const {revise,designForQuote}=product.basis.kind==='approved'?quoteArtwork:{revise:sampleRevise,designForQuote:sampleQuote}
   const unavailable=useCallback(()=>{
     setReferenceOnly(true)
     if (!imageSurfaceAvailable()) setNoImages(true)
@@ -162,7 +166,7 @@ function Studio({item,scope,mark,onContinue,review,onStandard}:{item:Item;scope:
   return <section className="cup-page" aria-label="紙カップのカスタマイズ">
     <header className="cup-title">
       <h1>{product.name}</h1>
-      <span>合成見本・製造不可</span>
+      <span>{status(item)}</span>
     </header>
     <div className="cup-layout">
       {referenceOnly?<CupReference dimensions={dimensions}/>:
@@ -217,7 +221,7 @@ function Studio({item,scope,mark,onContinue,review,onStandard}:{item:Item;scope:
                   onChange={e=>place({...proof.placement,downMm:e.currentTarget.valueAsNumber})}/>
                 <span>{proof.placement.downMm===0?'中央':(proof.placement.downMm>0?'下':'上')+Math.abs(proof.placement.downMm)+' mm'}</span>
               </label>
-              <p>元画像で約{proof.layout.ppi} ppi。仮寸法のため、印刷範囲と画質は見積時に確認します。</p>
+              <p>元画像で約{proof.layout.ppi} ppi。{product.basis.kind==='synthetic'&&'仮寸法のため、'}印刷範囲と画質は見積時に確認します。</p>
               <button type="button" onClick={()=>place(centred)}>初期位置に戻す</button>
             </details>}
             {positionError&&<p role="alert">{positionError}</p>}
@@ -250,16 +254,17 @@ function Studio({item,scope,mark,onContinue,review,onStandard}:{item:Item;scope:
   </section>
 }
 
-export function CupDesigner({scope,offer,detail,mark,onContinue,review,onStandard}:{
-  scope:ClientScope;offer:CatalogOffer;detail:CupDetail
+export function CupDesigner({scope,offer,detail,mark,onContinue,review,onStandard,quoteOnly}:{
+  scope:ClientScope;offer:CatalogOffer;detail:CupDetail;quoteOnly?:true
 }&Actions) {
   const item=useMemo(()=>{
-    try {return inspectCup(offer,detail)} catch {return null}
-  },[offer,detail])
+    try {return quoteOnly===true?inspectQuoteCup(offer,detail):inspectCup(offer,detail)} catch {return null}
+  },[offer,detail,quoteOnly])
   if (!item||scope.role!=='client'||!artworkId.test(scope.actorId)||!artworkId.test(scope.clientId)||
       !artworkId.test(item.product.specRevision)||offer.price&&offer.price.clientId!==scope.clientId)
     return <p role="alert" className="cup-stop">この商品の規格・寸法・閲覧権限を確認できません。商品を選び直してください。</p>
-  const identity=[scope.actorId,scope.clientId,item.product.sku,item.product.specRevision,
+  const identity=[scope.actorId,scope.clientId,item.product.basis.kind,item.product.sku,item.product.specRevision,
     item.carton?.packingRevision,item.materialRevision,detail.basis.reference,item.dimensions,item.product.specification.drawing]
+  if(quoteOnly)return <Studio key={JSON.stringify(identity)} item={item} scope={scope} mark={null}/>
   return <Studio key={JSON.stringify(identity)} item={item} scope={scope} mark={mark} onContinue={onContinue} onStandard={onStandard} review={review}/>
 }

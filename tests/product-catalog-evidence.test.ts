@@ -1,32 +1,18 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import { test } from 'node:test'
-import { PDFDocument } from 'pdf-lib'
-import { factoryPacking, paperCup } from './fixtures/standard-cup'
-import { draftCupCatalog, type CupCatalogRow, type CupCatalogCell } from '../src/lib/product/catalog-evidence'
+import { adoptedCup, book, otherId, digest } from './fixtures/product-adoption'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import type { CupDesigner } from '../src/components/product/cup-designer'
+import { buyer, factoryPacking, paperCup, priceBook } from './fixtures/standard-cup'
+import { draftCupCatalog, type CupCatalogCell } from '../src/lib/product/catalog-evidence'
+import { readCustomerCupStudio, type CustomerCupStudioSource } from '../src/lib/product/catalog-adoption'
+import { inspectCup, inspectQuoteCup, sampleD1 } from '../src/lib/product/catalog'
+import { cupMesh } from '../src/lib/product/geometry'
+import { designForQuote, quoteArtwork, revise } from '../src/lib/product/artwork'
 import { sharedFields } from '../src/lib/process/package-spec'
 import { compareSpecifications } from '../src/lib/process/variant-comparison'
 import { reviewTier } from '../src/lib/contracts/catalog'
 
-const otherId='20000000-0000-4000-8000-000000000012'
-const digest=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex')
-async function book() {
-  const file=await PDFDocument.create()
-  file.addPage()
-  const page=file.addPage()
-  page.drawText('SKU / pcs   ml   rim mm   base mm   height mm   paper mm   g/m2',{y:720,size:12})
-  page.drawText('DEMO-CUP-350   350   90   55   110   0.35   320',{y:700,size:12})
-  page.drawText('DEMO-CUP-400   400   90   60   120   0.40   320',{y:680,size:12})
-  const bytes=await file.save()
-  const a:CupCatalogRow={kind:'synthetic',factoryId:factoryPacking.factoryId,sha256:digest(bytes),version:'F1',
-    page:2,row:2,sku:paperCup.sku,specRevision:paperCup.specRevision}
-  const b={...a,row:3,sku:'DEMO-CUP-400',specRevision:otherId}
-  const line=(source:CupCatalogRow,values:string[]):CupCatalogCell[]=>['capacity','rim','base','height','thickness','basisWeight']
-    .map((field,i)=>({...source,column:i+2,field,value:values[i],unit:['ml','mm','mm','mm','mm','g/m²'][i],quantityUnit:'個',legible:true}))
-  const first=line(a,['350','90','55','110','0.35','320'])
-  const second=line(b,['400','90','60','120','0.40','320'])
-  return {a,b,bytes,first,second,reading:{from:2,to:2,cells:[...second,...first]}}
-}
 
 test('カタログの同じ列の350mlと400mlを行ごとに既存の規格比較へ渡す。未確認の項目は補完しない',async()=>{
   const {a,b,bytes,reading}=await book()
@@ -95,4 +81,72 @@ test('カタログの工場、版、原本の差替え・欠測、対象ペー�
   assert.deepEqual(await draftCupCatalog({...a,sha256},broken,{...reading,cells:first.map(c=>({...c,sha256}))}),source)
   assert.deepEqual(await draftCupCatalog({...a,page:1},bytes,{from:1,to:2,cells:first.map(c=>({...c,page:1}))}),
     {state:'hold',reason:'unreadable'})
+})
+
+test('本人の紙カップ | 管理者採用版と有効な表示許可から3Dと見積のみ。版差し替え・失効・会社変更は保留',async()=>{
+  const {id,basis,row,drawing,rights,studio,key,period,original,entry:adopted,adoption}=await adoptedCup()
+  let entry=adopted
+  assert.ok(entry.decision)
+  const grant=structuredClone({...period,...key,buyer,purpose:'quote-preview' as const,decision:entry.decision,
+    factoryId:row.factoryId,catalogId:paperCup.catalogId,drawing,rightsId:rights.id,shapeRevision:studio.shapeRevision,
+    materialRevision:studio.detail.material.revision,packingRevision:factoryPacking.packing.packingRevision})
+  let company:string=buyer.clientId,role='client',reads=0
+  const db={auth:{getUser:async()=>({data:{user:{id:buyer.actorId}}})},rpc:(name:string)=>{
+    assert.equal(name,'phase1_customer_workspace')
+    const account={id:'account',ordinal:0,section:'account',company_id:company,payload:{id:buyer.actorId,role,
+      profileId:buyer.actorId,company:'試験会社',orders:[],dateMode:'unavailable',dates:null}}
+    return {order(){return this},range(){return {count:1,data:[account],error:null}}}
+  }} as unknown as SupabaseClient
+  const source:CustomerCupStudioSource={read:async value=>value===original.id?entry:null,forBuyer:async(scope,selected)=>{
+    reads++
+    return scope.actorId===buyer.actorId&&scope.clientId===buyer.clientId&&selected.sku===key.sku?[grant]:null
+  }}
+  const open=(changes:Partial<CustomerCupStudioSource>={})=>readCustomerCupStudio(db,key,{...source,...changes})
+  const result=await open()
+  assert.equal(result.state,'quote')
+  assert.equal(result.purchase||result.manufacture||result.publish,false)
+  const props:Parameters<typeof CupDesigner>[0]=result.props
+  const {offer,detail,scope}=props
+  assert.equal(props.quoteOnly,true)
+  assert.equal(offer.price,null)
+  assert.deepEqual(scope,buyer)
+  const serialized=JSON.stringify(props)
+  for(const privateField of [row.factoryId,drawing.id,drawing.sha256,rights.id,row.sha256,adoption.decisionId,
+    entry.decision.content,basis.reference])assert.ok(!serialized.includes(privateField))
+  const item=inspectQuoteCup(offer,detail)
+  const mesh=cupMesh(item.dimensions)
+  assert.ok(mesh.triangles.length>0)
+  assert.equal(mesh.dimensions.rollRadius,1.9)
+  assert.equal(mesh.dimensions.floorInset,4.5)
+  assert.equal(item.materialRevision,studio.detail.material.revision)
+  assert.equal(reviewTier(offer,buyer.clientId,100,Date.now(),'approved').state,'quote')
+  assert.throws(()=>inspectQuoteCup({...offer,price:priceBook},detail))
+  assert.throws(()=>inspectCup(offer,detail))
+  assert.throws(()=>inspectQuoteCup(offer,sampleD1))
+  assert.throws(()=>revise(scope,item.product,'green'))
+  const draft=quoteArtwork.revise(scope,item.product,'green')
+  const declared={...draft,declared:true}
+  assert.throws(()=>quoteArtwork.designForQuote(scope,item.product,'green',draft,draft.ref.revision))
+  assert.throws(()=>designForQuote(scope,paperCup,'green',declared,draft.ref.revision))
+  assert.equal(quoteArtwork.designForQuote(scope,item.product,'green',declared,draft.ref.revision).rights,'pending')
+  const held={state:'held',props:null,manufacture:false,purchase:false,publish:false}
+  assert.deepEqual(await readCustomerCupStudio(db,key),held)
+  assert.deepEqual(await open({forBuyer:async()=>[grant,grant]}),held)
+  for(const patch of [{materialRevision:'stale'},{shapeRevision:'stale'},{rightsId:id(12)},
+    {buyer:{...buyer,actorId:id(7)}},{expiresAt:period.validFrom},{decision:{...grant.decision,content:'old'}}])
+    assert.deepEqual(await open({forBuyer:async()=>[{...grant,...patch}]}),held)
+  for(const patch of [{drawing:null},{rights:null},{studio:undefined},{published:false},
+    {studio:{...studio,detail:{...studio.detail,rollRadiusMm:1.85}}}]){
+    entry={...adopted,original:{...original,...patch}}
+    assert.deepEqual(await open(),held)
+  }
+  entry=adopted
+  let n=0
+  assert.deepEqual(await open({forBuyer:async()=>++n===1?[grant]:null}),held)
+  assert.deepEqual(await open({read:async()=>{company=id(8);return entry}}),held)
+  company=buyer.clientId
+  role='factory'
+  const seen=reads
+  assert.deepEqual(await open(),held)
+  assert.equal(reads,seen)
 })

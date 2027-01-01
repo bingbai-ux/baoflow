@@ -36,13 +36,14 @@ const positive = (v:unknown):v is number => typeof v==='number' && Number.isFini
 const label = (s:unknown):s is string => typeof s==='string' && !!s && s===s.trim() && s.length<=120
   && !/^(?:未確認|未定|不明|確認中|仮|pending|unknown|tbd|n\/?a|-+)$/i.test(s.normalize('NFKC'))
   && !/[:@\\]|\p{Cc}|\/\/|\.\./u.test(s)
-function evidence(b?:Basis):Basis {
-  if (b?.kind!=='synthetic'||!label(b.reference)) throw Error('この見本には出典を確認できる合成データが必要です。')
+type Origin='synthetic'|'approved'
+function evidence(b:Basis,expected:Origin='synthetic'):Basis {
+  if (b?.kind!==expected||!label(b.reference)) throw Error('規格と見本の出典を確認してください。')
   return {kind:b.kind,reference:b.reference}
 }
 
 // Positive projection, not a spread of a supplier record.
-function publicProduct(p:Product):Product {
+function publicProduct(p:Product,expected:Origin='synthetic'):Product {
   const s=p.specification
   if (s?.template!=='cup'||s.schema_version!==1||!s.fields||!Array.isArray(s.extra)||s.extra.length||
     !s.drawing||![s.drawing.number,s.drawing.version,s.drawing.position].every(label)) {
@@ -56,25 +57,29 @@ function publicProduct(p:Product):Product {
       specIssues(s).length) throw Error('350mlの標準規格・素材・単位を確認してください。')
   return {
     name:p.name,sku:p.sku,specRevision:p.specRevision,catalogId:p.catalogId,
-    unit:p.unit,material:p.material,standard:true,basis:evidence(p.basis),
+    unit:p.unit,material:p.material,standard:true,basis:evidence(p.basis,expected),
     specification:{schema_version:1,template:'cup',
       fields:{capacity,rim,base,height,thickness,basisWeight,coating,lid,printing,foodContact,packing},
       drawing:{number:s.drawing.number,version:s.drawing.version,position:s.drawing.position},extra:[]},
   }
 }
 
-function matchingMaterial(product:Product,m:CupMaterial) {
+function matchingMaterial(product:Product,m:CupMaterial,expected:Origin='synthetic') {
   const f=product.specification.fields
   return !!m&&sameProduct(product,m)&&label(m.revision)&&m.name===product.material&&
     m.gramsPerSqM===f.basisWeight&&m.coating===f.coating&&m.thickness===f.thickness&&
-    m.basis?.kind==='synthetic'&&label(m.basis.reference)
+    m.basis?.kind===expected&&label(m.basis.reference)
 }
 
 export function cupDimensions(product:Product,detail:CupDetail):CupDimensions {
-  const {rim,base,height,thickness}=publicProduct(product).specification.fields
+  return dimensionsFor(publicProduct(product),detail,'synthetic')
+}
+
+function dimensionsFor(product:Product,detail:CupDetail,expected:Origin):CupDimensions {
+  const {rim,base,height,thickness}=product.specification.fields
   if (!detail||!sameProduct(product,detail)) throw Error('口縁と底の図面がこの規格の版と一致しません。')
-  if (!matchingMaterial(product,detail.material)) throw Error('この規格の素材の版が一致しません。')
-  evidence(detail.basis)
+  if (!matchingMaterial(product,detail.material,expected)) throw Error('この規格の素材の版が一致しません。')
+  evidence(detail.basis,expected)
   const {rollRadiusMm:rollRadius,floorInsetMm:floorInset}=detail
   if (!positive(rim)||!positive(base)||!positive(height)||!positive(thickness)||
       !positive(rollRadius)||!positive(floorInset)||rollRadius<=thickness||floorInset<=thickness||
@@ -84,24 +89,36 @@ export function cupDimensions(product:Product,detail:CupDetail):CupDimensions {
   return {rim,base,height,thickness,rollRadius,floorInset}
 }
 
-function publicPacking(product:Product,p:Packing|null) {
-  if (!p||!fitsProduct(product,p)||!artworkId.test(p.packingRevision)||p.basis?.kind!=='synthetic'||
+function publicPacking(product:Product,p:Packing|null,expected:Origin='synthetic') {
+  if (!p||!fitsProduct(product,p)||!artworkId.test(p.packingRevision)||p.basis?.kind!==expected||
       !label(p.basis.reference) || !validQuantity(p.grossGrams) ||
       ![p.outerMm.length,p.outerMm.width,p.outerMm.height].every(positive)) return null
   // This one-SKU master has exactly one carton specification per revision.
   if (product.specification.fields.packing!==p.unitsPerCarton+'個箱入り') return null
   const {length,width,height}=p.outerMm
   return {sku:p.sku,specRevision:p.specRevision,packingRevision:p.packingRevision,unit:p.unit,
-    unitsPerCarton:p.unitsPerCarton,outerMm:{length,width,height},grossGrams:p.grossGrams,basis:evidence(p.basis)}
+    unitsPerCarton:p.unitsPerCarton,outerMm:{length,width,height},grossGrams:p.grossGrams,basis:evidence(p.basis,expected)}
 }
 
-export function inspectCup(offer:CatalogOffer,detail:CupDetail) {
-  const product=publicProduct(offer.product)
-  const dimensions=cupDimensions(product,detail)
-  const carton=publicPacking(product,offer.packing)
+function inspect(offer:CatalogOffer,detail:CupDetail,expected:Origin) {
+  const product=publicProduct(offer.product,expected)
+  const dimensions=dimensionsFor(product,detail,expected)
+  const carton=publicPacking(product,offer.packing,expected)
   const cubicMetres=carton && carton.outerMm.length*carton.outerMm.width*carton.outerMm.height/1e9
   return {product,dimensions,carton,cubicMetres,materialRevision:detail.material.revision,
     materialReference:detail.material.basis.reference,detailReference:detail.basis.reference}
+}
+
+export function inspectCup(offer:CatalogOffer,detail:CupDetail) {
+  return inspect(offer,detail,'synthetic')
+}
+
+// Rendering only. The customer and adoption checks live on the server. No
+// synthetic reference, price, or missing carton can enter this projection.
+export function inspectQuoteCup(offer:CatalogOffer,detail:CupDetail) {
+  const item=inspect(offer,detail,'approved')
+  if(!item.carton||offer.price!==null)throw Error('見積用の規格と梱包を確認してください。')
+  return {...item,carton:item.carton}
 }
 
 // Review happens on the supply side. Nothing here grants clearance or routes a
@@ -116,13 +133,17 @@ export type CupRevision=Readonly<{
 type Reference=Readonly<{
   specRevision:string; materialRevision:string; packingRevision:string; factoryId:string; content:string
 }>
-export function checkMaster({product,detail,carton,minimumUnits}:CupRevision) {
+function inspectMaster(check:typeof inspectCup,{product,detail,carton,minimumUnits}:CupRevision) {
   const {packing}=carton
-  const inspected=inspectCup({product,packing,price:null},detail)
+  const inspected=check({product,packing,price:null},detail)
   if (!inspected.carton||!artworkId.test(carton.factoryId)||carton.materialRevision!==detail.material.revision||
       !Number.isSafeInteger(minimumUnits)||minimumUnits<=0) throw Error('工場ごとの梱包版・素材・最低数量を確認してください。')
   return inspected
 }
+
+// Keep exercises and adopted originals disjoint throughout the comparison.
+export const checkMaster=inspectMaster.bind(null,inspectCup)
+export const checkAdoptedMaster=inspectMaster.bind(null,inspectQuoteCup)
 
 // inspectCup builds these public fields explicitly in a fixed order. No raw
 // supplier object, proof, quotation or file identity is sent to the preview.

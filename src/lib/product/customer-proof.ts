@@ -7,7 +7,7 @@ import { artworkFormat, artworkId, MAX_ARTWORK_BYTES, proofState, type Proof } f
 import { shippingOrders, validPlanLink } from '../shipping/queue'
 import { imageHeader } from './artwork'
 import { checkHistory, versionLabel } from './proof-history'
-import { openCupPrintReview, openSubmittedPrint, type CupSubmissionKey, type ReadActiveCupPrint,
+import { openCupPrintReview, openSubmittedPrint, type CupSubmissionKey, type CustomerPrintSource, type ReadActiveCupPrint,
   type ReadPrintOriginals } from './submission'
 
 // The caller pins the version they opened. Null means no prior proof was shown.
@@ -125,7 +125,13 @@ export function readCustomerProof(db:SupabaseClient,requested:CustomerProofKey){
 
 // A status lookup for the customer's selected shipment. It deliberately
 // grants no approval, upload, manufacturing or order action.
-export async function readCustomerPrintValidity(db:SupabaseClient,requested:Target,read?:ReadPrintOriginals){
+export function readCustomerPrintValidity(db:SupabaseClient,requested:Target,read?:ReadPrintOriginals|CustomerPrintSource){
+  return printStatus(db,requested,read)
+}
+
+type OpenReview=NonNullable<Awaited<ReturnType<typeof openCupPrintReview>>>
+async function printStatus(db:SupabaseClient,requested:Target,read?:ReadPrintOriginals|CustomerPrintSource,
+  opening?:{displayed:DisplayedProof;capture:(seen:Observation,review:OpenReview)=>void}){
   const actions={approve:false,upload:false,manufacture:false,order:false} as const
   const withheld=(state:'held'|'initial'|'returned'|'started'='held')=>({
     ...actions,state,clientProof:'held' as const,factoryProof:'held' as const,physicalSample:'unknown' as const
@@ -133,14 +139,35 @@ export async function readCustomerPrintValidity(db:SupabaseClient,requested:Targ
   if(typeof window!=='undefined')return withheld()
   try{
     const key=structuredClone(requested)
+    const source=typeof read==='function'?undefined:read
+    const signal=source?.invalidated
+    const valid=()=>!source||(!!source.catalog&&signal instanceof AbortSignal&&!signal.aborted&&signal===source.invalidated)
+    if((opening&&!source)||!valid())return withheld()
     let finish:Awaited<ReturnType<typeof openSubmittedPrint>>|undefined
-    const {state}=await inspect(db,key,async({owner,record})=>{
+    let review:OpenReview|null|undefined
+    let observed:Observation|undefined
+    const {state}=await inspect(db,key,async seen=>{
+      const {owner,record}=seen
       if(!read||checkHistory(record.proof.history)||
-          ('proofId' in key&&key.proofId!==record.proof.history[0]?.id))return
-      finish=await openSubmittedPrint({role:'client',actorId:owner.actorId,clientId:owner.companyId},record,read)
+          ('proofId' in key&&key.proofId!==(record.proof.history[0]?.id??null))||
+          (opening&&(owner.actorId!==opening.displayed.actorId||owner.companyId!==opening.displayed.companyId)))return
+      const client={role:'client' as const,actorId:owner.actorId,clientId:owner.companyId}
+      if(source&&proofState(record.proof).canUpload){
+        observed=structuredClone(seen)
+        review=await openCupPrintReview(client,record,source.active,source.catalog)
+      }else{
+        finish=await openSubmittedPrint(client,record,typeof read==='function'?read:read.submitted,source?.catalog)
+      }
     })
-    if(!same(key,requested))return withheld()
-    if(state==='initial'||state==='returned'||state==='started')return withheld(state)
+    if(!valid()||!same(key,requested))return withheld()
+    if(state==='initial'||state==='returned'){
+      if(source){
+        if(!observed||!review?.current())return withheld()
+        opening?.capture(observed,review)
+      }
+      return withheld(state)
+    }
+    if(state==='started')return withheld(state)
     if(state!=='review'&&state!=='approved')return withheld()
     const evidence=finish?.()
     if(!evidence)return withheld()
@@ -259,7 +286,11 @@ export async function openCustomerProofSelection(db:SupabaseClient,requested:Tar
 // the displayed customer, order and last proof separately. They are stale-view
 // checks only. All authority comes from this request's customer session.
 type DisplayedProof=CustomerProofKey & Readonly<{actorId:string;companyId:string}>
-export async function preflightCustomerForm(db:SupabaseClient,displayed:DisplayedProof,form:FormData)
+export function preflightCustomerForm(db:SupabaseClient,displayed:DisplayedProof,form:FormData){
+  return inspectForm(db,displayed,form)
+}
+async function inspectForm(db:SupabaseClient,displayed:DisplayedProof,form:FormData,
+  verify?:(seen:Observation,digest:string,details:Details)=>Promise<boolean>)
   :Promise<ReturnType<typeof finding> & {details:Details|null;printFit:'unknown'}>{
   const held={...finding('held'),details:null,printFit:'unknown' as const}
   if(typeof window!=='undefined'||!displayed||!(form instanceof FormData))return held
@@ -276,14 +307,41 @@ export async function preflightCustomerForm(db:SupabaseClient,displayed:Displaye
   if(!unchanged())return held
   let details:Details|null=null
   let result:Finding='held'
-  const verified=await inspect(db,key,async({owner,record:{proof,stage}})=>{
+  let matched=!verify
+  const verified=await inspect(db,key,async seen=>{
+    const {owner,record:{proof,stage}}=seen
     if(owner.actorId!==actorId||owner.companyId!==companyId||!unchanged()||
       checkHistory(proof.history)||(proof.history[0]?.id??null)!==proofId||
       !proofState(proof).canUpload||stage!==(proofId===null?'upload':'returned'))return
-    result=await compareFile(proof,{version,file},async(bytes,format)=>{
+    result=await compareFile(proof,{version,file},async(bytes,format,digest)=>{
       details=await measure(bytes,format,file)
+      if(verify)matched=await verify(seen,digest,details)
     })
   })
-  if(verified.state!==(proofId===null?'initial':'returned')||!unchanged())return held
+  if(!matched||verified.state!==(proofId===null?'initial':'returned')||!unchanged())return held
   return {...finding(result),details,printFit:'unknown' as const}
+}
+
+// Server-only opening. The caller keeps the closure, never returns it to a
+// browser. Check the same multipart form against the digest of the actual
+// bytes about to be saved. Existing storage and registration rules still apply.
+export async function openCustomerPrintForm(db:SupabaseClient,displayed:DisplayedProof,source?:CustomerPrintSource){
+  const pin={...displayed}
+  const {actorId,companyId,...key}=pin
+  const signal=source?.invalidated
+  let pending:{seen:Observation;review:OpenReview}|undefined
+  const validity=await printStatus(db,key,source,{displayed:pin,capture:(seen,review)=>{pending={seen,review}}})
+  async function beforeSave(current:SupabaseClient,form:FormData,storedDigest:string){
+    const active=pending
+    pending=undefined
+    const held={state:'held',order:false,manufacture:false,upload:false} as const
+    const valid=()=>source&&source.invalidated===signal&&signal&&!signal.aborted&&same(displayed,pin)&&active?.review.current()
+    if(!active||!valid()||!id(actorId)||!id(companyId))return held
+    const result=await inspectForm(current,pin,form,async(seen,digest,details)=>
+      same(active.seen,seen)&&digest===storedDigest&&details.kind==='imageHeader'&&
+      active.review(digest,details.width,details.height))
+    if(!valid()||result.state!==(pin.proofId===null?'initial':'replacement'))return held
+    return {...held,state:'matched' as const}
+  }
+  return {validity,beforeSave}
 }

@@ -2,7 +2,7 @@ import type { DesignRef, Product } from '../contracts/catalog'
 import { sameProduct } from '../contracts/catalog'
 import type { StaffScope } from '../contracts/work'
 import { artworkId, artworkDigest, proofState, type Proof } from '../process/artwork'
-import { productTimestamp as stamp, inspectCup, checkMaster, publicContent, reviewContent, reviewedCup, type CupRevision, type CupSource } from './catalog'
+import { productTimestamp as stamp, inspectCup, checkMaster, checkAdoptedMaster, publicContent, reviewContent, reviewedCup, type CupRevision, type CupSource } from './catalog'
 
 export { reviewedCup, type CupRevision } from './catalog'
 export type ReviewItem='drawing'|'material'|'packing'|'food'|'rights'
@@ -75,9 +75,9 @@ function intact(proof:Proof) {
     })
   })
 }
-export function inspectCupRecords(master:CupRevision,clientId:string,design:DesignRef|null,
+function inspectRecords(check:typeof checkMaster,master:CupRevision,clientId:string,design:DesignRef|null,
   records:readonly RecordOfReview[],link:LinkedProof|null) {
-  const content=reviewContent(master,checkMaster(master))
+  const content=reviewContent(master,check(master))
   const {product,detail,carton,diagram}=master
   const owned=ownDesign(product,clientId,design)
   const checks:ReviewItem[]=['drawing','material','packing','food','rights']
@@ -106,6 +106,8 @@ export function inspectCupRecords(master:CupRevision,clientId:string,design:Desi
   if (!bound||!verdict||verdict.returned||verdict.waiting.includes('factory')) missing.push('factoryProof')
   return {missing,linked:!!bound}
 }
+export const inspectCupRecords=inspectRecords.bind(null,checkMaster)
+export const inspectAdoptedRecords=inspectRecords.bind(null,checkAdoptedMaster)
 export function checkCupRecords(...args:Parameters<typeof inspectCupRecords>) {
   const {missing}=inspectCupRecords(...args)
   return {missing,mode:'quote' as const,manufacture:false as const}
