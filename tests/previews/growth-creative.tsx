@@ -1,8 +1,8 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import { ArrowRight, Check, ClipboardCheck, History, MessageSquareText, ShieldCheck, UserRound } from 'lucide-react'
+import { ArrowRight, Check, ChevronDown, ClipboardCheck, History, MessageSquareText, ShieldCheck, UserRound } from 'lucide-react'
 import { QualityReview } from '../../src/components/growth/quality-review'
 import { renderPlan } from '../../src/lib/growth/editorial'
-import { requireReview, type Review } from '../../src/lib/growth/review'
+import { axes, conditions, requireReview, type Review } from '../../src/lib/growth/review'
 import '../../src/components/growth/proposal.css'
 
 // Isolated design sample only. Use the real permitted copy and review rules,
@@ -74,6 +74,17 @@ function Recheck({reset}:{reset:()=>void}){
       .creative-sample .proposal-meta {margin-bottom:13px}
       .creative-sample .decision {margin-block:18px 0;font-size:14px;border-top:var(--rule);padding-top:18px}
       .creative-sample .decision p {white-space:pre-wrap;line-height:1.8;margin-top:9px}
+      .creative-sample .review-values {margin-top:14px;border-bottom:var(--rule)}
+      .creative-sample .review-values summary {display:flex;align-items:center;gap:8px;cursor:pointer;list-style:none;flex-wrap:wrap}
+      .creative-sample .review-values summary::-webkit-details-marker {display:none}
+      .creative-sample .review-values summary b {display:inline-flex;align-items:center;gap:3px;margin-left:auto;color:var(--active);font-weight:550}
+      .creative-sample .review-values[open] summary svg {transform:rotate(180deg)}
+      .creative-sample .review-values h3 {margin:4px 0 6px;font-size:13px}
+      .creative-sample .review-values dl {margin:0 0 14px;padding:0}
+      .creative-sample .review-values dl>div {display:flex;justify-content:space-between;align-items:baseline;gap:10px;padding-block:6px;line-height:1.55}
+      .creative-sample .review-values dl>div+div {border-top:var(--rule)}
+      .creative-sample .review-values dd {margin:0;white-space:nowrap;font-weight:550;font-variant-numeric:tabular-nums}
+      .creative-sample .review-values dd svg {display:inline;vertical-align:middle;color:var(--active);margin-right:3px}
       .creative-sample .steps {margin:20px 0 6px;padding:0;list-style:none}
       .creative-sample .steps li {display:flex;align-items:flex-start;gap:12px;position:relative;min-height:60px}
       .creative-sample .steps li:not(:last-child)::before {content:'';position:absolute;left:10px;top:23px;bottom:2px;border-left:var(--rule)}
@@ -109,6 +120,23 @@ function Recheck({reset}:{reset:()=>void}){
           </div>}
           {step==='confirm'&&decision&&<>
             <div className="decision"><h3>{hold?'保留の理由':'社内採用の理由'}</h3><p>{decision.note}</p></div>
+            <details className="review-values">
+              <summary>
+                <span>必須確認 {conditions.filter(([key])=>decision.checks[key]).length}/{conditions.length}件</span>
+                <span>評価入力 {axes.filter(([key])=>decision.scores[key]!==null).length}/{axes.length}件</span>
+                <b>内訳<ChevronDown size={16} aria-hidden/></b>
+              </summary>
+              <h3>必須項目</h3>
+              <dl>{conditions.map(([key,label])=><div key={key}>
+                <dt>{label}</dt>
+                <dd>{decision.checks[key]?<><Check size={14} aria-hidden/>確認済み</>:'未確認'}</dd>
+              </div>)}</dl>
+              <h3>品質の評価</h3>
+              <dl>{axes.map(([key,label])=><div key={key}>
+                <dt>{label}</dt>
+                <dd>{decision.scores[key]===null?'未評価':decision.scores[key]+' / 5'}</dd>
+              </div>)}</dl>
+            </details>
             <p className="proposal-muted">{hold?'この版の利用を保留します。':'採用しても掲載や配信は始まりません。'}</p>
             <div className="proposal-actions">
               <button className="ux-primary" onClick={save}><Check size={17} aria-hidden/>{action}</button>
