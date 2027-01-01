@@ -7,7 +7,8 @@ import { artworkId } from '../process/artwork'
 import { reviewForOrder, type FactoryMarks } from '../process/factory-review'
 import { isQuantityUnit, SPEC_TEMPLATES, type QuantityUnit, type SpecKind } from '../process/package-spec'
 import type { ProductionSelection } from './packing-check'
-import { compareQualityOriginals, type ReadQualityOriginals } from './quality-originals'
+import { supplyToday } from '../process/supply-terms'
+import { compareQualityOriginals, qualityDay, type ReadQualityOriginals } from './quality-originals'
 import { orderReview, type CupQualitySource } from './quality-quote'
 import { qualityShipments } from './quality-shipment'
 
@@ -120,7 +121,12 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
   requireRecord(factory.id === po.factory_id && marks && typeof marks === 'object' && !Array.isArray(marks) &&
     (!marks.all || (count(marks.all.revision) && marks.all.revision > 0 && ['hold', 'cleared'].includes(marks.all.decision))) &&
     (!mark || (count(mark.revision) && mark.revision > 0 && ['approved', 'hold', 'checking', 'expired'].includes(mark.decision))))
-  const assessment = reviewForOrder(marks, po.kind, po.unit)
+  // The QC context's database day is for production countdowns, not the
+  // validity of a factory rating. Never turn an old positive response into
+  // a current endorsement or erase a hold, approved lot or delivery history.
+  const rating = reviewForOrder(marks, po.kind, po.unit)
+  const assessment = rating?.blocked === false && (!qualityDay(mark?.through) || mark.through < supplyToday())
+    ? { blocked: true, text: '工場評価の有効期限を再確認' } : rating
   const { actor, order } = queue.data as Queue
   requireRecord(assessment && !queue.error && !qc.error && actor === 'staff' && order && isStaffOrder(order) &&
     order.id === po.id && order.deal_id === po.deal_id && order.spec_revision === po.revision &&
@@ -281,6 +287,7 @@ export async function readPurchaseQuality(db: SupabaseClient, selection: Product
   const key = { id: selection.id, order: selection.order }
   if (!same(key, selection)) return held
   try {
+    const asOf = supplyToday()
     const owner = await assigned(db, key)
     const po = await purchase(db, key)
     // Keep both private allocations live through the last assignment read.
@@ -289,7 +296,8 @@ export async function readPurchaseQuality(db: SupabaseClient, selection: Product
     const before = structuredClone(await read())
     if (!same(before, await read()) || !same(po, await purchase(db, key)) ||
       !same(owner, await assigned(db, key)) || !same(selection, key) || !checks.every(valid => valid())) return held
-    return before.result
+    // The final login read can itself straddle midnight in Japan.
+    return asOf === supplyToday() ? before.result : held
   } catch {
     return held
   }

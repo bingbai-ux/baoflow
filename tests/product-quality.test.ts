@@ -69,7 +69,7 @@ function fixture(affected=100,three=false){
     rpc:(name:string)=>name==='factory_qc_context'?{data:qc}:name==='fulfillment_context_v1'?{data:queue}:
       name==='phase1_confirmation_state'?{data:confirmation}:query(name),
   } as unknown as SupabaseClient
-  return {db,originals,deal,profile,target,retest,correction,rows,confirmation,tables,po,queue}
+  return {db,originals,deal,profile,target,retest,correction,rows,confirmation,tables,po,queue,qc}
 }
 
 test('担当発注の是正→再検査→分便。工場の原本照合と顧客の再検収を区別する',async()=>{
@@ -208,6 +208,38 @@ function orderedCup(){
   const equipment={...proof,kind:'equipment' as const,auditId:audit.id,target}
   return {...base,archive,chosen,equipment,mark,answer,equipmentId,fix,retest,prevent}
 }
+
+test('日本の日付をまたぐと期限の過ぎた承認表示だけを保留し、検品履歴・検収と工場停止は残す',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2027-01-06T14:59:59Z')})
+  const {db,archive,chosen,equipment,mark,fix,retest,prevent,qc}=orderedCup()
+  mark.through='2027-01-06'
+  Object.assign(qc,{today:'2027-01-06'})
+  const read=async()=>{
+    const result=await readPurchaseQuality(db,key,async()=>[equipment,fix,retest,prevent],
+      {allocated:async()=>[archive],current:async()=>[chosen]})
+    assert.equal(result.state,'read')
+    return result
+  }
+  const before=await read()
+  assert.match(before.factory.newOrderReview,/承認済み/)
+  assert.equal(before.factoryTrace?.state,'linked')
+  // Without optional readers, only the two assignment checks log in.
+  let logins=0
+  const crossing={...db,auth:{getUser:async()=>{
+    if(++logins===2)t.mock.timers.tick(1000)
+    return db.auth.getUser()
+  }}} as unknown as SupabaseClient
+  assert.equal((await readPurchaseQuality(crossing,key)).state,'held')
+  assert.equal(logins,2)
+  const after=await read()
+  assert.match(after.factory.newOrderReview,/有効期限を再確認/)
+  assert.equal(after.factoryTrace?.state,'reapproval_required')
+  assert.deepEqual(after.inspection,before.inspection)
+  assert.deepEqual(after.shipments,before.shipments)
+  assert.deepEqual(after.received,before.received)
+  mark.decision='hold'
+  assert.match((await read()).factory.newOrderReview,/発注停止/)
+})
 
 test('発注時の割当と審査IDを独立した選定時資料に照合。現行評価だけで埋めず、撤回と担当変更を保留',async()=>{
   const {db,deal,chosen,equipment,fix,retest,prevent}=orderedCup()
