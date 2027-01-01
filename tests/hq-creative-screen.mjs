@@ -45,8 +45,8 @@ export function exerciseCreativeScreen(config,dealId,desk,reviewer,manager,sales
   return screenCase(config,dealId,reviewer,manager,sales,desk,null)
 }
 
-export function exerciseCampaignScreen(config,dealId,reviewer,manager,sales,read,withdraw){
-  return screenCase(config,dealId,reviewer,manager,sales,null,{read,withdraw})
+export function exerciseCampaignScreen(config,dealId,reviewer,manager,sales,read,change){
+  return screenCase(config,dealId,reviewer,manager,sales,null,{read,change})
 }
 
 async function screenCase(config,dealId,reviewer,manager,sales,desk,campaign){
@@ -59,8 +59,8 @@ async function screenCase(config,dealId,reviewer,manager,sales,desk,campaign){
   assert.ok(campaign?tested.has(config)&&adopt:!existsSync('.next'))
   const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
   assert.ok(root===git('rev-parse','--show-toplevel')&&git('log','-1','--format=%s')==='Ephemeral offline BAO review only'&&
-    !git('diff','--name-only','HEAD')&&git('hash-object','src/app/(main)/deals/[id]/page.tsx')==='c4dcec0c99c4da24ae0b6052284e46cc03dc4df6'&&
-    git('hash-object','tests/growth-postgres.integration.mjs')==='ea54960f49b19ff58b578d38edfa5c00e29bf3c0')
+    !git('diff','--name-only','HEAD')&&git('hash-object','src/app/(main)/deals/[id]/page.tsx')==='6a1462cdd419a67dfb7241c13548b85d610395ee'&&
+    git('hash-object','tests/growth-postgres.integration.mjs')==='24638741aa5082dfa967e933c1635406c17034d2')
   const runtime={
     BAO_TEST_PROJECT:project,BAO_TEST_REVIEW:'fixture',BAO_TEST_BUILT:'1',LOCAL_SUPABASE_URL:gate,
     NEXT_PUBLIC_APP_URL:base,NEXT_PUBLIC_SUPABASE_URL:gate,RESEND_API_KEY:'local-capture-only-no-provider-key',
@@ -155,10 +155,10 @@ async function screenCase(config,dealId,reviewer,manager,sales,desk,campaign){
     const role=localRole(page,users)
     if(campaign){
       stage='campaign'
-      await checkCampaignScreen({page,role,base,dealId,withdraw:campaign.withdraw})
-      assert.deepEqual([reads,writes,bad,outside.length],[3,0,0,0])
+      await checkCampaignScreen({page,role,base,dealId,change:campaign.change})
+      assert.deepEqual([reads,writes,bad,outside.length],[5,0,0,0])
       clean()
-      console.log('PASS HQ campaign screen / authorized case and breakdown, private costs withheld, withdrawal held.')
+      console.log('PASS HQ campaign screen / same ledger reopened after hold, open details cleared on return, reassignment withheld.')
       return
     }
     const section=page.locator('.creative-recheck')

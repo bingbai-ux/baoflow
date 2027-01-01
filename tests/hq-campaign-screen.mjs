@@ -1,5 +1,5 @@
 // Runs inside the existing isolated creative screen check. Use the ordinary
-// case page and its owner-bound action. Never request a second copy of it.
+// case page and the owner-bound action, including a real history return.
 import {existsSync,writeFileSync} from 'node:fs'
 import {resolve} from 'node:path'
 
@@ -7,7 +7,7 @@ function check(ok){
   if(!ok)throw Error('Campaign screen mismatch')
 }
 
-export async function checkCampaignScreen({page,role,base,dealId,withdraw}){
+export async function checkCampaignScreen({page,role,base,dealId,change}){
   let stage='scope'
   try{
     check(base==='http://127.0.0.1:3200'&&/^[0-9a-f-]{36}$/.test(dealId))
@@ -23,25 +23,44 @@ export async function checkCampaignScreen({page,role,base,dealId,withdraw}){
     const images=[]
     await page.setViewportSize(desktop)
 
+    const summary=ledger.locator(':scope > summary')
+    const privateFigures=/集客と採算|金額の内訳を見る|grossProfitJpy|acquisitionJpy|contributionJpy|inGrossJpy|additionalJpy|costIssue/
+    const consult=async(run=()=>button.click())=>{
+      const [response]=await Promise.all([page.waitForResponse(r=>r.url()===target&&
+        r.request().method()==='POST'&&!!r.request().headers()['next-action']),run()])
+      check(response.status()===200&&page.url()===target)
+      return response.text()
+    }
+    const reopen=()=>consult(()=>summary.click())
     for(const person of ['writer','independent','director']){
       stage='open '+person
       await role(person)
       const response=await page.goto(target)
       check(response?.status()===200&&page.url()===target)
       await page.locator('button[aria-controls="case-info"]').click()
-      const summary=page.locator('details.deal-ledger > summary')
       check((await summary.textContent())?.trim()==='業務台帳を開く')
-      await summary.click()
+      // This includes the prefetched server component data, even for
+      // the assigned manager. Amounts belong to the open ledger only.
+      check(!privateFigures.test(await response.text()))
+      const result=await reopen()
       await ledger.getByRole('navigation',{name:'案件の業務台帳'}).waitFor()
       if(person!=='director'){
         stage='withheld '+person
         // Check the delivered HTML including the serialized server payload.
         // Do not print the response or any of the surrounding account data.
         check(await page.locator('.impact-case').count()===0)
-        check(!/集客と採算|金額の内訳を見る|grossProfitJpy|acquisitionJpy|contributionJpy|inGrossJpy|additionalJpy|costIssue/.test(await response.text()))
+        check(!privateFigures.test(result))
       }
     }
 
+    stage='missing statement and re-open'
+    await section.getByRole('heading',{name:'金額を確認できません',exact:true}).waitFor()
+    check(await section.locator('dialog,button,dl,.impact-value,.impact-track').count()===0)
+    check(!(await section.innerText()).includes('円'))
+    await summary.click()
+    await section.waitFor({state:'detached'})
+    change('available')
+    await reopen()
     const layout=async node=>{
       await page.evaluate(()=>document.fonts.ready)
       check(await node.evaluate(element=>{
@@ -77,11 +96,6 @@ export async function checkCampaignScreen({page,role,base,dealId,withdraw}){
     await frame()
     if(capture)images.push(await page.screenshot({animations:'disabled'}))
 
-    const consult=async()=>{
-      const [response]=await Promise.all([page.waitForResponse(r=>r.url()===target&&
-        r.request().method()==='POST'&&!!r.request().headers()['next-action']),button.click()])
-      check(response.status()===200&&page.url()===target)
-    }
     stage='current breakdown'
     await consult()
     await dialog.waitFor()
@@ -103,17 +117,22 @@ export async function checkCampaignScreen({page,role,base,dealId,withdraw}){
     await visible(dialog.getByRole('button',{name:'金額の内訳を閉じる'}))
     if(capture)images.push(await page.screenshot({animations:'disabled'}))
 
-    stage='escape and focus'
-    await page.keyboard.press('Escape')
-    await dialog.waitFor({state:'detached'})
-    await page.waitForFunction(()=>document.activeElement?.matches('.deal-ledger .impact-action button'))
-    stage='withdrawn'
-    withdraw()
-    await consult()
-    await section.getByRole('heading',{name:'金額を確認できません',exact:true}).waitFor()
-    check(await section.locator('dialog,button,dl,.impact-value,.impact-track').count()===0)
-    check(!(await section.innerText()).includes('円'))
-    await layout(section)
+    stage='transfer with open breakdown'
+    change('transferred')
+    await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true})))
+    check(await section.count()===0&&await dialog.count()===0)
+    const resumed=await consult(()=>page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}))))
+    check(!privateFigures.test(resumed)&&await section.count()===0)
+    stage='browser back and re-entry'
+    await page.goto('about:blank')
+    const back=await page.goBack()
+    check(page.url()===target&&(!back||!privateFigures.test(await back.text())))
+    const info=page.locator('button[aria-controls="case-info"]')
+    await info.waitFor()
+    if(await info.getAttribute('aria-expanded')!=='true')await info.click()
+    if(await ledger.evaluate(node=>node.open))await summary.click()
+    check(!privateFigures.test(await reopen()))
+    check(await section.count()===0&&await dialog.count()===0)
     await page.setViewportSize(desktop)
     stage='save captures'
     if(capture)files.forEach((path,index)=>writeFileSync(path,images[index],{flag:'wx',mode:0o600}))

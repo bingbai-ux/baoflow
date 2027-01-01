@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
 import {adoptedCup} from './fixtures/product-adoption.ts'
-import {readCupReviewPermissions} from '../src/lib/product/material-review.ts'
+import {bindCupReviewUse} from '../src/lib/product/material-review.ts'
 
 /** @typedef {import('../src/lib/growth/creative-assets.ts').CreativeAssetReader} Reader */
 /** @typedef {NonNullable<Awaited<ReturnType<Reader['originals']>>>} Files */
@@ -31,7 +31,13 @@ export async function prepareCupMaterials(product,active,originals,assets){
     subject.requestId,subject.draftRevision,subject.adoptedVersion,subject.adoptedSeal],
   [campaign.baseline.ref.clientId,campaign.id,writerId,reviewerId,campaign.directorId,
     link.edition.requestId,link.edition.revision,active.version,link.edition.seal])
+  // The exercise's use record retains the edition and source separately.
+  // Never populate them by copying a later catalogue lookup.
+  assert.equal(product.basis.kind,'synthetic')
+  const paper={materialRevision:'test-paper-8',materialReference:'Private supplier evidence'}
   const {store,original,studio,drawing,decision,period}=await adoptedCup()
+  assert.deepEqual([studio.detail.material.revision,studio.detail.material.basis.reference],
+    [paper.materialRevision,paper.materialReference])
   assert.deepEqual([subject.sku,subject.specRevision],[original.product.sku,original.product.specRevision])
   assert.deepEqual([product.sku,product.specRevision,product.catalogId,product.specification,product.material],
     [original.product.sku,original.product.specRevision,original.product.catalogId,original.product.specification,
@@ -39,7 +45,7 @@ export async function prepareCupMaterials(product,active,originals,assets){
   const stop=new AbortController()
   const use={scope:/** @type {const} */('internal-review'),state:/** @type {const} */('approved'),
     validFrom:period.validFrom,validUntil:period.expiresAt,subject,materials,
-    adoption:{decision,shapeRevision:studio.shapeRevision},drawing,materialRevision:studio.detail.material.revision,
+    adoption:{decision:structuredClone(decision),shapeRevision:studio.shapeRevision},drawing:structuredClone(drawing),...paper,
     invalidated:stop.signal}
   /** @type {Source} */
   const source={catalog:store,async current(){return [use]}}
@@ -48,9 +54,10 @@ export async function prepareCupMaterials(product,active,originals,assets){
   let denied=0
   /** @param {Source} provider @returns {Reader} */
   function scoped(provider){
+    const review=bindCupReviewUse(product,provider)
     return {...assets,async reviewUse(actor,deal,id,grant){
       assert.ok(grant&&grant.actorId===reviewerId&&!grant.invalidated.aborted)
-      const checked=await readCupReviewPermissions(actor,deal,id,grant,provider)
+      const checked=await review(actor,deal,id,grant)
       if(checked)accepted.push(checked.invalidated)
       else denied++
       return checked
@@ -64,13 +71,14 @@ export async function prepareCupMaterials(product,active,originals,assets){
       assert.equal(accepted[0].aborted,false)
       // Separate, mismatched originals must be rejected before opening bytes.
       const other={...subject,clientId:randomUUID()}
-      for(const row of [{...use,subject:other},{...use,drawing:{...drawing,version:drawing.version+'-other'}}]){
+      for(const row of [{...use,subject:other},{...use,drawing:{...drawing,version:drawing.version+'-other'}},
+        {...use,materialReference:paper.materialReference+'-other'}]){
         assert.deepEqual(await inspect(scoped({catalog:store,async current(){return [row]}})),held)
       }
       stop.abort()
       assert.equal(accepted[0].aborted,true)
       assert.deepEqual(await inspect(scoped(source)),held)
-      assert.deepEqual([accepted.length,denied],[1,3])
+      assert.deepEqual([accepted.length,denied],[1,4])
     },
   }
 }

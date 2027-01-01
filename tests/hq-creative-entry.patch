@@ -7,7 +7,7 @@ diff --git a/src/app/(main)/deals/[id]/page.tsx b/src/app/(main)/deals/[id]/page
 +import { CreativeRecheck } from '@/components/growth/creative-recheck'
 +import { caseRecheck } from '@/lib/growth/creative-recheck'
 +import type { Review } from '@/lib/growth/review'
-+import { CampaignSummary } from '@/components/growth/campaign-summary'
++import { CampaignLedger } from '@/components/growth/campaign-summary'
 +import { campaignExercise, reviewExercise } from '../../../../../tests/hq-creative-source.mjs'
  import { CaseIntake } from '@/lib/growth/case-intake'
  import { approvedAmount, waitingLabel } from '@/lib/deals/case-workspace'
@@ -46,27 +46,11 @@ diff --git a/src/app/(main)/deals/[id]/page.tsx b/src/app/(main)/deals/[id]/page
 +  }
 
    // 認証と案件へのアクセスを確認してから、互いに依存しない読み込みを同時に開始する。
-@@ -92,5 +115,5 @@
-     { rows: documents, error: documentsError },
-     { rows: requests, error: rfqError },
--    inbound,
-+    inbound, campaign,
-   ] = await Promise.all([
-     listFactoryOrders(id), listFactoriesForRfq(), listOptionItems(), getConfirmationState(id), listPriceOffers(id), getFactoryExtras(id), listOrderAgreements(id), listIssuerChoices(), getDealIntake(id), getDealProduction(id), getDealShipment(id), listDealReceipts(id), getTalkContext(id),
-@@ -142,5 +165,6 @@
-       .select('id,status,rfq_factory_invitations(invitation_sent_at,responded_at,rfq_email_receipts(status))', { count: 'exact' })
-       .eq('deal_id', id).order('id').range(from, to).returns<RfqEvidence[]>()),
--    readPages((from,to)=>supabase.from('inbound_shipments').select('id,status',{count:'exact'})
--      .eq('deal_id',id).order('id').range(from,to)),
-+    readPages((from,to)=>supabase.from('inbound_shipments').select('id,status',{count:'exact'})
-+      .eq('deal_id',id).order('id').range(from,to)),
-+    deal.archived_at ? {state:'hidden' as const} : campaignExercise(id,actor),
-   ])
-@@ -226,5 +250,6 @@
+@@ -226,5 +249,6 @@
                <Link href={`/deals/${id}/production`}>工場条件・支払・製造開始を確認</Link>
                <Link href={`/deals/${id}/documents`}>帳票履歴を開く</Link>
 -            </nav>
 +            </nav>
-+            {campaign.state!=='hidden'&&<CampaignSummary key={id} initial={campaign} lookupAction={campaignAction}/>}
++            {!deal.archived_at&&<CampaignLedger key={id} lookupAction={campaignAction}/>}
            </details>
          </div>

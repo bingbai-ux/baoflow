@@ -218,11 +218,11 @@ try{
       // Only the disposable case page uses a fixture. Never mount this
       // transport on the ordinary business or purchase inspection.
       checks.push(['creative-entry','src/app/(main)/deals/[id]/page.tsx',
-        '239211d86c88036ef43351a4efc5034706a2d895','c4dcec0c99c4da24ae0b6052284e46cc03dc4df6'])
+        '239211d86c88036ef43351a4efc5034706a2d895','6a1462cdd419a67dfb7241c13548b85d610395ee'])
       checks.push(['creative-material','tests/fixtures/growth-creative-pg.ts',
-        'ec7e09bbc935355604e4b5133314927f83ec505a','86e4d5f2be336cd7d8c6d7af33102e34e2c1e796'])
+        'b309a8eb3afeb3b52855cc95be66cd8d872e95b0','6c20f1e584a0b0f31e8371fa62111f9095cfecf6'])
       checks.push(['creative-auth','tests/growth-postgres.integration.mjs',
-        'c14cea975523ba46b2a32c9e9229ac5e28b11e58','ea54960f49b19ff58b578d38edfa5c00e29bf3c0'])
+        '8ec7691fede2121574f32e023ccb165ba2c76c37','24638741aa5082dfa967e933c1635406c17034d2'])
       const verifier=git(['show',tree+':tests/hq-creative-screen.mjs'])
       for(const [name,path,,hash] of checks){
         if(name==='creative-auth'||name==='creative-entry')
