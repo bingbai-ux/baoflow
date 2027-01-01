@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { PurchaseStock } from '../src/lib/finance/purchase-stock'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase,
   readReplenishmentByPurchase } from '../src/lib/finance/delivery-balance'
@@ -342,6 +344,31 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
     assert.deepEqual(original,before)
     for(const table of ['inbound_shipments','inbound_shipment_items','fulfillment_inspections','inventory_transactions'])
       assert.equal(requests.filter(q=>q.table===table).length,2)
+    const consent=new AbortController()
+    const supply={from:received,records:{...owners,async permission(key:typeof purchase){
+      const part=await owners.permission(key)
+      return part && {...part,invalidated:consent.signal}
+    }}}
+    const render=async (viewer=actor,orderId=uuid(4),hook?:Hook)=>{
+      const {db}=local(indexed(),hook,viewer)
+      return renderToStaticMarkup(await PurchaseStock({db,dealId:ref.dealId,orderId,open:true,supply}))
+    }
+    const page=await render()
+    assert.match(page,/試算用データ　実棚 20個　実消費 8個.*確認期限 2027-01-10.*補充の目安 8個/)
+    assert.doesNotMatch(page,/00000000-|actorId|consentId|evidenceId/)
+    const hidden=/この発注に対応する在庫を確認できません/
+    const unauthorized=usageReads
+    assert.match(await render(uuid(92)),hidden)
+    assert.match(await render(actor,uuid(90)),hidden)
+    const conflict=local(indexed(),undefined,actor)
+    assert.match(renderToStaticMarkup(await PurchaseStock({db:conflict.db,dealId:ref.dealId,orderId:uuid(4),open:true,
+      supply,reader:{nowMs:Date.now,current:async()=>null}})),hidden)
+    assert.equal(conflict.requests.length,0)
+    assert.equal(usageReads,unauthorized)
+    assert.match(await render(actor,uuid(4),(name,n)=>{
+      if(name==='inventory_transactions' && n===2)consent.abort()
+    }),hidden)
+    assert.ok(consent.signal.aborted)
     const held={state:'held'}
     const reads=usageReads
     assert.deepEqual((await inspect(indexed(),undefined,uuid(92))).result,held)

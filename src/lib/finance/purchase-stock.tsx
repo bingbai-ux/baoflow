@@ -1,14 +1,17 @@
+import React from 'react'
 import Link from 'next/link'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { todayInJapan } from '../process/stages'
 import type { ReplenishmentReader } from './replenishment'
 import { readCurrentOrderSupply } from './delivery-balance'
+import { readPurchaseSupply, type PurchaseSupplyRecords } from './supply-records'
 import { readCurrentStorageEstimateByPurchase, readStorageBillByPurchase } from './storage-bill'
 
 // The previous calendar month is an issued company bill. This month's
 // carton-based reference is neither an invoice nor the cost of this PO.
-export async function PurchaseStock({db,dealId,orderId,open,reader}:{
+export async function PurchaseStock({db,dealId,orderId,open,reader,supply}:{
   db:SupabaseClient;dealId:string;orderId:string;open:boolean;reader?:ReplenishmentReader
+  supply?:Readonly<{from:string;records:PurchaseSupplyRecords}>
 }){
   if(!open)return <Link className="ux-text-action inline-flex min-h-11 items-center" prefetch={false}
     href={'/deals/'+dealId+'/production?order='+orderId+'&check=stock#company-stock'}>在庫・保管料を確認</Link>
@@ -16,11 +19,19 @@ export async function PurchaseStock({db,dealId,orderId,open,reader}:{
   const month=asOf.slice(0,7)
   const dayBefore=(date:string)=>new Date(Date.parse(date)-86400000).toISOString().slice(0,10)
   const previous=dayBefore(month+'-01').slice(0,7)
-  const [view,bill,estimate]=await Promise.all([
-    readCurrentOrderSupply(db,dealId,orderId,reader),
+  // Only the server chooses a source and period. An ambiguous request
+  // must never read the synthetic plan or fall back to a different PO.
+  const held={state:'held'} as const
+  const blocked=typeof window!=='undefined' || (reader!==undefined && supply!==undefined) ||
+    (reader!==undefined && (!reader || (reader.source!==undefined && reader.source!=='synthetic'))) ||
+    (supply!==undefined && (!supply?.from || !supply.records))
+  const [preview,bill,estimate]=blocked?[held,held,held] as const:await Promise.all([
+    supply?held:readCurrentOrderSupply(db,dealId,orderId,reader),
     readStorageBillByPurchase(db,dealId,orderId,previous),
     readCurrentStorageEstimateByPurchase(db,dealId,orderId,month),
   ])
+  // Finish the consent and stock recheck last, after both billing reads.
+  const view=!blocked && supply?await readPurchaseSupply(db,dealId,orderId,supply.from,supply.records):preview
   const yen=(n:number)=>n.toLocaleString('ja-JP')+'円'
   if(asOf!==todayInJapan())return <p role="alert">日付が変わりました。再度確認してください。</p>
   const stock=view.state==='read'?view.stock:null
