@@ -3,11 +3,14 @@ import { createHash } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { customerWorkspace } from '../portal/customer-workspace'
 import { artworkDigest, artworkFormat, artworkId, MAX_ARTWORK_BYTES, proofState, type Proof } from '../process/artwork'
-import { shippingOrders } from '../shipping/queue'
+import { shippingOrders, validPlanLink } from '../shipping/queue'
 import type { CupSubmissionKey } from './submission'
 
 // The caller pins the version they opened. Null means no prior proof was shown.
 export type CustomerProofKey=CupSubmissionKey & Readonly<{specRevision:string;proofId:string|null}>
+// /portal/shipments/[id] selects a purchase order, optionally one of its plans.
+type ShipmentPage=Readonly<{id:string;plan?:string|string[]}>
+type Target=CustomerProofKey|ShipmentPage
 type State='blocked'|'unavailable'|'missing'|'duplicate'|'stale'|'changed'|'scopeLost'|
   'initial'|'returned'|'review'|'approved'|'started'
 function guidance(state:State,next:'client'|'factory'|null=null){
@@ -55,20 +58,23 @@ function checkHistory(history:Proof['history']):'missing'|'duplicate'|'changed'|
   return null
 }
 
-async function viewer(db:SupabaseClient,{dealId,orderId}:CustomerProofKey){
+async function viewer(db:SupabaseClient,orderId:string,dealId?:string,plan?:string){
   const {data,error}=await db.auth.getUser()
   if(error||!id(data.user?.id))return null
   const {actorId,companyId,deals}=await customerWorkspace(db)
-  const matches=deals.filter(d=>d.id===dealId)
+  const href='/portal/shipments/'+orderId
+  const matches=deals.filter(d=>d.jobs?.some(job=>job.href.split('?')[0]===href))
   if(actorId!==data.user.id||!id(companyId)||matches.length!==1)return null
-  const tasks=matches[0].jobs?.filter(job=>job.href.split('?')[0]==='/portal/shipments/'+orderId)
-  return tasks?.length?{actorId,companyId,tasks}:null
+  const [deal]=matches
+  if(!id(deal.id)||(dealId!==undefined&&deal.id!==dealId))return null
+  const tasks=deal.jobs?.filter(job=>job.href.split('?')[0]===href)
+  if(!tasks?.length||(plan!==undefined&&!tasks.some(job=>job.href===href+'?plan='+plan)))return null
+  return {actorId,companyId,dealId:deal.id,tasks}
 }
 
 // Both projections run as the customer. No staff order, factory price, file
 // access, approval or privileged registration call is necessary here.
-async function read(db:SupabaseClient,key:CustomerProofKey){
-  const {dealId,orderId,variantId,specRevision}=key
+async function read(db:SupabaseClient,dealId:string,orderId:string,plan?:string,pinned?:CustomerProofKey){
   const [queue,proofs]=await Promise.all([
     db.rpc('phase1_shipping_queue',{p_actor:'client',p_order_id:orderId}),
     db.rpc('phase1_proofs',{p_deal_id:dealId,p_order_id:orderId})
@@ -76,17 +82,17 @@ async function read(db:SupabaseClient,key:CustomerProofKey){
   if(queue.error||proofs.error||!Array.isArray(queue.data)||!Array.isArray(proofs.data))throw Error()
   if(queue.data.length>1 || proofs.data.length>1)return 'duplicate'
   const order=shippingOrders('client',queue.data)?.[0]
-  if(!order || order.case_id!==dealId || order.id!==orderId)return 'blocked'
+  if(!order || order.case_id!==dealId || order.id!==orderId || !validPlanLink(plan,order.plans))return 'blocked'
   if(!proofs.data.length)return 'missing'
   const proof:Proof=structuredClone(proofs.data[0])
   if(!proof || proof.role!=='client' || proof.dealId!==dealId || proof.orderId!==orderId ||
-      proof.variantId!==variantId)return 'blocked'
+      !id(proof.variantId) || (pinned && proof.variantId!==pinned.variantId))return 'blocked'
   if(!id(proof.revision)||!text(proof.label)||!Array.isArray(proof.history)||typeof proof.started!=='boolean')return 'missing'
-  if(proof.revision!==specRevision)return 'stale'
+  if(pinned && proof.revision!==pinned.specRevision)return 'stale'
   if(proof.label!==order.item_name)return 'changed'
   if(!proof.started){
     const scope=await db.rpc('phase1_upload_scope',{p_deal_id:dealId,p_order_id:orderId,
-      p_variant_id:variantId,p_revision:specRevision})
+      p_variant_id:proof.variantId,p_revision:proof.revision})
     if(scope.error || typeof scope.data!=='boolean')throw Error()
     // Loss of scope is observable. The reason (withdrawal, reassignment,
     // version change or production) cannot be inferred from this boolean.
@@ -102,18 +108,27 @@ type Observation={
 
 // Keep file inspection between the two reads. The callback is private: neither
 // the viewer nor any original proof is exposed by the public projection.
-async function inspect(db:SupabaseClient,requested:CustomerProofKey,between?:(seen:Observation)=>void|Promise<void>){
+async function inspect(db:SupabaseClient,requested:Target,between?:(seen:Observation)=>void|Promise<void>){
   try{
-    const key={...requested}
-    if(![key.dealId,key.orderId,key.variantId,key.specRevision].every(id) ||
-      (key.proofId!==null&&!id(key.proofId)))return guidance('blocked')
-    const owner=await viewer(db,key)
+    const page='id' in requested
+    const pinned=page?undefined:{...requested}
+    const orderId=page?requested.id:requested.orderId
+    const plan=page?requested.plan:undefined
+    if(!id(orderId)||(plan!==undefined&&!id(plan)) ||
+      (page && Object.keys(requested).some(k=>k!=='id'&&k!=='plan')) ||
+      (pinned && (![pinned.dealId,pinned.variantId,pinned.specRevision].every(id) ||
+        (pinned.proofId!==null&&!id(pinned.proofId)))))return guidance('blocked')
+    const owner=await viewer(db,orderId,pinned?.dealId,plan)
     if(!owner)return guidance('blocked')
-    const first=await read(db,key)
+    const first=await read(db,owner.dealId,orderId,plan,pinned)
     if(typeof first==='string')return guidance(first)
+    // Reuse the first scoped observation. A later read must match the exact
+    // variant, specification and latest proof, never silently follow a newer one.
+    const key=pinned??{dealId:owner.dealId,orderId,variantId:first.proof.variantId,
+      specRevision:first.proof.revision,proofId:first.proof.history[0]?.id??null}
     if(between)await between({owner,record:first})
-    const current=await read(db,key)
-    const after=await viewer(db,key)
+    const current=await read(db,owner.dealId,orderId,plan,key)
+    const after=await viewer(db,orderId,owner.dealId,plan)
     if(!after || owner.actorId!==after.actorId || owner.companyId!==after.companyId)return guidance('blocked')
     if(typeof current==='string')return guidance(current==='blocked'?'blocked':current==='scopeLost'?'scopeLost':'changed')
     if(!same(first,current)||!same(owner.tasks,after.tasks))return guidance('changed')
@@ -161,14 +176,14 @@ async function compareFile(proof:Proof,{version,file}:Selection):Promise<Finding
 
 // Keep check on the server only, for this opening. Pass a fresh customer
 // connection and the currently displayed key when a file is selected.
-export async function openCustomerProofSelection(db:SupabaseClient,requested:CustomerProofKey){
+export async function openCustomerProofSelection(db:SupabaseClient,requested:Target){
   const key={...requested}
   let opened:Observation|undefined
   const result=await inspect(db,key,seen=>{opened=seen})
   const view=same(key,requested)?result:guidance('changed')
   if(view.state!=='initial' && view.state!=='returned')opened=undefined
   let latest=0
-  async function check(current:SupabaseClient,target:CustomerProofKey,selection:Selection){
+  async function check(current:SupabaseClient,target:Target,selection:Selection){
     const turn=++latest
     if(!same(key,target))opened=undefined
     if(!opened || !selection)return finding('held')

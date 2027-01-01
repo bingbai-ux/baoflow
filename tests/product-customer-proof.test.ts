@@ -27,7 +27,7 @@ function sample(){
 type Sample=ReturnType<typeof sample>
 // The #9 workspace, shipment parser and proof status logic run normally. Only
 // the signed-in connection is simulated. There is no staff or storage client.
-function source(data:Sample,change?:(name:string,read:number)=>void){
+function source(data:Sample,change?:(name:string,read:number)=>void,orders=[data.order]){
   const calls:string[]=[]
   function hit(name:string){
     calls.push(name)
@@ -50,7 +50,7 @@ function source(data:Sample,change?:(name:string,read:number)=>void){
         }
         case 'phase1_shipping_queue':
           assert.deepEqual(input,{p_actor:'client',p_order_id:orderId})
-          return {data:structuredClone([data.order]),error:null}
+          return {data:structuredClone(orders),error:null}
         case 'phase1_proofs':
           assert.deepEqual(input,{p_deal_id:dealId,p_order_id:orderId})
           return {data:data.rows,error:null}
@@ -173,6 +173,100 @@ function returned(){
   s.latest.digest=createHash('sha256').update(draft('two')).digest('hex')
   return s
 }
+
+test('顧客画面の発注番号だけで初回と差戻しを区別。事前の追加照会や原本の返却なし',async()=>{
+  for(const state of ['initial','returned'] as const){
+    const data=returned()
+    if(state==='initial'){data.proof.history=[];data.order.proof='upload'}
+    else data.latest.id=id(70)
+    const before=structuredClone(data)
+    const {db,calls}=source(data)
+    const target={id:orderId}
+    const {guidance,check}=await openCustomerProofSelection(db,target)
+    assert.deepEqual(guidance,{...answer(state,'client'),rights:'unknown'})
+    assert.deepEqual(calls,['who','phase1_customer_workspace','phase1_shipping_queue','phase1_proofs',
+      'phase1_upload_scope','phase1_shipping_queue','phase1_proofs','phase1_upload_scope','who','phase1_customer_workspace'])
+    assert.deepEqual(await check(db,target,choose()),selection(state==='initial'?'initial':'replacement'))
+    if(state==='returned')assert.deepEqual(await check(db,target,choose('V3','two')),selection('sameContent'))
+    assert.deepEqual(data,before)
+  }
+})
+
+test('案件番号との取り違え、版の混入、本人外、複数発注・複数校正、規格失効は操作不可',async()=>{
+  for(const target of [{id:dealId},{id:orderId,plan:''},{id:orderId,plan:[id(11)]},
+    {id:orderId,plan:id(11)},{id:orderId,...key}]){
+    const {db,calls}=source(returned())
+    const {guidance,check}=await openCustomerProofSelection(db,target)
+    assert.deepEqual(guidance,{...answer('blocked'),rights:'unknown'})
+    assert.deepEqual(await check(db,target,choose()),selection('held'))
+    assert.ok(!calls.includes('phase1_proofs'))
+  }
+  const cases:[string,(data:Sample,orders:ShippingOrder[])=>void][]=[
+    ['blocked',s=>s.actorId=id(81)],['blocked',s=>s.visible=false],['blocked',(s,orders)=>orders.pop()],
+    ['duplicate',(s,orders)=>orders.push(s.order)],['duplicate',s=>s.rows.push(s.proof)],
+    ['missing',s=>s.rows.pop()],['blocked',s=>s.proof.role='factory'],['blocked',s=>s.proof.variantId=''],
+    ['blocked',s=>s.proof.dealId=id(71)],['scopeLost',s=>s.scope=false],['unavailable',s=>s.failure='phase1_proofs'],
+  ]
+  for(const [state,change] of cases){
+    const data=returned(),orders=[data.order]
+    change(data,orders)
+    const {db}=source(data,undefined,orders)
+    const {guidance,check}=await openCustomerProofSelection(db,{id:orderId})
+    assert.deepEqual(guidance,{...answer(state),rights:'unknown'})
+    assert.deepEqual(await check(db,{id:orderId},choose()),selection('held'))
+  }
+})
+
+test('同一発注の配送便を照合。製造開始後は履歴の状態だけでファイルを確認しない',async()=>{
+  const data=sample()
+  data.proof.started=true
+  data.order.proof=null
+  const plan=id(61)
+  data.order.plans=[plan,id(62)].map(id=>({id,shipping_ref:'試験便',quantity:50,updated:'2026-12-31',
+    delivered:false,history:[],next:null,accepted:0,held:0,document:false}))
+  const {db,calls}=source(data)
+  for(const target of [{id:orderId,plan},{id:orderId}]){
+    const {guidance,check}=await openCustomerProofSelection(db,target)
+    assert.deepEqual(guidance,{...answer('started'),rights:'unknown'})
+    assert.deepEqual(await check(db,target,choose()),selection('held'))
+  }
+  assert.ok(!calls.includes('phase1_upload_scope'))
+  const other={...data.order,plans:data.order.plans.slice(1)}
+  const blocked=await openCustomerProofSelection(source(data,undefined,[other]).db,{id:orderId,plan})
+  assert.deepEqual(blocked.guidance,{...answer('blocked'),rights:'unknown'})
+})
+
+test('発注が同じでも読取中の版変更と、表示後の別人・別の最新版への切替を検知',async()=>{
+  const page={id:orderId}
+  for(const field of ['revision','latest']){
+    const data=returned()
+    const {db}=source(data,(name,n)=>{
+      if(name==='phase1_proofs'&&n===2){
+        if(field==='revision')data.proof.revision=id(76)
+        else data.latest.id=id(77)
+      }
+    })
+    const {guidance,check}=await openCustomerProofSelection(db,page)
+    assert.deepEqual(guidance,{...answer('changed'),rights:'unknown'})
+    assert.deepEqual(await check(db,page,choose()),selection('held'))
+  }
+  for(const change of ['actor','company','latest','page','started']){
+    const {db}=source(returned())
+    const {check}=await openCustomerProofSelection(db,page)
+    const current=change==='started'?sample():returned()
+    if(change==='actor')current.actorId=current.profileId=id(73)
+    if(change==='company')current.companyId=id(74)
+    if(change==='latest')current.latest.id=id(75)
+    if(change==='started'){current.proof.started=true;current.order.proof=null}
+    const choice=choose()
+    let reads=0
+    choice.file.arrayBuffer=async()=>{reads++;return new ArrayBuffer(0)}
+    const target=change==='page'?{id:id(78)}:page
+    assert.deepEqual(await check(source(current).db,target,choice),selection('held'))
+    assert.equal(reads,0)
+    assert.deepEqual(await check(db,page,choose()),selection('held'))
+  }
+})
 
 test('初稿の選択でファイルの形式だけを照合。図面・利用権・入稿・製造許可を推定しない',async()=>{
   const s=sample(),pin={...key,proofId:null}
