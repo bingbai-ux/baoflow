@@ -19,10 +19,12 @@ function sample(packing='20個箱入り'){
   const item={variant_id,...structuredClone(spec),quantities:[100,200,300]}
   const quantity={quantity:100,quantity_unit:'個'}
   const supply_terms={incoterm:'FCA',named_place:'合成工場の出荷口',valid_until:'2026-12-31'}
-  const line={...quantity,product_id,variant_id,spec_revision,moq:100,pcs_per_carton:20,supply_terms}
+  const line={...quantity,product_id,variant_id,spec_revision,moq:100,pcs_per_carton:20,
+    carton_w_cm:31.5,carton_d_cm:26,carton_h_cm:22.9,gross_weight_kg:1.38,supply_terms}
   const signed={...quantity,price_revision,quote_id}
   const shared={quote_id,variant_id,quantity:'100',quantity_unit:'個'}
-  const po={...structuredClone(spec),quantity:100,variant_id,agreement_revision:revision,pcs_per_carton:20,supply_terms:{...supply_terms}}
+  const po={...structuredClone(spec),quantity:100,variant_id,agreement_revision:revision,pcs_per_carton:20,
+    carton_width_cm:31.5,carton_depth_cm:26,carton_height_cm:22.9,gross_weight_kg:1.38,supply_terms:{...supply_terms}}
   const records={
     profiles:{id:actor,role:'sales'},
     deals:{id:deal_id,client_id,sales_user_id:actor,archived_at:null as string|null},
@@ -115,6 +117,49 @@ test('the page holds a selection or company changed during either read',async()=
       else selection[change]=id(20)
     })
     assert.deepEqual(await read(selection),held)
+  }
+})
+
+test('identical carton counts cannot hide swapped axes or a different gross weight',async()=>{
+  for(const patch of [
+    {carton_width_cm:26,carton_depth_cm:31.5},{carton_width_cm:31.4},{carton_depth_cm:26.1},
+    {carton_height_cm:23},{gross_weight_kg:1.3801},
+  ]){
+    const s=sample()
+    Object.assign(s.po,patch)
+    for(const pin of [key,page])assert.deepEqual(await source(s).read(pin),held)
+  }
+})
+
+test('both originals must contain positive numeric cm and kg, even when the same field is absent on both',async()=>{
+  for(const [reply,ordered] of [
+    ['carton_w_cm','carton_width_cm'],['carton_d_cm','carton_depth_cm'],
+    ['carton_h_cm','carton_height_cm'],['gross_weight_kg','gross_weight_kg'],
+  ] as const){
+    for(const value of [undefined,null,0,-1,NaN,Infinity,'1.38']){
+      const s=sample()
+      Object.assign(s.line,{[reply]:value})
+      assert.deepEqual(await source(s).read(page),held)
+      Object.assign(s.po,{[ordered]:value})
+      assert.deepEqual(await source(s).read(page),held)
+    }
+    const missing=sample()
+    Object.assign(missing.po,{[ordered]:undefined})
+    assert.deepEqual(await source(missing).read(page),held)
+  }
+})
+
+test('a carton may change between reads, even if both answers agree again',async()=>{
+  for(const pin of [key,page]){
+    const s=sample()
+    const {read}=source(s,(name,visit)=>{
+      if(name==='phase1_confirmation_state' && visit===2){
+        s.line.carton_h_cm=35
+        s.po.carton_height_cm=35
+      }
+    })
+    assert.deepEqual(await read(pin),held)
+    assert.deepEqual(await source(s).read(pin),match)
   }
 })
 

@@ -55,7 +55,9 @@ async function read(db:SupabaseClient,dealId:string){
       id,deal_id,status,source_quote_id,factory_id,quantity,variant_id:snapshot->>variant_id,
       spec_revision:snapshot->>spec_revision,agreement_revision:snapshot->>agreement_revision,
       specification:snapshot->specification,units:snapshot->quantity,quantity_unit:snapshot->>quantity_unit,
-      supply_terms:snapshot->supply_terms,pcs_per_carton:snapshot->pcs_per_carton`,exact)
+      supply_terms:snapshot->supply_terms,pcs_per_carton:snapshot->pcs_per_carton,
+      carton_width_cm:snapshot->carton_width_cm,carton_depth_cm:snapshot->carton_depth_cm,
+      carton_height_cm:snapshot->carton_height_cm,gross_weight_kg:snapshot->gross_weight_kg`,exact)
       .eq('deal_id',dealId).eq('status','ordered').limit(1)),
     db.rpc('phase1_confirmation_state',{p_deal_id:dealId})
   ])
@@ -92,6 +94,12 @@ function compare(key:PackingKey,{product,agreement,packet,quote:q,order,confirme
     !quoteContext({...q,factory_response:response},v).current ||
     spec?.schema_version!==1 || spec.template!=='cup' || !same(spec.extra,[]) || specIssues(spec).length ||
     !same(item.specification,spec) || !same(order.specification,spec))return held
+
+  // #9 freezes the supplier reply on the purchase order in cm and kg.
+  // Equal counts or volume alone cannot reconcile a different carton.
+  const measures=[line.carton_w_cm,line.carton_d_cm,line.carton_h_cm,line.gross_weight_kg]
+  if(!measures.every(n=>typeof n==='number' && Number.isFinite(n) && n>0) ||
+    !same(measures,[order.carton_width_cm,order.carton_depth_cm,order.carton_height_cm,order.gross_weight_kg]))return held
 
   // Only this exact form in the confirmed cup packing field is interpretable.
   // Do not search notes or substitute the PO's fallback for a missing reply.
