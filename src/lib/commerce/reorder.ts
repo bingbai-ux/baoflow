@@ -2,13 +2,13 @@ import type { LineSelection } from '../contracts/operations'
 import type { ClientScope } from '../contracts/work'
 import { cleanSpec } from '../process/package-spec'
 import { stableStamp, type Shop } from './checkout'
-import type { DraftBlock, DraftClient, DraftReceipt } from './draft'
+import { reviewFingerprint, type DraftBlock, type DraftClient, type DraftReceipt } from './draft'
 import { deliveryEstimate } from './forecast'
 import { recoverHistory, reviewHistory, type HistoryTransact, type ReorderRecovery } from './history'
 export type { ReorderRecovery } from './history'
 
 export type ReorderSnapshot = DraftBlock | {state:'checked'} |
-  ({shop:Shop;line:LineSelection} & ({state:'ready';agreementTag:string}|{state:'expired'}))
+  ({shop:Shop;line:LineSelection} & ({state:'ready';agreementTag:string;reviewVersion?:string}|{state:'expired'}))
 export interface ReorderPort extends DraftClient {
   readonly sourceId:string
   inspect(): Promise<ReorderSnapshot>
@@ -64,7 +64,7 @@ function publicShop(shop:Shop,line:LineSelection,expired:boolean):Shop|null {
 
 // Bind server-side to one authenticated owner and source, never to URL
 // parameters supplied with verify/accept. Reopening does not rebase approval.
-export function bindReorder(transact:HistoryTransact, owner:ClientScope, sourceId:string):ReorderPort {
+export function bindReorder(transact:HistoryTransact, owner:ClientScope, sourceId:string, deliveryStamp?:string):ReorderPort {
   const scope=fields(owner,'role','actorId','clientId')
   let origin:string|undefined
   let loading=false
@@ -104,6 +104,11 @@ export function bindReorder(transact:HistoryTransact, owner:ClientScope, sourceI
         if(current.state==='ready'){
           if(display.value?.state!=='ready') return denied()
           origin=display.origin
+          // Only the server-bound route spans requests. Its comparison includes
+          // the private target, signed terms and inspected delivery, none of
+          // which should be sent to or supplied by the browser.
+          if(deliveryStamp && origin)display.value.reviewVersion=await reviewFingerprint({
+            stamp:stableStamp([deliveryStamp,origin])})
           review=current
           return display.value
         }

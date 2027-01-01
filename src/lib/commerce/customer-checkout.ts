@@ -12,7 +12,7 @@ import { checkoutEntry } from './entry'
 import type { IssuedReceipt } from './history'
 import { validDeadline } from './period'
 
-type Session=Pick<Awaited<ReturnType<typeof createClient>>,'auth'|'rpc'>
+export type CheckoutSession=Pick<Awaited<ReturnType<typeof createClient>>,'auth'|'rpc'>
 type PickLine=Readonly<{item:number;quantity:number;planId:string|null}>
 // Supplied by the assigned reader, never by a customer upload. The portal
 // establishes visibility; it does not establish assignment or artwork rights.
@@ -22,7 +22,7 @@ export type CheckoutCase=DraftContext & Readonly<{
     designs:readonly DesignRef[]}>
 }>
 export interface CustomerCheckoutReader {
-  current(owner:ClientScope,dealId:string):Promise<CheckoutCase|null>
+  current(owner:ClientScope,dealId:string,visibleDeal?:CheckoutCase['deal']):Promise<CheckoutCase|null>
   now():number
 }
 type CheckoutTransaction=Omit<DraftTransaction,'current'|'save'> & {
@@ -47,7 +47,7 @@ function priced(shop:Shop,{netJpy,grossJpy}:{netJpy:number;grossJpy:number|null}
   return validTax(rate)&&grossJpy===netJpy+taxOnSubtotal(netJpy,rate)
 }
 
-async function visible(db:Session,dealId:string):Promise<ClientScope>{
+async function visible(db:CheckoutSession,dealId:string){
   requireCase(typeof window==='undefined'&&typeof dealId==='string'&&handoffId.test(dealId))
   const {data,error}=await db.auth.getUser()
   requireCase(!error&&data.user?.id)
@@ -55,7 +55,11 @@ async function visible(db:Session,dealId:string):Promise<ClientScope>{
   const cases=ws.deals.filter(d=>d.id===dealId)
   requireCase(ws.actorId===data.user.id&&ws.companyId&&handoffId.test(ws.companyId)&&cases.length===1&&
     cases[0].simple_status==='quoting'&&!cases[0].document&&!cases[0].jobs?.length)
-  return Object.freeze({role:'client',actorId:ws.actorId,clientId:ws.companyId})
+  // portal_my_deals only includes unarchived rows of the session company.
+  // Its projection does not expose the staff tables or the buyer assignment.
+  const owner:ClientScope=Object.freeze({role:'client',actorId:ws.actorId,clientId:ws.companyId})
+  const deal=Object.freeze({id:cases[0].id,client_id:ws.companyId,simple_status:cases[0].simple_status,archived_at:null})
+  return {owner,deal}
 }
 
 function assignedRecord(ctx:CheckoutCase|null,owner:ClientScope,dealId:string):asserts ctx is CheckoutCase{
@@ -85,7 +89,7 @@ function approved(ctx:CheckoutCase,nowMs:number){
 
 // One server session per displayed checkout. No catalog, private confirmation
 // data or role comes from the browser. No call submits an order or payment.
-export function bindCustomerCheckout(client:()=>Session,dealId:string,reader:CustomerCheckoutReader|null,
+export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,reader:CustomerCheckoutReader|null,
   issuer?:CheckoutIssuer|null){
   let owner:ClientScope|undefined,stamp:string|undefined,clock=-Infinity
   let prepared:{lines:CheckoutIntent['lines'];confirmation:Confirmation}|undefined
@@ -94,8 +98,8 @@ export function bindCustomerCheckout(client:()=>Session,dealId:string,reader:Cus
   const paired=()=>issuer?.source==='record'&&issuer.issueWithDraft===true&&typeof transact==='function'&&issuer.transact===transact
   async function identify(){
     const current=await visible(client(),dealId)
-    requireCase(!owner||sameBuyer(owner,current))
-    owner=current
+    requireCase(!owner||sameBuyer(owner,current.owner))
+    owner=current.owner
     return current
   }
   function time(now:number){
@@ -103,9 +107,9 @@ export function bindCustomerCheckout(client:()=>Session,dealId:string,reader:Cus
     return clock=now
   }
   async function read(){
-    const who=await identify()
+    const {owner:who,deal}=await identify()
     if(!reader)return null
-    const ctx=await reader.current(who,dealId)
+    const ctx=await reader.current(who,dealId,deal)
     assignedRecord(ctx,who,dealId)
     await identify()
     return approved(ctx,time(reader.now()))
@@ -115,7 +119,7 @@ export function bindCustomerCheckout(client:()=>Session,dealId:string,reader:Cus
   // ordinary checkout source and target are the same case, never a reorder.
   function receiver(writing:boolean){
     return draftReceiver(async run=>{
-      const who=await identify()
+      const {owner:who}=await identify()
       requireCase(paired()&&issuer)
       return issuer.transact(who,dealId,async tx=>{
         const current=async()=>{
