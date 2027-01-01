@@ -2,7 +2,7 @@ import { canonicalId } from './lead'
 import { stableRecord } from './archive'
 import { commissionPreview, type LinkedDeal, type Term } from '../leads/lead'
 import { requireAgreement, type ApprovedOrder, type OrderRef } from '../contracts/operations'
-import type { LeadRef, PartnerScope } from '../contracts/work'
+import type { LeadRef, PartnerScope, StaffScope } from '../contracts/work'
 
 type Allocation = Readonly<{
   partnerId:string; actorId:string; contractId:string; active:boolean
@@ -21,8 +21,17 @@ type Attribution = Pick<LinkedDeal,'deal_id'|'term_revision'|'agreed'|'archived'
 type VerifiedShare = Readonly<Pick<Allocation,'partnerId'|'actorId'|'contractId'|'eligibleJpy'> &
   {term:Readonly<Term>; confirmationId:string}>
 export type ReferralReview = Readonly<{evidenceId:string; lead:LeadRef; ref:OrderRef} &
-  ({kind:'none'}|{kind:'allocated'; wonOn:string; first:boolean; returnedNetJpy:number; freightNetJpy:number
+  ({kind:'none'}|{kind:'allocated'; reviewerId?:string; wonOn:string; first:boolean; returnedNetJpy:number; freightNetJpy:number
     entries:readonly VerifiedShare[]})>
+
+// Synthetic server adapter only. #9 records the originators, not an
+// independent approval or its assignment. No production source is wired.
+type Reviewers=Readonly<{
+  assigned:()=>Readonly<Pick<ReferralReview,'evidenceId'|'ref'|'lead'> & {
+    reviewerId:string; confirmationId:string; termRevision:number; active:boolean
+  }>|null
+  current:()=>StaffScope|null
+}>
 
 // A server-side reader attached to the result, never a field accepted from a
 // client. Capture the original once, and read the current approval separately
@@ -31,10 +40,29 @@ export class ReferralAuthority {
   readonly #original:string
   readonly #current:()=>ReferralReview|null
   #retired=false
-  constructor(original:ReferralReview,current:()=>ReferralReview|null){
+  #unassigned=false
+  readonly #reviewers?:Reviewers
+  constructor(original:ReferralReview,current:()=>ReferralReview|null,reviewers?:Reviewers){
     this.#original=stableRecord(original)
     this.#current=current
+    if(reviewers)this.#reviewers={assigned:reviewers.assigned,current:reviewers.current}
     Object.freeze(this)
+  }
+  // An assignment change prevents disclosure under this approval, without
+  // rewriting the historical outcome or granting a role to any participant.
+  assignedReviewer(review:ReferralReview|undefined){
+    if(this.#unassigned||this.#retired||!this.#reviewers||review?.kind!=='allocated'||
+      !review.reviewerId||!canonicalId(review.reviewerId)||stableRecord(review)!==this.#original||
+      review.entries.length!==1)return false
+    const assignment=this.#reviewers.assigned()
+    const staff=this.#reviewers.current()
+    const [entry]=review.entries
+    if(assignment?.active!==true||assignment.reviewerId!==review.reviewerId||
+      assignment.evidenceId!==review.evidenceId||assignment.confirmationId!==entry.confirmationId||
+      assignment.termRevision!==entry.term.revision||stableRecord(assignment.ref)!==stableRecord(review.ref)||
+      stableRecord(assignment.lead)!==stableRecord(review.lead)||staff?.role!=='admin'||staff.actorId!==review.reviewerId)
+      this.#unassigned=true
+    return !this.#unassigned
   }
   confirms(review:ReferralReview|undefined){
     if(this.#retired)return false

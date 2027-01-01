@@ -181,6 +181,25 @@ export function archiveFor(db:ExerciseDB):GrowthArchive {
       if(b.crmTarget)throw Error('営業の許諾照合が必要です')
       return readLocked(b,check)
     },
+    async reserved(e){
+      // Same sealed reservation as reserve(), no lock, charge or draft read.
+      const j=e.job
+      if(e.prior!==null||!e.crmTarget||e.assignment!=='sales'||j.kind!=='draft'||
+        e.policy.disabled!==false||e.reviewerId===j.owner_id)return false
+      const {rows}=await db.query(`select 1 from test_growth.drafts d
+        join bao_jobs.work j on d.job=j.id and j.request_id=d.request and j.attempts=d.attempt
+        join test_growth.limits p on not p.stopped and p.policy=$8
+        where d.request=$1 and d.attempt=$2 and d.binding=$3 and d.client=$4 and d.contact=$5
+          and d.assignment=$6 and d.units=$7 and d.previous is null and d.state='reserved'
+          and d.draft_hash=$9 and d.source_hash=$10 and d.draft is null and d.assessment is null
+          and j.owner_id=$11 and j.source_id=$12 and j.revision=$13 and j.kind='draft'
+          and j.status='running' and j.lease_until>clock_timestamp() and j.result_id is null
+          and current_setting('transaction_isolation')='read committed'
+          and not exists(select 1 from test_growth.withdrawals where request=d.request)`,
+        [j.request_id,e.attempt,key(e),e.clientId,e.contactTag,e.assignment,e.policy.unitsPerCall,
+          e.policy,recorded(e,e.policy.unitsPerCall,null),digest(e.stamp),j.owner_id,j.source_id,j.revision])
+      return rows.length===1
+    },
     reserve:e=>db.transaction(async tx=>{
       await lock(tx,e)
       const j=e.job

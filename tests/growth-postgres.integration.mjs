@@ -498,9 +498,9 @@ async function stoppedBeforeAcknowledgement(project){
 // Exercise the real COMMIT first. Advance only the caller's elapsed time
 // before returning the transaction result. No sleep, SQL clock changes or
 // fabricated driver error. A rolled-back verdict must not trigger a delay.
-async function lateDesk(left,crm,writer,sample,otherReceipt){
+async function lateDesk(left,crm,writer,sample,onOtherBackend){
   let elapsed=0
-  const pending=[]
+  const pending=[],seen=[]
   const now=performance.now.bind(performance)
   const timer=mock.method(performance,'now',()=>now()+elapsed)
   const delayed={...left,async transaction(run){
@@ -521,12 +521,14 @@ async function lateDesk(left,crm,writer,sample,otherReceipt){
     return result
   }}
   try{
-    await assignedDesk(delayed,crm,writer,sample,{async late(stage,expected){
-      step='CRM desk second backend after late '+stage+' acknowledgement'
-      assert.deepEqual(pending,[stage])
+    await assignedDesk(delayed,crm,writer,sample,{async late(stage,check){
+      step='CRM desk second backend at '+stage
+      assert.deepEqual(pending,stage==='reserved'?[]:[stage])
       pending.length=0
-      assert.deepEqual(await otherReceipt(),expected)
+      await onOtherBackend(check)
+      seen.push(stage)
     }})
+    assert.deepEqual(seen,['reserved','draft','review','handoff'])
     assert.deepEqual(pending,[])
     assert.equal(elapsed,3*(pilot.timeoutMs+1))
   }finally{timer.mock.restore()}
@@ -559,10 +561,10 @@ async function assignedDesk(left,crm,writer,sample,{interrupt,late}={}){
       tx?{requestId:request,revoked:new AbortController().signal}:request,
   }
   const readers=new Set()
-  const login=scope=>async()=>({actor:scope.actorId,db:{async rpc(name,args){
+  const login=(scope,commands=writer)=>async()=>({actor:scope.actorId,db:{async rpc(name,args){
     assert.equal(name,'phase1_lead_growth')
     assert.deepEqual(args,{p_lead_id:lead.leadId,p_client_id:lead.clientId,p_contact_id:lead.contactId})
-    const data=await writer.growth(scope,lead)
+    const data=await commands.growth(scope,lead)
     assert.equal(data,'allowed')
     readers.add(scope.actorId)
     return {data,error:null}
@@ -605,7 +607,36 @@ async function assignedDesk(left,crm,writer,sample,{interrupt,late}={}){
     assert.equal(calls,before+1)
     return
   }
+  async function checkTask(stage,expected,state,next,action){
+    step='CRM desk next action at '+stage
+    const result={...restricted,state,next,action}
+    assert.deepEqual(await inbox.draftTask(dealId),result)
+    assert.deepEqual(await receipt(left),expected)
+    if(late)await late(stage,async other=>{
+      const {source}=isolatedJob(other,assigned,model,pilot,'sales')
+      const observed={event,target,archive:source.archive,current:source.current,ownerDb:other,
+        authorizationStamp:writer.authorizationStamp}
+      const reader=createCaseInbox({...services,
+        resolve:async(key,actor)=>actor===sales.actorId&&key===request?observed:null,
+        ownerDb:async actor=>actor===sales.actorId?other:null,
+      },login(sales,crm))
+      assert.deepEqual(await receipt(other),expected)
+      assert.deepEqual(await reader.draftTask(dealId),result)
+      assert.deepEqual(await receipt(other),expected)
+    })
+  }
+  // The reservation is committed, but the synthetic planner has not run.
+  // Observe it outside any transaction and outside the model's time limit.
+  const reserve=archive.reserve
+  archive.reserve=async entry=>{
+    await reserve(entry)
+    assert.equal(calls,before)
+    await checkTask('reserved',{draft:null,assessment:null,original:null,held:false,handed:null,
+      status:'running',result:null,attempts:1,units:pilot.unitsPerCall},'reserved','sales','draftTask')
+    step='CRM desk completes the same reservation'
+  }
   step='CRM desk prepares the existing claim once'
+  assert.deepEqual(await inbox.draftTask(dealId),{...hold('verification'),action:null})
   assert.deepEqual(await worker.prepareAssigned(request),acknowledgement)
   if(!late)assert.deepEqual(await worker.prepareAssigned(request),hold('existing'))
   assert.equal(calls,before+1)
@@ -614,7 +645,7 @@ async function assignedDesk(left,crm,writer,sample,{interrupt,late}={}){
   assert.ok(draft.text&&draft.requestId===request&&draft.writerId===sales.actorId)
   assert.deepEqual(initial,{draft,assessment:null,original:null,held:false,handed:null,
     status:'done',result:request,attempts:1,units:2})
-  if(late)await late('draft',initial)
+  await checkTask('draft',initial,'review','reviewer','openReview')
   function version(view,state,next){
     const {draftVersion,revision}=view
     assert.match(draftVersion,/^[a-f0-9]{64}$/)
@@ -654,10 +685,8 @@ async function assignedDesk(left,crm,writer,sample,{interrupt,late}={}){
   assert.ok(Number.isSafeInteger(draft.at)&&Number.isSafeInteger(approved.original?.at)&&draft.at<=approved.original.at)
   assert.deepEqual(approved.original,{...accepted,requestId:request,reviewerId:reviewer.actorId,at:approved.original.at})
   assert.deepEqual(approved,{...initial,assessment:approved.original,original:approved.original})
-  if(late){
-    await late('review',approved)
-    assert.deepEqual(await inbox.status(dealId),{...restricted,state:'ready',next:'sales'})
-  }
+  await checkTask('review',approved,'ready','sales','open')
+  if(late)assert.deepEqual(await inbox.status(dealId),{...restricted,state:'ready',next:'sales'})
   step='CRM desk sales handoff with the reviewed version'
   const ready=version(await inbox.open(dealId),'ready','sales')
   assert.notEqual(ready.draftVersion,mark.draftVersion)
@@ -667,7 +696,7 @@ async function assignedDesk(left,crm,writer,sample,{interrupt,late}={}){
   const done=await receipt(left)
   assert.ok(done.handed)
   assert.deepEqual(done,{...approved,handed:done.handed})
-  if(late)await late('handoff',done)
+  await checkTask('handoff',done,'handed',null,null)
   step='CRM desk reopens without disclosing text or repeating the handoff'
   const reopened=createCaseInbox(services,seller)
   const handed={...restricted,state:'handed',next:null}
@@ -824,10 +853,15 @@ async function crmWithdrawal(project,scenario='handoff'){
     if(scenario==='desk'||scenario==='lateDesk'){
       step='CRM desk reads the existing job and case'
       if(scenario==='lateDesk'){
-        await lateDesk(left,crm,writer,sample,async()=>{
-          // Only the existing private fixture session can inspect the archive.
+        await lateDesk(left,crm,writer,sample,async check=>{
+          // Exchange only the fixture sessions' existing duties after COMMIT.
+          // #9 still reads as authenticated sales, never as the archive role.
+          await first.sql(actor)
           await second.sql('reset role')
-          try{return await receipt(right)}finally{await second.sql(actor)}
+          try{await check(right)}finally{
+            await first.sql('reset role')
+            await second.sql(actor)
+          }
         })
       }else await assignedDesk(left,crm,writer,sample)
       assert.equal(await first.sql('select count(*) from bao_jobs.work'),'1')
@@ -994,4 +1028,4 @@ console.log('PASS CRM first draft / same lead and revision enqueued on a second 
 await isolated(project=>crmWithdrawal(project,'desk'))
 console.log('PASS CRM desk: 2 backends, synthetic assignment and identity, authenticated CRM reads, one claim, one generation, 2 units. Revoked assignment rolled back. Independent review, internal handoff and text-free reopen verified. Sandbox removed.')
 await isolated(project=>crmWithdrawal(project,'lateDesk'))
-console.log('PASS CRM desk: 3 real commits followed by synthetic late acknowledgements. No success or content in replies. Same receipt on 2 backends, one generation, one verdict, one handoff, 2 units. Sandbox removed.')
+console.log('PASS CRM desk: 3 real commits followed by synthetic late acknowledgements. No success or content in replies. Same receipt and next task on 2 backends from reservation through handoff, one generation, one verdict, 2 units. Sandbox removed.')

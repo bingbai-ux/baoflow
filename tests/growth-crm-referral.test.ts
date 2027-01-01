@@ -56,14 +56,33 @@ test('G03 | #9の案件だけで参照版と保留根拠を確認。紹介・代
     }
     const held=(comparison:string)=>({status:'hold',terms:comparison,canContact:false,canOrder:false,canPay:false})
 
-    function assignment(review:Awaited<ReturnType<typeof reviewFor>>){
+    type Review=Awaited<ReturnType<typeof reviewFor>>
+    type Reviewers=NonNullable<ConstructorParameters<typeof ReferralAuthority>[2]>
+    // Synthetic staff assignment, separate from #9's creators and the
+    // approval itself. No reviewer directory exists in the CRM fixture.
+    function independent(review:Review,reviewerId=reviewer.actorId){
+      const signed=structuredClone({...review,reviewerId})
+      const {lead,ref,evidenceId,entries:[entry]}=signed
+      const records:{decision:ReferralReview|null;assignment:ReturnType<Reviewers['assigned']>;
+        staff:ReturnType<Reviewers['current']>}={
+        decision:structuredClone(signed),
+        assignment:structuredClone({reviewerId,evidenceId,lead,ref,termRevision:entry.term.revision,
+          confirmationId:entry.confirmationId,active:true}),
+        staff:{role:'admin',actorId:reviewerId},
+      }
+      const authority=new ReferralAuthority(signed,()=>records.decision,{
+        assigned:()=>records.assignment,current:()=>records.staff,
+      })
+      return {records,proof:{referralReview:signed,referralAuthority:authority}}
+    }
+    function assignment(review:Review,proof=independent(review).proof){
       const {ref,lead,wonOn}=review
       const row=facts.allocations[0]
       const term={...row.term,starts_on:'2020-01-01',ends_on:'2099-12-31',created_at:review.entries[0].term.created_at}
       const outcome:Outcome={...facts,ref,lead,wonOn,order:{...facts.order,...ref},
         link:{...facts.link,lead_id:lead.leadId,lead_version:lead.version,client_id:lead.clientId,
           deal_id:ref.dealId,agreement_id:ref.agreementId,seq:ref.seq},
-        allocations:[{...row,term}],...referralRecord(review)}
+        allocations:[{...row,term}],...proof}
       const recipient={role:'partner' as const,actorId:row.actorId,partnerId:row.partnerId,contractId:row.contractId}
       return {recipient,facts:outcome}
     }
@@ -100,7 +119,7 @@ test('G03 | #9の案件だけで参照版と保留根拠を確認。紹介・代
       const changed={actorId:id(920),confirmationId:id(921)}
       const replacement={recipient:{...original.recipient,actorId:changed.actorId},
         facts:{...original.facts,allocations:[{...original.facts.allocations[0],...changed}],
-          ...referralRecord({...review,evidenceId:id(922),entries:[{...review.entries[0],...changed}]})}}
+          ...independent({...review,evidenceId:id(922),entries:[{...review.entries[0],...changed}]}).proof}}
       let live=original,reads=0
       const reader:Parameters<typeof readCrmAllocation>[0]={async query<T>(sql:string,args:(string|number)[]){
         const result=await db.query<T>(sql,args)
@@ -114,17 +133,126 @@ test('G03 | #9の案件だけで参照版と保留根拠を確認。紹介・代
     })
     await check('配分先の再読で独立審査を撤回。元に戻しても同じ審査の再表示を拒否','referral',async c=>{
       const review=await assigned(c)
-      const original=assignment(review)
-      let approved:ReferralReview|null=review,reads=0
-      const authority=new ReferralAuthority(review,()=>approved)
-      const live={...original,facts:{...original.facts,referralAuthority:authority}}
+      const {proof,records}=independent(review)
+      const live=assignment(review,proof)
+      let reads=0
       assert.equal(await readCrmAllocation(db,sales,c.dealId,()=>{
-        if(++reads===2)approved=null
+        if(++reads===2)records.decision=null
         return live
       }),null)
       assert.equal(reads,2)
-      approved=review
+      records.decision=proof.referralReview
       assert.equal(await readCrmAllocation(db,sales,c.dealId,()=>live),null)
+    })
+    await check('営業・受取人の自己審査、独立原本なしでは版を返さず、条件比較は維持','agency',async c=>{
+      const review=await assigned(c)
+      const read=(source:ReturnType<typeof assignment>)=>readCrmAllocation(db,sales,c.dealId,()=>source)
+      assert.deepEqual(await read(assignment(review)),restricted)
+      for(const id of [sales.actorId,review.entries[0].actorId]){
+        assert.equal(await read(assignment(review,independent(review,id).proof)),null)
+      }
+      for(const bare of [review,{...review,reviewerId:reviewer.actorId}]){
+        const input=assignment(review)
+        const proof=referralRecord(bare)
+        assert.equal(await read({...input,facts:{...input.facts,...proof}}),null)
+        assert.deepEqual(await compareCrmReferral(db,sales,c.dealId,proof),held('matched'))
+      }
+    })
+    await check('審査記録側に管理者とあっても、台帳に存在しない人と権限を失った人では配分版を開かない','agency',async c=>{
+      const review=await assigned(c)
+      const original=assignment(review)
+      const missing=assignment(review,independent(review,id(975)).proof)
+      assert.equal(await readCrmAllocation(db,sales,c.dealId,()=>missing),null)
+      assert.deepEqual(await readCrmAllocation(db,sales,c.dealId,()=>original),restricted)
+      let reads=0
+      const directory:Parameters<typeof readCrmAllocation>[0]={async query<T>(sql:string,args:(string|number)[]){
+        const result=await db.query<T>(sql,args)
+        if(++reads===1){
+          await db.exec('reset role')
+          try{
+            const lost=await db.query("update profiles set role='sales' where id=$1 returning id",[reviewer.actorId])
+            assert.deepEqual(lost.rows,[{id:reviewer.actorId}])
+          }finally{await db.exec('set role authenticated')}
+        }
+        return result
+      }}
+      assert.equal(await readCrmAllocation(directory,sales,c.dealId,()=>original),null)
+      assert.equal(reads,2)
+      assert.deepEqual(await compareCrmReferral(db,sales,c.dealId,original.facts),held('matched'))
+    })
+    for(const action of ['terms','candidate']){
+      await check(action+' | 別の担当が登録した条件・候補でもその登録者は審査できない','agency',async c=>{
+        // Exercise #9's existing commands as the other synthetic staff member.
+        const asAuthor=async(run:()=>Promise<unknown>)=>{
+          await db.query("select set_config('test.actor',$1,true)",[reviewer.actorId])
+          try{await run()}finally{await db.query("select set_config('test.actor',$1,true)",[sales.actorId])}
+        }
+        if(action==='terms')await asAuthor(()=>c.terms())
+        else await c.terms()
+        if(action==='candidate')await asAuthor(()=>c.assign('1'))
+        else await c.assign('1')
+        await c.agreement()
+        const review=await reviewFor(c),input=assignment(review)
+        assert.deepEqual(await compareCrmReferral(db,sales,c.dealId,input.facts),held('matched'))
+        assert.equal(await readCrmAllocation(db,sales,c.dealId,()=>input),null)
+      })
+    }
+    await check('独立審査の証跡・対象・担当が別、割当なし、権限変更・失効では版を保留','referral',async c=>{
+      const review=await assigned(c)
+      const read=(source:ReturnType<typeof assignment>)=>readCrmAllocation(db,sales,c.dealId,()=>source)
+      for(const changed of [{evidenceId:id(970)},{confirmationId:id(971)},{termRevision:2},
+        {reviewerId:id(972)},{lead:{...review.lead,version:review.lead.version+1}},
+        {ref:{...review.ref,seq:2}},{active:false}]){
+        const {proof,records}=independent(review)
+        records.assignment={...records.assignment!,...changed}
+        assert.equal(await read(assignment(review,proof)),null)
+      }
+      for(const field of ['assignment','staff'] as const){
+        const {proof,records}=independent(review)
+        records[field]=null
+        assert.equal(await read(assignment(review,proof)),null)
+      }
+      const {proof,records}=independent(review)
+      records.staff={...reviewer,role:'sales'}
+      assert.equal(await read(assignment(review,proof)),null)
+    })
+    await check('配分先の再読中の取消・別人交代・証跡差替え。古い審査は再使用しない','agency',async c=>{
+      const review=await assigned(c)
+      for(const change of ['inactive','officer','newAssignment','approval'] as const){
+        const {proof,records}=independent(review)
+        const before=structuredClone(records)
+        const input=assignment(review,proof)
+        let reads=0
+        assert.equal(await readCrmAllocation(db,sales,c.dealId,()=>{
+          if(++reads===2){
+            if(change==='inactive')records.assignment={...records.assignment!,active:false}
+            if(change==='officer')records.staff={...reviewer,actorId:id(973)}
+            if(change==='newAssignment')records.assignment={...records.assignment!,reviewerId:id(974)}
+            if(change==='approval')records.decision={...proof.referralReview,reviewerId:id(975)}
+          }
+          return input
+        }),null)
+        assert.equal(reads,2)
+        Object.assign(records,before)
+        assert.equal(await readCrmAllocation(db,sales,c.dealId,()=>input),null)
+      }
+    })
+    await check('最終の審査原本を照合する間に割当が失効。版を返さない','agency',async c=>{
+      const review=await assigned(c)
+      const {proof,records}=independent(review)
+      const input=assignment(review,proof)
+      let reads=0,revoked=false
+      const decision=records.decision
+      Object.defineProperty(records,'decision',{get(){
+        if(reads===2){
+          records.assignment={...records.assignment!,active:false}
+          revoked=true
+        }
+        return decision
+      }})
+      const view=await readCrmAllocation(db,sales,c.dealId,()=>{reads++;return input})
+      assert.equal(revoked,true)
+      assert.equal(view,null)
     })
     await check('営業本人と許諾を照合してから配分原本を読む。取得不能と欠測を区別する','referral',async c=>{
       const original=assignment(await assigned(c))

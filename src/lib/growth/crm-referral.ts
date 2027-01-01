@@ -14,6 +14,7 @@ type Row={
   latest:number; retired:boolean; selected:number|null; coverage:Term['coverage']|null
   lastAction:'candidate'|'cancel_candidate'|null; lastRevision:number|null
   check:LinkedDeal['referral_check']; agreed:boolean; missing:boolean; basis:boolean|null
+  termAuthor?:string; candidateAuthor?:string
   attribution?:{leadId:string;clientId:string;contactId:string;agreementId:string;seq:number
     wonOn:string;term:Term|null;latestHash:string|null}
 }
@@ -22,15 +23,18 @@ type Row={
 // #9's decision for this case, including its same-day first-order check.
 // Cancelling a candidate clears term_revision. Only the last event on THIS
 // deal distinguishes cancellation from never having assigned a revision.
-const query=(compare:boolean)=>`
+const query=(compare:boolean,allocation:boolean,checkReviewer:boolean)=>`
   select l.source,l.version,l.last_term as latest,l.retired,c.term_revision as selected,
          c.referral_check as "check",c.agreed,c.missing_evidence as missing,t.coverage,
          x.action as "lastAction",x.term_revision as "lastRevision",
          (t.tax_basis='excluding' and t.freight_basis='excluding') as basis,
+         ${checkReviewer?`exists(select 1 from public.profiles approver
+           where approver.id=$3 and approver.role='admin') as "reviewerActive",`:''}
          public.phase1_lead_growth(l.id,l.client_id,d.contact_id) as permission,
          (ev.data->>'revision')::integer as "evidenceVersion",
          jsonb_build_array(o.request_id,b.request_id,d.client_id,d.contact_id,x.request_id,
            ev.data#>>'{history,0,at}',a.id,a.seq,a.agreed_at)::text as marker
+         ${allocation?',t.created_by as "termAuthor",x.actor_id as "candidateAuthor"':''}
          ${compare?`,jsonb_build_object(
            'leadId',l.id,'clientId',d.client_id,'contactId',d.contact_id,
            'agreementId',a.id,'seq',a.seq,'wonOn',(a.agreed_at at time zone 'Asia/Tokyo')::date,
@@ -43,7 +47,7 @@ const query=(compare:boolean)=>`
     cross join lateral public.phase1_lead_evidence(l.id,l.client_id,null,null) ev(data)
     left join public.order_agreements a on a.deal_id=d.id and a.status='agreed' and not c.missing_evidence
     left join lateral (
-      select action,term_revision,request_id from public.sales_lead_events
+      select action,term_revision,request_id${allocation?',actor_id':''} from public.sales_lead_events
        where lead_id=l.id and deal_id=d.id and action in ('candidate','cancel_candidate')
        order by version desc limit 1
     ) x on true
@@ -84,11 +88,15 @@ async function readSource(db:Reader,actor:StaffScope,dealId:string,source?:Proof
     throw new CrmReadError('mismatch')
   const pin=(proof?:Proof|null)=>({proof,authority:proof?.referralAuthority,review:proof?.referralReview})
   const supplied=pin(typeof source==='function'?null:source)
-  const sql=query(typeof source==='function'||
-    (supplied.authority instanceof ReferralAuthority&&supplied.review?.kind==='allocated'))
-  async function read(){
+  const allocation=typeof source==='function'
+  const compare=allocation||(supplied.authority instanceof ReferralAuthority&&supplied.review?.kind==='allocated')
+  async function read(reviewerId?:string){
+    const sql=query(compare,allocation,!!reviewerId)
     let result
-    try{result=await db.query<Row>(sql,[dealId,actorId])}catch{throw new CrmReadError('unavailable')}
+    try{
+      result=await db.query<Row & {reviewerActive?:boolean}>(sql,
+        reviewerId?[dealId,actorId,reviewerId]:[dealId,actorId])
+    }catch{throw new CrmReadError('unavailable')}
     const r=result.rows[0]
     if(result.rows.length!==1||!r?.marker||actor.role!==role||actor.actorId!==actorId)
       throw new CrmReadError('mismatch')
@@ -119,9 +127,13 @@ async function readSource(db:Reader,actor:StaffScope,dealId:string,source?:Proof
     catch{throw new CrmReadError('unavailable')}
   }
   const initial=confirmed()
-  const current=await read()
+  // Only query the selected reviewer on the owner's connection after the
+  // independent evidence passed. Never take the directory role from that evidence.
+  const reviewerId=allocation&&initial&&review?.kind==='allocated'?review.reviewerId:undefined
+  const {reviewerActive,...current}=await read(reviewerId)
   if(before!==stableRecord(current))throw new CrmReadError('mismatch')
-  return {current,review:initial&&confirmed()?structuredClone(review):null}
+  const eligible=!allocation||(!!reviewerId&&reviewerActive===true)
+  return {current,review:initial&&eligible&&confirmed()?structuredClone(review):null}
 }
 
 // A sales-only pointer. Even #9's verify (or no candidate) does not supply
@@ -177,13 +189,23 @@ export async function readCrmAllocation(db:Reader,actor:StaffScope,dealId:string
   const {current,review}=await readSource(db,actor,dealId,()=>{
     const input=load()
     if(!input?.facts||input.recipient?.role!=='partner')return null
+    const {referralReview:review,referralAuthority:authority}=input.facts
+    if(!(authority instanceof ReferralAuthority)||review?.kind!=='allocated'||
+      !review.reviewerId||review.reviewerId===actorId||review.reviewerId===input.recipient.actorId)return null
+    try{if(!authority.assignedReviewer(review))return null}
+    catch{throw new CrmReadError('unavailable')}
     observed.first=input
     observed.stamp=stableRecord(input)
     observed.authority=input.facts.referralAuthority
     return input.facts
   })
   const {first,stamp,authority}=observed
-  if(!first||!authority||compareTerms(dealId,current,review).terms!=='matched')return null
+  if(!first||!authority||review?.kind!=='allocated'||!review.reviewerId||
+    compareTerms(dealId,current,review).terms!=='matched')return null
+  // The people who created the selected term and registered the candidate
+  // are independently excluded. Neither is evidence of an approval.
+  if(![current.termAuthor,current.candidateAuthor].every(id=>id && canonicalId(id) && id!==review.reviewerId))
+    return null
   const same=(value:Assignment|null)=>value?.facts?.referralAuthority===authority&&stableRecord(value)===stamp
   if(!same(first)||first.facts.state==='cancelled'||first.facts.allocations?.length!==1)return null
   let projection
@@ -193,6 +215,10 @@ export async function readCrmAllocation(db:Reader,actor:StaffScope,dealId:string
   // the independent decision once more after this read, before disclosure.
   if(!same(load())||!same(first))return null
   const own=partnerShare(first.recipient,projection)
+  // The last decision read in partnerShare can itself observe a reassignment.
+  // Check the current assignment after that read, before returning any version.
+  try{if(!authority.assignedReviewer(review))return null}
+  catch{throw new CrmReadError('unavailable')}
   if(actor.role!=='sales'||actor.actorId!==actorId)throw new CrmReadError('mismatch')
   if(!own||!['confirmed','paid','scheduled'].includes(own.state)||!same(first))return null
   return {status:'hold',revision:own.revision,canContact:false,canOrder:false,canPay:false} as const

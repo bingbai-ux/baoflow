@@ -3,13 +3,15 @@
 import { createHash } from 'node:crypto'
 import { staffForLeads } from '../leads/repository'
 import type { StaffScope } from '../contracts/work'
-import { stableRecord, type GrowthArchive, type ReviewerCheck } from './archive'
-import { assignedProjectFrom, crmDraftReader, CrmReadError, type CrmTarget, type readCrmFields } from './crm'
+import { stableRecord, type GrowthArchive, type Reservation, type ReviewerCheck } from './archive'
+import { assignedProjectFrom, crmDraftReader, CrmReadError, type CrmTarget, readCrmFields } from './crm'
 import { salesClock } from './clock'
-import { AgentExercise, type DraftLease, type ExerciseModel, type PilotPolicy } from './engine'
-import { canonicalId, type LeadEvent } from './lead'
+import { AgentExercise, remainingLease, type DraftLease, type ExerciseModel, type PilotPolicy } from './engine'
+import { canonicalId, requireConsent, type LeadEvent } from './lead'
+import { companyBrief } from './account'
+import { draftInput } from './editorial'
 import { axes, conditions, requireReview, type Review } from './review'
-import { SalesFlow, type DraftInput, type SalesSource } from './sales'
+import { jobFor, SalesFlow, type DraftInput, type SalesSource } from './sales'
 
 type Principal={actor:string;db:{
   rpc(name:'phase1_lead_growth',args:{p_lead_id:string;p_client_id:string;p_contact_id:string}):
@@ -30,7 +32,7 @@ export type DeskServices={
   claimed?:Readonly<{lease:DraftLease;target:CrmTarget;reviewerId:string}>
 }
 
-type Receipt={
+type Receipt=Pick<DraftLease,'status'|'attempts'|'lease_until'|'result_id'> & {
   lead_id:string;client_id:string;contact_id:string;version:number
   intake_id:string;draft_id:string
 }
@@ -42,7 +44,7 @@ export async function assignedCaseDraft(db:Assigned['ownerDb'],dealId:string,act
   // job for the same consultation and revision.
   const {rows}=await db.query<Receipt & {claimed:boolean}>(`
     select l.id as lead_id,l.client_id,d.contact_id,l.version,
-           o.request_id as intake_id,j.request_id as draft_id,
+           o.request_id as intake_id,j.request_id as draft_id,j.status,j.attempts,j.lease_until::text,j.result_id,
            ${lease?`j.attempts=$3 and ((j.status='done' and j.result_id=j.request_id) or
              (j.status='running' and j.lease_until=$4::timestamptz and j.lease_until>clock_timestamp()))`:'true'} as claimed
     ${assignedProjectFrom}
@@ -133,7 +135,7 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
     const dealId=target.dealId
     if(!archive?.forCrm)throw new CrmReadError('unavailable')
     const event=structuredClone(task.event)
-    const {record}=await task.current()
+    const {record,product}=await task.current()
     const {ownerId,reviewerId}=record
     const role=actorId===ownerId?'sales':actorId===reviewerId?'admin':null
     if(!role)throw new Unassigned()
@@ -206,8 +208,42 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
         return row
       },
     }
-    const flow=new SalesFlow(new AgentExercise(services.policy),source,services.planner)
-    return {flow,scope,event,sawRunning:()=>running,attempt:()=>attempt,key:stableRecord([event,reader.crmTarget,ownerId,reviewerId])}
+    const engine=new AgentExercise(services.policy)
+    const flow=new SalesFlow(engine,source,services.planner)
+    async function reserved(row:Receipt){
+      if(!archive.reserved||!services.reviewRequest||!source.clock||engine.stopped)throw new CrmReadError('unavailable')
+      const version=source.authorizationStamp()
+      if(typeof version!=='string'||!version.trim())return false
+      const job=jobFor(event,scope)
+      const ticket={...job,...row}
+      await source.clock.read()
+      remainingLease(ticket,job,source.now())
+      await requireConsent(event,record,scope,reader,source.now())
+      const research=source.research?.(record.ref.clientId)
+      const company=research&&companyBrief(record,product,research,source.now())
+      if(record.signal==='new-product'&&!company)return false
+      const stamp=stableRecord(company?[record,product,company]:[record,product])
+      const expected:Reservation={job,assignment:'sales',crmTarget:target,policy:engine.policy,
+        stamp,reviewerId,attempt:row.attempts,clientId:record.ref.clientId,contactTag:record.evidence.contact_tag!,prior:null}
+      if(await archive.reserved(expected)!==true||(await identify())?.actor!==ownerId||
+        await services.reviewRequest(reviewerId,dealId)!==requestId)return false
+      const active=await services.resolve(requestId,ownerId)
+      if(!active?.archive?.reserved||stableRecord(active.target)!==stableRecord(target)||
+          stableRecord(active.event)!==stableRecord(event))return false
+      const latestSource=await active.current()
+      if(stamp!==stableRecord(company?[latestSource.record,latestSource.product,company]:
+        [latestSource.record,latestSource.product]))return false
+      // A withdrawal, hold or completion can arrive during the login refresh.
+      if(await active.archive.reserved(expected)!==true)return false
+      const latest=await assignedCaseDraft(ownerDb,dealId,ownerId,ticket)
+      if(!latest||stableRecord(latest)!==stableRecord(row)||!matchesIntake(latest,target))return false
+      await readCrmFields(ownerDb,owner,target)
+      await source.clock.read()
+      remainingLease(ticket,job,source.now())
+      draftInput(product,record,'sales',engine.policy.knowledge,source.now())
+      return version===source.authorizationStamp()&&active.authorizationStamp()===version
+    }
+    return {flow,scope,event,reserved,sawRunning:()=>running,attempt:()=>attempt,key:stableRecord([event,reader.crmTarget,ownerId,reviewerId])}
   }
 
   async function run(command:Command|{action:'prepare';requestId:string}){
@@ -274,6 +310,12 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
   }
   return {
     execute,
+    // Internal case reader only. Never prepare or retry a job on lookup.
+    async reserved(row:Receipt){
+      if(caseUse!=='status'||row.status!=='running')return false
+      const current=await attach(row.draft_id)
+      return current.scope.role==='sales'&&current.reserved(row)
+    },
     // Host only. The existing #11 lease and archive govern execution and cost.
     async prepareAssigned(requestId:string):Promise<DeskReceipt>{
       return canonicalId(requestId)?receiptOnly(await run({action:'prepare',requestId})):hold('input')

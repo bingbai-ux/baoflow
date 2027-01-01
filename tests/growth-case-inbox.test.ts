@@ -25,6 +25,9 @@ type ReceiptFields=Fields<Awaited<ReturnType<Inbox['review'|'handoff'|'status']|
 test('営業案件 | 公開する保存結果と状態の型に本文・識別子・版・診断を含めない',()=>{
   const onlyStatus:Exclude<ReceiptFields,'state'|'next'|'reason'|'canContact'|'canOrder'> extends never?true:never=true
   assert.equal(onlyStatus,true)
+  type Step=Fields<Awaited<ReturnType<Inbox['draftTask']>>>
+  const onlyStep:Exclude<Step,ReceiptFields|'action'> extends never?true:never=true
+  assert.equal(onlyStep,true)
 })
 
 function shown(result:Awaited<ReturnType<Inbox['open']>>,state:typeof pending,text:string,revision:number):CaseVersion{
@@ -127,6 +130,90 @@ test('営業案件 | 画面から受付番号を渡さず同じ原稿だけを�
     const noReservation=async()=>{
       assert.deepEqual((await pg.query('select state from test_growth.drafts')).rows,[])
     }
+    await t.test('初回原稿 | 同じ案件で未登録・取得だけ・予約済み・保存後の応答喪失を区別する',()=>variant(async()=>{
+      const empty=createCaseInbox({ownerDb:async()=>trial,policy:pilot,planner:mockPlanner,
+        resolve:async()=>null},seller)
+      assert.deepEqual(await empty.draftTask(dealId),{...blocked('verification'),action:null})
+      let delayed=false
+      const owner:ExerciseDB={...trial,async transaction(run){
+        const result=await trial.transaction(run)
+        if(!delayed&&(await trial.query("select 1 from test_growth.drafts where state='received'")).rows.length){
+          delayed=true
+          throw Error('合成の初回応答喪失')
+        }
+        return result
+      }}
+      const {services,source,task,calls}=await assignment(owner,request)
+      const inbox=createCaseInbox(source,seller)
+      assert.equal((await inbox.draftTask(dealId)).state,'hold')
+      await noReservation()
+      const observations:Awaited<ReturnType<Inbox['draftTask']>>[]=[]
+      const reserve=task.archive.reserve
+      task.archive.reserve=async entry=>{
+        await reserve(entry)
+        const before=await receipt()
+        observations.push(await inbox.draftTask(dealId))
+        observations.push(await inbox.draftTask(sibling))
+        observations.push(await createCaseInbox(source,admin).draftTask(dealId))
+        observations.push(await createCaseInbox({...source,reviewRequest:async()=>null},seller).draftTask(dealId))
+        observations.push(await createCaseInbox({...source,resolve:async()=>({...task,archive:{...task.archive,reserved:undefined}})},
+          seller).draftTask(dealId))
+        observations.push(await createCaseInbox({...source,policy:{...pilot,version:'different'}},seller).draftTask(dealId))
+        let sessions=0
+        observations.push(await createCaseInbox(source,()=>++sessions===1?seller():admin()).draftTask(dealId))
+        assert.deepEqual(await receipt(),before)
+      }
+      assert.deepEqual(await createSalesDesk(services,seller).prepareAssigned(request),blocked('unavailable'))
+      assert.equal(delayed,true)
+      assert.equal(observations.length,7)
+      assert.deepEqual(observations[0],{...restricted,state:'reserved',next:'sales',action:'draftTask'})
+      for(const held of observations.slice(1))assert.equal(held.state,'hold')
+      assert.deepEqual(observations[3],{...blocked('verification'),action:null})
+      assert.deepEqual(observations[4],{...blocked('unavailable'),action:null})
+      const after=await receipt()
+      assert.ok(after.draft)
+      assert.equal(after.result,request)
+      assert.equal(after.attempts,1)
+      assert.equal(after.units,2)
+      assert.deepEqual(await inbox.draftTask(dealId),{...pending,action:'openReview'})
+      assert.deepEqual(await receipt(),after)
+      assert.equal(calls(),1)
+      assert.equal(generations,0)
+    }))
+    for(const change of ['停止','移管','期限切れ','割当解除','保管先での撤回'] as const)
+      await t.test('初回原稿 | 予約の読取中に'+change+'なら次の作業を指示しない',()=>variant(async()=>{
+        const {services,source,task}=await assignment(trial,request)
+        const reserve=task.archive.reserve,read=task.archive.reserved
+        assert.ok(read)
+        const writer=growthCrmCommands(trial,'test.actor')
+        let changed=false
+        const steps:Awaited<ReturnType<Inbox['draftTask']>>[]=[]
+        const reviewRequest:NonNullable<DeskServices['reviewRequest']>=(...args)=>
+          change==='割当解除'&&changed?Promise.resolve(null):services.reviewRequest!(...args)
+        task.archive.reserved=async entry=>{
+          const found=await read(entry)
+          if(changed)return found
+          if(change==='保管先での撤回')await task.archive.observe(entry.job,entry.assignment,null)
+          if(change==='停止')await writer.record(lead,1,{...evidence,stopped:true})
+          if(change==='移管')await writer.save({...nextFollow,action:'follow',lead_id:lead.leadId,
+            version:String(lead.version),owner_id:reviewer.actorId,note:'合成の担当移管'})
+          if(change==='期限切れ')await trial.query('update bao_jobs.work set lease_until=clock_timestamp() where request_id=$1',[request])
+          changed=found
+          return found
+        }
+        task.archive.reserve=async entry=>{
+          await reserve(entry)
+          steps.push(await createCaseInbox({...source,reviewRequest},seller).draftTask(dealId))
+        }
+        const reply=await createSalesDesk({...services,reviewRequest},seller).prepareAssigned(request)
+        assert.equal(changed,true)
+        assert.equal(reply.state,'hold')
+        assert.equal(steps.length,1)
+        assert.equal(steps[0].state,'hold')
+        assert.equal(steps[0].next,null)
+        assert.equal(steps[0].action,null)
+        assert.equal((await receipt()).draft,null)
+      }))
     await t.test('取得済みジョブと割当の照合。案件の閲覧・入力・未割当・別案件・別版から作らない',()=>variant(async()=>{
       const {source,services,claimed,task,calls}=await assignment(trial,request)
       const {lease}=claimed
@@ -168,13 +255,14 @@ test('営業案件 | 画面から受付番号を渡さず同じ原稿だけを�
       assert.equal(generations+calls(),0)
     }))
     for(const change of ['停止','移管','同じ相談と版の複数受付'])await t.test(change+'では取得済みでも作成しない',()=>variant(async()=>{
-      const {services,calls}=await assignment(trial,request)
+      const {services,source,calls}=await assignment(trial,request)
       if(change==='停止')await crm.record(lead,1,{...evidence,stopped:true})
       else if(change==='移管')await crm.save({...nextFollow,action:'follow',lead_id:lead.leadId,
         version:String(lead.version),owner_id:reviewer.actorId,note:'合成の担当移管'})
       else await trial.query("select bao_jobs.enqueue($1,'draft',$2,$3,$4)",[sales.actorId,id(983),lead.leadId,lead.version])
       await pg.exec('reset role')
       assert.equal((await createSalesDesk(services,seller).prepareAssigned(request)).state,'hold')
+      assert.equal((await createCaseInbox(source,seller).draftTask(dealId)).state,'hold')
       await noReservation()
       assert.equal(calls(),0)
     }))
@@ -194,21 +282,27 @@ test('営業案件 | 画面から受付番号を渡さず同じ原稿だけを�
       assert.equal((await receipt()).draft,null)
     }))
     await t.test('作成中に審査割当が失効。結果を採用せず、復帰後も再生成しない',()=>variant(async()=>{
-      const {services,calls}=await assignment(trial,request)
+      const {services,source,calls}=await assignment(trial,request)
       let assigned=true
+      const reviewRequest=async()=>assigned?request:null
+      const inbox=createCaseInbox({...source,reviewRequest},seller)
+      const during:Awaited<ReturnType<Inbox['draftTask']>>[]=[]
       const worker=createSalesDesk({...services,
-        reviewRequest:async()=>assigned?request:null,
+        reviewRequest,
         planner:{...services.planner,async generate(input,signal){
           const result=await services.planner.generate(input,signal)
           assigned=false
+          during.push(await inbox.draftTask(dealId))
           return result
         }},
       },seller)
       assert.deepEqual(await worker.prepareAssigned(request),blocked('access'))
+      assert.deepEqual(during,[{...blocked('verification'),action:null}])
       const original=await receipt()
       assert.equal(original.draft,null)
       assert.equal(original.status,'review')
       assigned=true
+      assert.deepEqual(await inbox.draftTask(dealId),{...blocked('unavailable'),action:null})
       assert.equal((await worker.prepareAssigned(request)).state,'hold')
       assert.deepEqual(await receipt(),original)
       assert.equal(calls(),1)
@@ -366,6 +460,17 @@ test('営業案件 | 画面から受付番号を渡さず同じ原稿だけを�
         assert.deepEqual(await guarded.openReview(dealId),blocked('access'))
         assert.deepEqual(await receipt(),after)
       }))
+    for(const decision of ['hold','revise'] as const)
+      await t.test('審査 '+decision+' は営業の確認だけを案内し、社内引渡し不可',()=>variant(async()=>{
+        const {inbox,review,text}=await seed(trial,request)
+        const mark=shown(await review.openReview(dealId),pending,text,lead.version)
+        assert.deepEqual(await review.review(dealId,mark,{...accepted,decision}),saved)
+        const original=await receipt()
+        assert.deepEqual(await inbox.draftTask(dealId),{...restricted,state:'hold',next:'sales',
+          reason:decision==='hold'?'review':'revise',action:'brief'})
+        assert.equal((await inbox.handoff(dealId,mark)).state,'hold')
+        assert.deepEqual(await receipt(),original)
+      }))
     const prior=await variant(async()=>{
       const old=await seed(trial,id(988))
       const mark=shown(await old.review.openReview(dealId),pending,old.text,lead.version)
@@ -379,13 +484,14 @@ test('営業案件 | 画面から受付番号を渡さず同じ原稿だけを�
       return {mark,approved,text:old.text}
     })
     for(const change of ['停止','移管'])await t.test(change+'後の審査は保留。原稿・利用量を維持',()=>variant(async()=>{
-      const {review,text}=await seed(trial,sample.event.eventId)
+      const {inbox,review,text}=await seed(trial,sample.event.eventId)
       const mark=shown(await review.openReview(dealId),pending,text,lead.version)
       const original=await receipt()
       if(change==='停止')await crm.record(lead,1,{...evidence,stopped:true})
       else await crm.save({...nextFollow,action:'follow',lead_id:lead.leadId,
         version:String(lead.version),owner_id:reviewer.actorId,note:'合成の担当移管'})
       assert.equal((await review.review(dealId,mark,accepted)).state,'hold')
+      assert.equal((await inbox.draftTask(dealId)).state,'hold')
       assert.deepEqual(await receipt(),{...original,held:true})
     }))
 
@@ -394,6 +500,8 @@ test('営業案件 | 画面から受付番号を渡さず同じ原稿だけを�
     const original=await receipt()
     await t.test('担当外・別案件・審査受付未接続を拒否し、照会では本文を返さない',async()=>{
       assert.deepEqual(await inbox.status(dealId),pending)
+      assert.deepEqual(await inbox.draftTask(dealId),{...pending,action:'openReview'})
+      assert.equal((await createCaseInbox({...source,reviewRequest:undefined},seller).draftTask(dealId)).state,'hold')
       assert.deepEqual(await inbox.openReview(dealId),blocked('access'))
       assert.deepEqual(await review.openReview(sibling),blocked('verification'))
       assert.deepEqual(await createCaseInbox({...source,reviewRequest:undefined},admin).openReview(dealId),blocked('unavailable'))
@@ -427,6 +535,7 @@ test('営業案件 | 画面から受付番号を渡さず同じ原稿だけを�
     const ownerMark=shown(await inbox.open(dealId),ready,text,lead.version)
     await t.test('審査済みの再操作・審査側の引渡し・別原稿の引渡しを拒否',async()=>{
       assert.deepEqual(await inbox.status(dealId),ready)
+      assert.deepEqual(await inbox.draftTask(dealId),{...ready,action:'open'})
       assert.deepEqual(await review.openReview(dealId),ready)
       assert.deepEqual(await review.review(dealId,mark,accepted),blocked('existing'))
       assert.deepEqual(await review.handoff(dealId,ownerMark),blocked('unavailable'))
@@ -445,6 +554,7 @@ test('営業案件 | 画面から受付番号を渡さず同じ原稿だけを�
       assert.ok(after.handed)
       assert.deepEqual(after,{...reviewed,handed:after.handed})
       assert.deepEqual(await inbox.status(dealId),handed)
+      assert.deepEqual(await inbox.draftTask(dealId),{...handed,action:null})
       assert.deepEqual(await inbox.handoff(dealId,ownerMark),blocked('existing'))
       assert.deepEqual(await inbox.open(dealId),handed)
       assert.deepEqual(await receipt(),after)

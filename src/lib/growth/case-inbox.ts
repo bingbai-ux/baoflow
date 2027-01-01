@@ -14,8 +14,9 @@ export type CaseDrafts=Omit<DeskServices,'claimed'> & {
 }
 
 export type CaseVersion=Readonly<{revision:number;draftVersion:string}>
-type Action={kind:'open'|'status'|'openReview'}|{kind:'review';version:CaseVersion;review:Review}|
+type Action={kind:'open'|'status'|'draftTask'|'openReview'}|{kind:'review';version:CaseVersion;review:Review}|
   {kind:'handoff';version:CaseVersion}
+const reserved={state:'reserved',next:'sales',canContact:false,canOrder:false} as const
 
 function valid(v:CaseVersion){
   return v&&typeof v==='object'&&Object.keys(v).length===2&&Number.isSafeInteger(v.revision)&&v.revision>0&&
@@ -31,9 +32,10 @@ export function createCaseInbox(drafts:CaseDrafts|null=null,identify:typeof staf
   }
 
   function run(dealId:string,action:{kind:'status'}):Promise<DeskStatus>
+  function run(dealId:string,action:{kind:'draftTask'}):Promise<DeskStatus|typeof reserved>
   function run(dealId:string,action:{kind:'open'|'openReview'}):Promise<DeskView>
   function run(dealId:string,action:Extract<Action,{version:CaseVersion}>):Promise<DeskReceipt>
-  async function run(dealId:string,action:Action):Promise<DeskView|DeskReceipt>{
+  async function run(dealId:string,action:Action):Promise<DeskView|DeskReceipt|typeof reserved>{
     if(!canonicalId(dealId))return hold('input')
     try{action=structuredClone(action)}catch{return hold('input')}
     if('version' in action&&!valid(action.version))return hold('input')
@@ -85,6 +87,10 @@ export function createCaseInbox(drafts:CaseDrafts|null=null,identify:typeof staf
               const assigned=reviewing?data.record.reviewerId:data.record.ownerId
               if(assigned!==actor||data.record.ownerId===data.record.reviewerId||stableRecord(task.target)!==stableRecord(target))
                 throw new CrmReadError('mismatch')
+              if(action.kind==='draftTask'){
+                if(!assignment)throw new CrmReadError('unavailable')
+                if(await assignment(data.record.reviewerId,dealId)!==requestId)throw new CrmReadError('mismatch')
+              }
               return data
             },
           }
@@ -95,18 +101,31 @@ export function createCaseInbox(drafts:CaseDrafts|null=null,identify:typeof staf
         if(!refreshed||refreshed.actor!==actor)return null
         if(reviewing&&await assignment?.(actor,dealId)!==requestId)return null
         return refreshed
-      },'version' in action?{expected:action.version.draftVersion}:action.kind==='status'?'status':'open')
+      },'version' in action?{expected:action.version.draftVersion}:
+        action.kind==='status'||action.kind==='draftTask'?'status':'open')
+      if(action.kind==='draftTask'&&owned?.status==='running')
+        return await desk.reserved(owned)?{...reserved}:hold('verification')
       if(!('version' in action)){
         const result=await desk.execute({action:'open',requestId})
-        if(action.kind==='status'&&'text' in result)return hold('verification')
+        if((action.kind==='status'||action.kind==='draftTask')&&'text' in result)return hold('verification')
         return result
       }
       return await desk.execute({action:action.kind,requestId,revision:action.version.revision,
         ...(action.kind==='review'?{review:action.review}:{})})
-    }catch{return hold('unavailable')}
+    }catch(error){
+      return hold(error instanceof CrmReadError&&error.reason!=='unavailable'?'verification':'unavailable')
+    }
+  }
+  // One internal action for the indicated role. Never suggest preparing
+  // again on an uncertain result. Only an explicit open can return content.
+  async function draftTask(dealId:string){
+    const status=await run(dealId,{kind:'draftTask'})
+    const actions={reserved:'draftTask',review:'openReview',ready:'open',handed:null} as const
+    const action=status.state==='hold'?(status.next==='sales'?'brief':null):actions[status.state]
+    return {...status,action} as const
   }
   return {
-    intake,
+    intake,draftTask,
     brief:(dealId:string)=>readSalesBrief(dealId,identify),
     next:(dealId:string)=>readSalesTask(dealId,identify),
     status:(dealId:string)=>run(dealId,{kind:'status'}),
