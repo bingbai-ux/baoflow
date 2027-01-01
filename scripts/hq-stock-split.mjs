@@ -4,11 +4,12 @@ import {execFileSync,spawnSync} from 'node:child_process'
 import {existsSync,readFileSync,realpathSync,unlinkSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
-import {transformSync} from 'esbuild'
+import {buildSync,transformSync} from 'esbuild'
 
 const root=realpathSync(process.cwd())
 const base='tests/local/phase1-paper-cup.spec.ts',flow='tests/local/phase1-fulfillment-flow.ts'
 const file='tests/local/hq-stock-split.spec.ts',delivery='tests/local/hq-stock-delivery.ts'
+const clock='tests/local/hq-stock-close.mjs'
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
 const business=process.argv.length===3 && process.argv[2]==='--business'
 const screens=[
@@ -27,9 +28,10 @@ if((process.argv.length!==2 && !business) || process.env.BAO_TEST_STACK!=='isola
   git('hash-object',flow)!=='5268fb4d5a8a478cba828f70a8860e075037c0b4' ||
   (business?screens.some(([path,hash])=>git('hash-object',path)!==hash):
     git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be') ||
-  [file,delivery,'.next',...(business?['stock-inbound.png','stock-received.png','stock-outbound.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
+  [file,delivery,clock,'.next',...(business?['stock-inbound.png','stock-received.png','stock-outbound.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Expected the pinned isolated review workspace')
-for(const path of ['src/lib/finance/delivery-balance.ts','src/lib/finance/stock-source.ts','src/lib/finance/storage-bill.ts','tests/hq-order-stock.mjs']){
+for(const path of ['src/lib/finance/delivery-balance.ts','src/lib/finance/stock-source.ts','src/lib/finance/storage-bill.ts',
+  'src/lib/finance/supply-records.ts','src/lib/finance/replenishment.ts','tests/hq-order-stock.mjs','tests/hq-supply.mjs']){
   if(!existsSync(path)||realpathSync(path)!==join(root,path)||!git('ls-files','--',path))
     throw Error('Assemble the assigned finance readers first')
 }
@@ -63,6 +65,7 @@ example=change(example,'合成紙カップをリードから版の固定、半�
 example+=`  await runFulfillmentFlow({orderId,admin,staff,client,factory,page})
   const colleague=await actor('colleague','sales')
   const {verifyOrderStock}=await import('../hq-order-stock.mjs')
+  const {readAtClose}=await import('./hq-stock-close.mjs')
   const inspect=${business}?async(stage:string,units:number,fee:string,eta?:string)=>{
     await role('staff')
     await view(detail+'/production?order='+orderId)
@@ -77,7 +80,8 @@ example+=`  await runFulfillmentFlow({orderId,admin,staff,client,factory,page})
     await panel.screenshot({path:${JSON.stringify(root)}+'/stock-'+stage+'.png'})
     console.log('PASS HQ sales stock',stage,units,fee)
   }:undefined
-  await verifyOrderStock({staff,colleague,client,foreign,orderId,company,dealId,agreementId:contract.id,today:date(),uuid,inspect})
+  await verifyOrderStock({staff,colleague,client,foreign,orderId,company,dealId,agreementId:contract.id,today:date(),uuid,inspect,
+    order:orders[0].snapshot,other,readAtClose})
   verifyRender()
 })
 `
@@ -105,7 +109,23 @@ partial+=`  for(const p of planned)await checked(execute(factory,'report',{
   expect((await current()).deal_status).toBe('in_production')
 }
 `
-const generated=[[delivery,partial],[file,example]]
+// Bind a synthetic close only inside the finance reader. The existing
+// authenticated clients, DB, Playwright and the rest of this test keep
+// their real clocks. No edits to a posting, JWT or the production reader.
+const built=buildSync({entryPoints:['src/lib/finance/supply-records.ts'],platform:'node',bundle:true,
+  write:false,format:'iife',globalName:'financeReader',define:{Date:'ClosingDate'}})
+const closedReader=`
+export function readAtClose(asOf){
+  const fixed=Date.parse(asOf+'T01:00:00Z')
+  class ClosingDate extends Date {
+    constructor(value=fixed){super(value)}
+    static now(){return fixed}
+  }
+  ${built.outputFiles[0].text}
+  return financeReader.readPurchaseSupply
+}
+`
+const generated=[[delivery,partial],[file,example],[clock,closedReader]]
 for(const [path,content] of generated)transformSync(content,{sourcefile:path,loader:'ts',logLevel:'silent'})
 const created=[]
 try{

@@ -6,7 +6,9 @@ import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {readOrderStock,readOrderStockByPurchase,readOrderSupplyByPurchase} from '../src/lib/finance/delivery-balance.ts'
 import {readCompanyStorageBill,readCurrentStorageEstimateByPurchase,readStorageBillByPurchase} from '../src/lib/finance/storage-bill.ts'
 import {stockVersion} from '../src/lib/warehouse/stock-ledger.ts'
+import {verifyPurchaseSupply} from './hq-supply.mjs'
 
+/** @returns {asserts ok} */
 function check(ok,stage){
   if(!ok)throw Error('HQ split stock: '+stage)
 }
@@ -26,7 +28,8 @@ async function afterRecord(timestamp){
   check(Date.now()>recorded,'recorded instant reached')
 }
 
-export async function verifyOrderStock({staff,colleague,client,foreign,orderId,company,dealId,agreementId,today,uuid,inspect}){
+export async function verifyOrderStock({staff,colleague,client,foreign,orderId,company,dealId,agreementId,today,uuid,inspect,
+  order,other,readAtClose}){
   const {url:local}=checkedTarget(process.env)
   check(local==='http://127.0.0.1:56081' && process.env.BAO_TEST_BUILT==='1' &&
     process.env.BAO_TEST_REVIEW==='fixture' && process.env.BAO_TEST_STACK==='isolated' && /^bao-check-[a-f0-9]{12}$/.test(process.env.BAO_TEST_PROJECT||'') &&
@@ -49,6 +52,8 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
   const plus=(date,n)=>new Date(Date.parse(date)+n*86400000).toISOString().slice(0,10)
   const through=[today,new Date().toLocaleDateString('sv-SE',{timeZone:'Asia/Tokyo'})].sort().at(-1)
   const cutoff=plus(through,1)
+  const verifySupply=verifyPurchaseSupply({staff,colleague,foreign,ref,orderId,order,other,
+    salesId:actors.get(staff),buyerId:actors.get(client),from:today,through,cutoff,readAtClose})
   const inbound=(q,item_id)=>staff.rpc('create_inbound_shipment_atomic',{
     p_input:{purchase_order_id:orderId,deal_id:dealId,client_id:company,request_key:uuid(),
       ...(item_id?{shipped_on:today}:{}),
@@ -68,6 +73,7 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
   const invoice=(db,order=orderId,when=month)=>readStorageBillByPurchase(db,dealId,order,when)
   async function consignment(inTransit,asOf=cutoff){
     const view=await supply(staff,asOf)
+    check(view.state==='read','consignment review available')
     const {stock}=view,review=stock?.dispatchReview
     const received=inTransit.length?20:40
     check(view.state==='read' && view.ordered===100 && view.direct.accepted===60 &&
@@ -101,9 +107,10 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
       // Same ETA edit as #9's updateInboundField, only on this synthetic PO.
       const updated=await read(staff.from('inbound_shipments').update({eta_date:cutoff})
         .eq('id',shipmentId).eq('purchase_order_id',orderId).eq('deal_id',dealId).eq('client_id',company)
-        .eq('status','in_transit').is('eta_date',null).select('eta_date,shipped_on,received_at').single(),'confirm plan date')
+        .eq('status','in_transit').is('eta_date',null).select('eta_date,shipped_on,received_at,updated_at').single(),'confirm plan date')
       check(updated.eta_date===cutoff && updated.shipped_on===today && updated.received_at===null,'plan date without a receipt')
       await consignment([{quantity:20,eta:cutoff}])
+      await verifySupply(await snapshot(),{shipmentId,lineId:line.id,updatedAt:updated.updated_at})
       if(inspect)await inspect('inbound',20,'125円',cutoff)
       await consignment([{quantity:20,eta:cutoff}],plus(cutoff,1))
       held(await selected(staff,orderId,cutoff,today))
@@ -146,7 +153,7 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
   const paired=async (version=opened,asOf=today,from)=>{
     const direct=await readOrderStock(staff,ref,asOf,version,from)
     const result=await selected(staff,orderId,asOf,from)
-    check(direct.state==='read' && same(direct,result),'purchase selection agrees with explicit inventory version')
+    check(direct.state==='read' && result.state==='read' && same(direct,result),'purchase selection agrees with explicit inventory version')
     return result
   }
   const expected=(reserved,shipped=false)=>({state:'read',unit:'個',ordered:100,
@@ -206,6 +213,13 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
   check(afterShipment.quantity_on_hand===30 && afterShipment.cartons_on_hand===2 && afterShipment.cartons_verified===false,
     'shipment left an unverified former carton count')
   await afterRecord(afterShipment.updated_at)
+  const movement=await read(staff.from('inventory_transactions').select('id,quantity_delta')
+    .eq('item_id',item).eq('tx_type','outbound').single(),'one posted outbound')
+  check(movement.quantity_delta===-10,'only the requested ten left inventory')
+  await verifySupply(posted,{movementId:movement.id,requestId:header.id})
+  check(same(posted,await snapshot()),'forecast must not change stock')
+  console.log('PASS HQ purchase supply / isolated login and PO 100, direct 60, received 40, dispatched 10.'+
+    ' Synthetic next close, grant, count 30, POS 8, tentative arrival cleared. Review only.')
   held(await estimate())
   if(inspect)await inspect('outbound',30,'未確認')
   const demand=async(reserved,requestCount,requested,bookShortfall)=>{
@@ -221,6 +235,7 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
         leadDays:['approval','artwork','production','inspection','freight','customs','local','buffer']}),
     'the previous factory quote is not a new production date or a stock count')
     const dated=await supply()
+    check(dated.state==='read','pending requests available')
     const timing=dated.stock?.dispatchReview?.timing
     const firstDatedGap=requested?{desiredDate:plus(cutoff,2),requestedThrough:requested,bookShortfall,
       arrivingLater:0}:null
@@ -257,7 +272,7 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
     original.invoice_document_id && original.billing_month===month,'company invoice issued in fixture only')
   await afterRecord(original.created_at)
   const shown=await billFor(staff)
-  check(same(shown,{state:'read',scope:'company',month,method:'end_of_month',cartons:2,storageJpy:250,
+  check(shown.state==='read' && same(shown,{state:'read',scope:'company',month,method:'end_of_month',cartons:2,storageJpy:250,
     inboundJpy:50,outboundJpy:70,taxJpy:37,totalJpy:407}),'month and private document must agree')
   const {method,cartons,storageJpy,inboundJpy,outboundJpy,taxJpy,totalJpy}=shown
   const linked=await invoice(staff)
