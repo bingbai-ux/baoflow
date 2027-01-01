@@ -291,7 +291,7 @@ async function stockComparison({client,staff,scope,master,itemId,resolve,declara
 // receives a publication, never the customer's session or UI input.
 async function checkDeclaration({scope,purchase,records,supply,staff,colleague,client,foreign,live=false}){
   const {bindStockUsageAction}=await import('../src/lib/commerce/usage-owner.ts')
-  const {bindStockUsageCatalog,issuedCaseSupply,readCaseSupply}=await import('../src/lib/finance/supply-records.ts')
+  const {bindStockUsageCatalog,readCaseUsageCatalog,issuedCaseSupply,readCaseSupply}=await import('../src/lib/finance/supply-records.ts')
   const {clientId,orderId,salesId,dealId,asOf,from,itemId}=purchase
   const selected=await records.catalog(purchase)
   const {record:{master}}=selected
@@ -308,7 +308,8 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
   // Resolve the published item with the customer session on every request.
   // The stock owner still uses the private declaration, never the browser reply.
   let resolved=0,repacked=false
-  const resolve=bindStockUsageCatalog(scope,purchase,selected,{async catalog(key){
+  const selection={salesId,dealId,orderId,from}
+  async function catalog(key){
     resolved++
     const row=await records.catalog(key)
     if(!repacked)return row
@@ -316,13 +317,24 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
     record.master.packing.unitsPerCarton=40
     record.offer.packing.unitsPerCarton=40
     return {...row,record}
-  }})
+  }
+  async function issueCatalog(name,requested){
+    check(name==='catalog'&&same(selection,requested),'only the assigned purchase can issue the adoption')
+    const field=await catalog(purchase)
+    return {rows:[{purchase:field.purchase,records:{catalog:field.record}}],invalidated:field.invalidated}
+  }
+  const resolve=live?await readCaseUsageCatalog(staff,dealId,from,scope,itemId,issueCatalog):
+    bindStockUsageCatalog(scope,purchase,selected,{catalog})
+  check(typeof resolve==='function','one signed PO for the authenticated stock client')
+  const issued=resolved
   const bind=db=>bindStockUsageAction(async()=>db,scope,itemId,resolve,declarations)
   const buyer=bind(client)
   check(buyer,'current stock owner')
   if(live){
+    check(issued===1&&await readCaseUsageCatalog(colleague,dealId,from,scope,itemId,issueCatalog)===null&&
+      resolved===issued,'no item lookup for a different salesperson')
     const denied=bind(foreign)
-    check(denied&&(await denied({kind:'read'})).state==='held'&&!resolved&&trial.consulted===0,
+    check(denied&&(await denied({kind:'read'})).state==='held'&&resolved===issued&&trial.consulted===0,
       'another buyer cannot resolve the stock item or consult the declared quantity')
   }
   function visible(view,usage){
@@ -332,11 +344,11 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
   const authority={...consent,salesId,itemId,locationId:plan.locationId,allSitesPool:true}
   // The receiver retains the edition it authorised independently. It does
   // not re-authorise an updated declaration based on the new read.
-  const selection={salesId,dealId,orderId,from}
   function approval(record){
     const original={buyer:scope,stopped:false,authority:{...authority,record:structuredClone(record)}}
     const bindings=issuedCaseSupply({salesId,dealId,from},async(name,requested)=>{
       check(same(selection,requested)&&name!=='usage','no POS, estimates or client-selected item')
+      if(name==='catalog')return issueCatalog(name,requested)
       if(name==='permission')return {rows:[{purchase,records:{permission:original}}],invalidated:grant.signal}
       const field=await records[name](purchase)
       return {rows:[{purchase:field.purchase,records:{[name]:name==='planning'?
@@ -435,7 +447,7 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
     check(trial.consulted===before,'same inventory ID after repacking cannot read the former declaration')
     check((await compare.compare(null)).state==='quote','changed adoption also stops the independent selling comparison')
     console.log('PASS HQ stock comparison / corrected 10 daily to 300 monthly on the same 20-unit carton. 600 over two months. Five cartons on the quote. Withdrawal leaves the estimate without usage. No purchase right.')
-    console.log('PASS HQ buyer usage / signed-in inventory, separate company held. Lost reply, revised, withdrawn. Item still readable without price, changed pack held before lookup.')
+    console.log('PASS HQ buyer usage / assigned PO selected from signed stock, separate staff and company held. Lost reply, revised, withdrawn. Item still readable without price, changed pack held before lookup.')
   }
   console.log(live?'PASS HQ same-day declaration / 40 received, 10 posted, 30 available. 10/day = 300/month, prior close unknown. Review only.':
     'PASS HQ declared supply / signed-in buyer, shared 30 units, 10/day = 300/month, dispatch 10 kept separate. Withdrawn or stale held.')
