@@ -184,6 +184,63 @@ test('営業受付 | 毎回本人を確認し、下書き1件を作成・再開�
   }finally{await db.close()}
 })
 
+for(const change of ['時刻だけ','別画面で引渡し','保存先の保留','連絡停止'] as const)
+  test('営業受付 | 表示前の再照合中に'+change+'。古い本文や判定を出さない',async()=>{
+    const db=new PGlite()
+    try{
+      const {sample,crm,services,identify,trace,prepare,session,open,login,review,handoff,saved}=await scenario(db)
+      assert.equal((await prepare()).state,'review')
+      login.actor=reviewer.actorId
+      const ready=await session().execute(review)
+      assert.equal(ready.state,'ready')
+      login.actor=sales.actorId
+      const before=await saved()
+      const task=await services.resolve(open.requestId,login.actor)
+      assert.ok(task)
+      const {archive}=task
+      let reads=0
+      // Pause the first reply after the archive has released its lock. The
+      // other screen uses the original services and the very same receipt.
+      const display=(last:'same'|'missing'|'changed'='same')=>createSalesDesk({...services,
+        resolve:async()=>({...task,archive:{...archive,async read(binding){
+          const row=await archive.read(binding)
+          if(++reads===1){
+            if(change==='別画面で引渡し')await session().execute(handoff)
+            if(change==='保存先の保留')await archive.observe(binding.job,binding.assignment,null)
+            if(change==='連絡停止')await crm.record(sample.target.lead,1,{...sample.evidence,stopped:true})
+          }else if(row?.times && change==='時刻だけ'){
+            if(last==='missing')return null
+            if(last==='changed')return {...row,draft:{...row.draft,revision:row.draft.revision+1}}
+            return {...row,times:{...row.times,read:row.times.read+1}}
+          }
+          return row
+        }}})
+      },identify).execute(open)
+      const result=await display()
+      if(change==='時刻だけ'){
+        assert.deepEqual(result,ready)
+        assert.equal(reads,2)
+        for(const state of ['missing','changed'] as const){
+          reads=0
+          const held=await display(state)
+          assert.equal(held.state,'hold')
+          assert.equal('text' in held,false)
+        }
+        assert.deepEqual(await saved(),before)
+      }else{
+        assert.equal(result.state,'hold')
+        assert.equal('text' in result,false)
+        const after=await saved()
+        if(change==='別画面で引渡し'){
+          assert.ok(after.handed)
+          assert.deepEqual(after,{...before,handed:after.handed})
+          assert.deepEqual(await session().execute(open),{...restricted,state:'handed',next:null})
+        }else assert.deepEqual(after,{...before,held:true})
+      }
+      assert.equal(trace.calls,1)
+    }finally{await db.close()}
+  })
+
 for(const change of ['停止','移管','権限喪失','再審査','判定保留','記録時刻の逆転','記録時刻が未来','引渡し時刻の逆転','時刻根拠の欠落'])
   test('営業受付 | '+change+'を再ログイン後も保留。原判定を残して引渡しなし',async()=>{
     const db=new PGlite()

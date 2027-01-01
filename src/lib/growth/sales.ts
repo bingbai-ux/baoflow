@@ -50,6 +50,11 @@ function freezeReview(row:Assessment){
   return Object.freeze({...row,checks:Object.freeze({...row.checks}),scores:Object.freeze({...row.scores})})
 }
 
+// Reading a receipt advances the observation time, never the recorded events.
+function receiptVersion(row:Saved){
+  return stableRecord({...row,times:{...row.times,read:undefined}})
+}
+
 /** One internal assignment, one independent review and at most one correction.
  * Both variants use the same engine and have no send, publish or pricing capability. */
 export class SalesFlow {
@@ -304,8 +309,21 @@ export class SalesFlow {
        stored.draft.revision!==job.revision || stored.draft.assignment!==this.assignment ||
        stored.draft.text!==renderPlan(input,{topic:input.signal??input.purpose},!!stored.prior))
       throw Error('保全済みの原稿と版を照合してください')
+    const first=this.#crm && {authorization:this.#authorization(),version:receiptVersion(stored)}
     checkDraft(await this.source.lookup(job),job,stored.attempt)
-    await this.#confirm(event,scope,binding.stamp,scope.role==='admin')
+    const validUntil=await this.#confirm(event,scope,binding.stamp,scope.role==='admin')
+    if(first){
+      // A second session can hand off, withdraw or review the same draft
+      // during the job and permission checks. Never restore the older view.
+      const latest=await this.#saved(binding)
+      if(!latest?.times || !stored.times || latest.times.read<stored.times.read ||
+          receiptVersion(latest)!==first.version)
+        throw Error('保存済みの原稿・審査・引渡しが変わりました。受付を開き直してください')
+      if(this.#authorization()!==first.authorization || !withinRights(validUntil,this.#decisionTime())){
+        await this.#withdraw(job)
+        throw new AuthorizationChanged()
+      }
+    }
     const history=[stored.prior,stored.assessment].filter((row):row is Assessment=>!!row)
     for(const row of history)requireReview(row)
     if (stored.previous!==(stored.prior?.requestId??null) ||
