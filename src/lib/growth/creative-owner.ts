@@ -12,7 +12,8 @@ import type { CreativeApprovalReader } from './creative-approval'
 import type { CreativeAssetReader } from './creative-assets'
 import { createCaseCreativeHandoff } from './creative-handoff'
 import { connectRecoveryRoster, type CreativeRecoveryAuthority, type RecoveryRoster } from './creative-recovery'
-import { creativeWriter, trackCreativeSource, type CreativeSession, type RetainCreativeSources } from './creative-transaction'
+import { AssignedClaimUnconfirmed, bindCreativeDispatch, type AssignedClaim, type CreativeDispatch } from './creative-assigned'
+import { CreativeCommitUnconfirmed, creativeWriter, trackCreativeSource, type CreativeSession, type RetainCreativeSources } from './creative-transaction'
 import { connectCreativeCase, type CreativeHost } from './creative-storage'
 import { assignedProjectFrom, CrmReadError, readCrmFields } from './crm'
 import type { Transaction } from './crm-save'
@@ -28,7 +29,7 @@ type Source=Readonly<{
   record:Omit<Opportunity,'evidence'>;product:Product
 }>
 
-export interface AssignedCreative extends Omit<CreativeHost,'resolve'|'resolveRecovery'|'report'|'measurement'|'accounting'> {
+export interface AssignedCreative extends Omit<CreativeHost,'assignedClaim'|'resolve'|'resolveRecovery'|'report'|'measurement'|'accounting'> {
   records?:CampaignRecords
   assets?:CreativeAssetReader
   approval?:CreativeApprovalReader
@@ -89,9 +90,13 @@ async function origin(tx:Transaction,actor:StaffScope,owner:StaffScope,dealId:st
 }
 
 export function connectAssignedCreative(service:AssignedCreative,dealId:string,identify:Session=staffForLeads){
+  return connectOwner(service,dealId,identify)
+}
+
+function connectOwner(service:AssignedCreative,dealId:string,identify:Session,assignedClaim?:AssignedClaim){
   check(typeof window==='undefined'&&canonicalId(dealId))
   const host:CreativeHost={
-    db:service.db,planning:service.planning,
+    db:service.db,planning:service.planning,assignedClaim,
     get quota(){return service.quota},
     async resolveRecovery(tx,action){
       const provider=service.recovery
@@ -176,9 +181,21 @@ export function connectAssignedCreative(service:AssignedCreative,dealId:string,i
 // to the authenticated host. Each API call uses its writer for every SQL
 // operation, including validation and the final commit decision.
 export function connectCreativeService(session:CreativeSession,
-  service:Omit<AssignedCreative,'db'|'recovery'>&{retain:RetainCreativeSources},dealId:string,
+  service:Omit<AssignedCreative,'db'|'recovery'>&{retain:RetainCreativeSources;dispatch?:CreativeDispatch|null},
+  dealId:string,
   identify:Session=staffForLeads,roster?:RecoveryRoster){
   check(typeof service.retain==='function')
-  const owner=connectRecoveryRoster(creativeWriter(session,service.retain.bind(service)),roster)
-  return connectAssignedCreative({...service,...owner,get quota(){return service.quota??null}},dealId,identify)
+  // Explicitly missing or revoked dispatch authority may never fall back
+  // to an ordinary claim. Existing isolated hosts omit this field entirely.
+  const dispatch='dispatch' in service?bindCreativeDispatch(dealId,()=>service.dispatch):undefined
+  const owner=connectRecoveryRoster(creativeWriter(session,service.retain.bind(service)),roster,dispatch?.match)
+  const worker=connectOwner({...service,...owner,get quota(){return service.quota??null}},dealId,identify,dispatch?.claim)
+  if(!dispatch)return worker
+  return {...worker,async produce(...args:Parameters<typeof worker.produce>){
+    try{return await worker.produce(...args)}
+    catch(error){
+      if(error instanceof CreativeCommitUnconfirmed)throw new AssignedClaimUnconfirmed()
+      throw error
+    }
+  }}
 }

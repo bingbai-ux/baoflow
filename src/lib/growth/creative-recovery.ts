@@ -10,6 +10,7 @@ import { withinRights } from './editorial'
 import { CrmReadError } from './crm'
 import type { Database, Transaction } from './crm-save'
 import { requireActive } from './job-store'
+import type { bindCreativeDispatch } from './creative-assigned'
 import { canonicalId } from './lead'
 
 export type CreativeRecoveryDuty=Readonly<{
@@ -143,7 +144,8 @@ export type RecoveryRoster={
 // The directory selects the original request, never a caller-selected job
 // or the latest revision. A change of attempt needs its own appointment.
 // Lookup can outlive a campaign but cannot refer a job or retrieve a draft.
-export function connectRecoveryRoster(db:Database & Transaction,roster?:RecoveryRoster){
+export function connectRecoveryRoster(db:Database & Transaction,roster?:RecoveryRoster,
+  match?:ReturnType<typeof bindCreativeDispatch>['match']){
   if(!roster)return bindCreativeRecovery(db)
   return bindCreativeRecovery(db,async(tx,request)=>{
     const original=await roster.original(tx,request.operator.actorId,request.dealId)
@@ -190,9 +192,15 @@ export function connectRecoveryRoster(db:Database & Transaction,roster?:Recovery
       [writerId,requestId,campaignId,scope.revision,attempt])
     live()
     verify(rows.length===1)
+    // A fresh lookup appointment must still refer to the retained work item.
+    // The expired worker appointment itself is never used to allow lookup.
+    const dispatch=await match?.(tx,{dealId,rootId:scope.rootId,jobId:rows[0].id,ownerId:writerId,
+      sourceId:campaignId,requestId,revision:scope.revision,campaignRevision})
+    if(dispatch)checkCreativeCommit(tx,dispatch.current)
+    live()
     trackCreativeSource(tx,{kind:'recovery',campaignId,campaignRevision,dealId,requestId,rootId:scope.rootId,
       jobId:rows[0].id,revision:scope.revision,attempt,operatorId:operator.actorId,writerId,
-      appointmentId:id,appointmentRevision:revision,action,validUntil,stopped},invalidated,revoked)
+      appointmentId:id,appointmentRevision:revision,action,validUntil,stopped},invalidated,revoked,...(dispatch?[dispatch.invalidated]:[]))
     return {id,revision,action,validUntil,duty:{...scope,revoked,stopped,jobId:rows[0].id,
       ...(action==='recover'?{canRefer:true as const}:{})}}
   })

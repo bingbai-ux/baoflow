@@ -3,8 +3,10 @@ import { createHash } from 'node:crypto'
 import test from 'node:test'
 import type { StaffScope } from '../src/lib/contracts/work'
 import { bindingRecord,stableRecord,type Binding,type GrowthArchive,type Saved } from '../src/lib/growth/archive'
+import type { Database,Transaction } from '../src/lib/growth/crm-save'
 import type { CaseCreativeStore } from '../src/lib/growth/case-creative'
-import { comparisonEdition,connectComparisonRecords,type ComparisonJournal,type ComparisonRecords } from '../src/lib/growth/comparison-owner'
+import { comparisonEdition,connectComparisonRecords,connectComparisonService,type ComparisonJournal,
+  type ComparisonRecords,type ComparisonService } from '../src/lib/growth/comparison-owner'
 import { creativeSelection } from '../src/lib/growth/creative-handoff'
 import { creativeTicket } from '../src/lib/growth/creative-receipt'
 import { renderPlan,type DraftInput } from '../src/lib/growth/editorial'
@@ -277,5 +279,103 @@ test('比較の保存 | 既存の判断、原本、許可、審査担当、未�
     assert.equal(saved.state,initial?'hold':'unconfirmed',label)
     assert.deepEqual([c.control.append,c.control.commits,c.stored().version,c.stored().decisions.length],
       [initial?0:1,0,1,0],label)
+  }
+})
+
+// Two separately authenticated clients, one synthetic owner of the original
+// round. Exclusive acquisition belongs to that owner, never the application.
+function service(){
+  const source=rehearsal()
+  const {writer,permissions,reserved,original,now}=source.records
+  const reads={writer,permissions,reserved,original,now}
+  let stored=source.session(),holder:Transaction|null=null
+  const control={commits:0,appends:0,conflicts:0,checks:0,lose:false,confirmed:true as boolean|null,
+    cancel:false,releaseEarly:false,submitted:async()=>{}}
+  function open(actor=director){
+    const tx:Transaction={query:assert.fail}
+    const permission=new AbortController()
+    let staged:Session|null=null,received=false
+    const db:Database={
+      async transaction(run){
+        try{
+          const result=await run(tx)
+          assert.equal(holder,tx)
+          assert.ok(staged)
+          await control.submitted()
+          stored=staged
+          control.commits++
+          if(control.lose)throw Error('合成の確定応答喪失')
+          received=true
+          if(control.releaseEarly)permission.abort()
+          return result
+        }finally{if(holder===tx)holder=null}
+      },
+    }
+    const owner:ComparisonService={...reads,async current(){return stored},
+      async pin(connection,reviewing,id){
+        assert.equal(connection,tx)
+        assert.equal(id,comparisonId)
+        assert.deepEqual(reviewing,director)
+        if(holder){control.conflicts++;return null}
+        holder=tx
+        const prior=stored
+        return {...reads,transaction:tx,comparisonId,reviewerId:actor.actorId,
+          invalidated:permission.signal,reviewer:login(actor),async current(){return staged??prior},
+          async append(version,entry){
+            assert.equal(holder,tx)
+            assert.equal(version,prior.version)
+            assert.equal(staged,null)
+            staged={...prior,version:version+1,decisions:[...prior.decisions,structuredClone(entry)]}
+            control.appends++
+            if(control.cancel)permission.abort()
+          },
+          confirmed(){
+            assert.ok(received&&staged===stored)
+            control.checks++
+            return control.confirmed
+          },
+        }
+      }}
+    return connectComparisonService(db,owner,login(actor))
+  }
+  return {control,open,stored:()=>stored}
+}
+
+test('比較の専用接続 | 同じ版を二接続から保存しても一件だけ。別の管理者は照会も保存も不可',async()=>{
+  const {open,stored,control}=service()
+  const a=open(),b=open(),other=open(reviewer)
+  const first=await a.open(comparisonId)
+  assert.ok(first.state==='review')
+  assert.deepEqual(await b.open(comparisonId),first)
+  assert.equal((await other.open(comparisonId)).state,'hold')
+  const submitted=Promise.withResolvers<void>(),ack=Promise.withResolvers<void>()
+  control.submitted=async()=>{submitted.resolve();await ack.promise}
+  const saving=a.save(comparisonId,first.version,0,accepted)
+  try{
+    assert.ok(await Promise.race([submitted.promise.then(()=>true),saving.then(()=>false)]),'確定前に終了')
+    const [conflict,denied]=await Promise.all([b,other].map(client=>client.save(comparisonId,first.version,1,accepted)))
+    assert.deepEqual([conflict.state,denied.state,control.conflicts],['hold','hold',1])
+  }finally{ack.resolve()}
+  assert.equal((await saving).state,'saved')
+  assert.deepEqual([control.appends,control.commits,control.checks,stored().decisions.length],[1,1,1,1])
+  assert.equal(stored().decisions[0].index,0)
+})
+
+test('比較の専用接続 | 撤回は未反映、確定応答喪失・保持の確認失敗では成功を返さず新しい本人照会へ',async()=>{
+  for(const mode of ['cancel','lose','unknown','releaseEarly'] as const){
+    const {open,stored,control}=service()
+    const desk=open()
+    const first=await desk.open(comparisonId)
+    assert.ok(first.state==='review')
+    if(mode==='unknown')control.confirmed=null
+    else control[mode]=true
+    assert.deepEqual(await desk.save(comparisonId,first.version,0,accepted),
+      {state:'unconfirmed',action:'open',modelApproved:false},mode)
+    const count=mode==='cancel'?0:1
+    const page=await open().open(comparisonId)
+    assert.ok(page.state==='review'&&page.completed===count,mode)
+    assert.deepEqual([control.appends,control.commits,stored().version,stored().decisions.length],
+      [1,count,count+1,count],mode)
+    if(count)assert.equal((await open().save(comparisonId,first.version,0,accepted)).state,'hold')
   }
 })

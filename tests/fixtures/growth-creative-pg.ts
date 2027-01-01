@@ -211,7 +211,8 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
     const stale=first.version
     // The caller completes the ordinary #9 follow-up, signs in again and
     // admits its own next sales request. Do not edit an old scope in place.
-    return {requestId,async resume(next:DraftAssignment,operator:Identify,admin:Identify,manager:Identify){
+    return {requestId,async resume(next:DraftAssignment,operator:Identify,admin:Identify,manager:Identify,
+      exercise?:(id:string,desk:()=>ReturnType<typeof connectCreativeService>['desk'])=>Promise<'held'|'adopted'>){
       const current=await assignedCrmTarget(db,sales.actorId,dealId)
       assert.deepEqual(current,{...target,lead:{...lead,version:lead.version+1}})
       assert.notEqual(next.requestId,assignment.requestId)
@@ -245,14 +246,21 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       assert.equal('correction' in await write().desk.open(dealId),false)
       assert.equal('correction' in await connection(manager,director,updated).desk.open(dealId),false)
       assert.equal((await write().desk.save(dealId,pending.version,adopt)).state,'hold')
-      assert.equal((await review().save(dealId,pending.version,adopt)).state,'saved')
+      const outcome=exercise?await exercise(dealId,review):'adopted'
+      if(!exercise)assert.equal((await review().save(dealId,pending.version,adopt)).state,'saved')
+      assert.ok(outcome==='held'||outcome==='adopted')
       for(const desk of [write().desk,review(),connection(manager,director,updated).desk]){
         const view=await desk.open(dealId)
-        assert.ok(view.state==='adopted'&&view.history&&view.adoptedRevision===current.lead.version&&
+        assert.ok(view.state===outcome&&view.history&&view.adoptedRevision===(outcome==='held'?null:current.lead.version)&&
           view.action===null&&!('text' in view)&&!('correction' in view)&&!view.canContact&&!view.canPublish&&!view.canOrder&&!view.canSpend)
         assert.deepEqual(view.history.map(s=>[s.role,s.stage,s.revision]),[
           ['director','briefed',null],['writer','submitted',lead.version],['reviewer','returned',lead.version],
-          ['writer','resubmitted',current.lead.version],['reviewer','adopted',current.lead.version]])
+          ['writer','resubmitted',current.lead.version],['reviewer',outcome,current.lead.version]])
+      }
+      if(outcome==='held'){
+        assert.equal((await review().save(dealId,pending.version,adopt)).state,'hold')
+        assert.equal((await review().publication(dealId)).state,'hold')
+        return revisedId
       }
       // The media adapter is synthetic. This case has no won order or
       // charge. A recorded zero click count is not a zero amount spent.

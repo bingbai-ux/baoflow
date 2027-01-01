@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import { createHash } from 'node:crypto'
 import type { Saved } from '../src/lib/growth/archive'
 import type { CreativePlanReader } from '../src/lib/growth/creative-plan'
@@ -139,7 +139,11 @@ test('制作 | 再開時に原本と許諾を再読し、読取中の取消・�
 
 // The original request stores the link as JSON. Only the signed-in profiles,
 // owner query results, transaction and already supplied observation are simulated.
-test('案件から依頼・差戻し・改版・独立採用を再読。費用は同期間の管理者だけ、履歴欠落や停止で保留',async t=>{
+test('案件から依頼・差戻し・改版・独立採用を再読。費用は同期間の管理者だけ、履歴欠落や停止で保留',t=>exerciseCase(t))
+for(const result of ['adopted','held','unknown'] as const)
+  test('G06 改稿の独立審査から同じ版の確定結果を再照会 '+result,t=>exerciseCase(t,result))
+
+async function exerciseCase(t:TestContext,result?:'adopted'|'held'|'unknown'){
   const {left,right,choice}=await pair()
   const live=new MockSales()
   const {archive,source:base,store:archived}=archiveFor(live)
@@ -339,14 +343,63 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
   }
   receipts='both'
   const stale=await save(sales,{action:'submit'})
+  const blocked={state:'blocked'}
+  assert.deepEqual(await desk(reviewer).recheck(dealId),blocked)
   assert.equal((await desk(sales).save(dealId,stale,{action:'adopt',review:accepted})).state,'hold')
-  await save(reviewer,{action:'return',review:{...accepted,decision:'revise'}})
+  const previous='利用時期を先に示してください。'
+  const oldVersion=await save(reviewer,{action:'return',review:{...accepted,note:previous,decision:'revise'}})
   work=await assign(first.eventId)
   const revised=await desk(sales).open(dealId)
   assert.ok(revised.state==='returned'&&revised.draftRevision===3&&revised.submittedRevision===2)
+  assert.deepEqual(await desk(reviewer).recheck(dealId),blocked)
   await save(sales,{action:'resubmit'})
   const review=await desk(reviewer).open(dealId)
   assert.ok('version' in review&&review.version)
+  const opened=await desk(reviewer).recheck(dealId)
+  assert.equal(opened.state,'review')
+  const {stamp,version:tokenV2}=opened
+  assert.match(stamp,/^[a-f0-9]{64}$/)
+  assert.ok(opened.text.trim())
+  assert.notEqual(stamp,tokenV2)
+  assert.deepEqual(opened,{state:'review',stamp,version:review.version,text:archived.row?.draft.text,previous})
+  assert.equal(review.history?.length,4)
+  const decide=(input=accepted)=>desk(reviewer).decideRevision(dealId,stamp,tokenV2,input)
+  if(result){
+    loseReply=result==='unknown'
+    const input=result==='held'?{...accepted,decision:'hold' as const,note:'権利表記を確認するまで保留。'}:accepted
+    const final={state:result==='held'?'held':'adopted',stamp}
+    assert.deepEqual(await decide(input),loseReply?{state:'unknown'}:final)
+    assert.deepEqual(await desk(reviewer).recheck(dealId),final)
+    assert.deepEqual(await desk(director).recheck(dealId),blocked)
+    assert.deepEqual(await decide(input),blocked)
+    const saved=await desk(reviewer).open(dealId)
+    assert.ok('history' in saved&&saved.history?.length===5&&saved.state===final.state&&
+      !saved.action&&!saved.canPublish&&!saved.canContact&&!saved.canSpend&&!saved.canOrder)
+    assert.equal(version,6)
+    return
+  }
+  for(const other of [sales,director,{role:'admin' as const,actorId:id(858)}]){
+    assert.deepEqual(await desk(other).recheck(dealId),blocked)
+    assert.deepEqual(await desk(other).decideRevision(dealId,stamp,tokenV2,accepted),blocked)
+  }
+  assert.deepEqual(await desk(reviewer).recheck(id(859)),blocked)
+  assert.deepEqual(await desk(reviewer).decideRevision(dealId,stamp,oldVersion,accepted),blocked)
+  assert.deepEqual(await desk(reviewer).decideRevision(dealId,tokenV2,tokenV2,accepted),blocked)
+  for(const invalid of [{...accepted,decision:'revise' as const},{...accepted,note:' '},
+    {...accepted,reviewerId:reviewer.actorId},{...accepted,scores:{...accepted.scores,extra:null}},
+    {...accepted,checks:{...accepted.checks,publish:true}},{...accepted,checks:{...accepted.checks,rights:false}}])
+    assert.deepEqual(await decide(invalid),blocked)
+  for(const mismatch of [{clientId:id(860)},{validUntil:new Date(at).toISOString()},{decision:'stopped' as const}]){
+    permission={...permit,...mismatch}
+    assert.deepEqual(await desk(reviewer).recheck(dealId),blocked)
+    assert.deepEqual(await decide(),blocked)
+  }
+  permission=permit
+  stopOnSave=true
+  assert.deepEqual(await decide(),blocked)
+  stopOnSave=false
+  assert.equal(version,5)
+  assert.deepEqual(await desk(reviewer).recheck(dealId),opened)
   const approve=()=>desk(reviewer).save(dealId,review.version!,{action:'adopt',review:accepted})
   changed=true // old owner passed open(), but has changed by the time the writer pins the row
   assert.equal((await approve()).state,'hold')
@@ -358,6 +411,7 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
   conflict=false
   loseReply=true
   const token=await save(reviewer,{action:'adopt',review:accepted})
+  assert.deepEqual(await desk(reviewer).recheck(dealId),{state:'adopted',stamp})
   assert.equal((await desk(reviewer).save(dealId,token,{action:'adopt',review:accepted})).state,'hold')
   assert.equal(version,6)
   // Both sources changing coherently must not rebind an adopted draft.
@@ -537,4 +591,5 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
   link=saved
   live.decision='stopped'
   assert.equal((await desk(sales).open(dealId)).state,'hold')
-})
+  assert.deepEqual(await desk(reviewer).recheck(dealId),blocked)
+}

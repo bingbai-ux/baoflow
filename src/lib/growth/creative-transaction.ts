@@ -34,7 +34,8 @@ export type RetainCreativeSources=(tx:Transaction,records:readonly RecordKey[])=
   confirmed():boolean|null
 }>|null>
 
-type Pins={records:Map<RecordKey['kind'],RecordKey>;signals:Set<AbortSignal>}
+type ClaimGuard=Readonly<{invalidated:AbortSignal;beforeCommit():void;confirmed():boolean}>
+type Pins={records:Map<RecordKey['kind'],RecordKey>;signals:Set<AbortSignal>;claim?:ClaimGuard}
 const pending=new WeakMap<object,Pins>()
 export function trackCreativeSource(tx:object,key:RecordKey,...signals:AbortSignal[]){
   const pins=pending.get(tx)
@@ -47,7 +48,27 @@ export function trackCreativeSource(tx:object,key:RecordKey,...signals:AbortSign
   signals.forEach(signal=>pins.signals.add(signal))
 }
 
+// Transaction-scoped callbacks only. The independent owner, never this
+// process-local collection, holds the retirement and appointment records.
+export function retainCreativeClaim(tx:Transaction,key:Readonly<{dealId:string;sourceId:string;
+  campaignRevision:number;requestId:string;revision:number}>,guard:ClaimGuard){
+  const pins=pending.get(tx)
+  const assignment=pins?.records.get('assignment')
+  if(!pins||pins.claim||!finalChecks.has(tx)||assignment?.kind!=='assignment'||
+    assignment.dealId!==key.dealId||assignment.campaignId!==key.sourceId||
+    assignment.campaignRevision!==key.campaignRevision||assignment.requestId!==key.requestId||
+    assignment.revision!==key.revision)return false
+  requireActive(guard.invalidated)
+  pins.claim=guard
+  pins.signals.add(guard.invalidated)
+  checkCreativeCommit(tx,()=>guard.beforeCommit())
+  return true
+}
+
 async function retainSources(tx:Transaction,pins:Pins,retain:RetainCreativeSources){
+  const quota=pins.records.get('quota')
+  if(pins.claim&&(!pins.records.has('rights')||quota?.kind!=='quota'||quota.expenseId!==null))
+    throw Error('制作の取得には許諾と未使用の予約が必要です')
   const records=[...pins.records.values()]
   const root=pins.records.get('recovery')??pins.records.get('assignment')
   if(!root||root.kind==='recovery'&&records.length!==1||records.some(r=>
@@ -61,7 +82,8 @@ async function retainSources(tx:Transaction,pins:Pins,retain:RetainCreativeSourc
   return (committed:boolean)=>{
     requireActive(invalidated,...pins.signals)
     if(held.transaction!==tx||held.invalidated!==invalidated||held.confirmed!==confirmed||
-      stableRecord(held.records)!==expected||committed&&held.confirmed()!==true)
+      stableRecord(held.records)!==expected||committed&&
+        (held.confirmed()!==true||pins.claim&&pins.claim.confirmed()!==true))
       throw Error('制作の原受付と確定条件を再照会してください')
   }
 }

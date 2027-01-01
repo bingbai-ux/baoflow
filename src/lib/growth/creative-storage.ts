@@ -7,6 +7,7 @@ import { bindingRecord, receiptInOrder, stableRecord, type Binding, type GrowthA
 import type { Campaign } from './campaign'
 import { checkCreativeCase, type CaseCreativeStore } from './case-creative'
 import { databaseTime } from './clock'
+import type { AssignedClaim } from './creative-assigned'
 import { checkCreativeCommit } from './creative-transaction'
 import { createCaseCreativeStore, creativeSelection, type CreativePersistence } from './creative-handoff'
 import type { CreativePlanReader } from './creative-plan'
@@ -31,6 +32,7 @@ export interface CreativeHost extends Pick<CaseCreativeStore,'accounting'|'repor
   db:Database & Transaction
   planning:CreativePlanReader
   quota?:CreativeQuotaReader|null
+  assignedClaim?:AssignedClaim
   // Resolve the current duty from the authenticated session and the
   // original registration. Holds stay possible after a campaign stop.
   resolveRecovery:ResolveCreativeRecovery
@@ -357,10 +359,20 @@ async function produce(host:CreativeHost,read:CreativeHost['quota'],engine:Agent
     // Explicitly unavailable, withdrawn or missing records never qualify.
     need(first.row.attempts===0&&host.quota===read&&
       (typeof read==='function'||(read===undefined&&process.env.BAO_TEST_STACK==='isolated')))
-    const result=await tx.query<{id:string}>(
-      'select id::text from bao_jobs.claim_draft($1,$2,$3,$4)',params(first.job))
-    if(result.rows.length===0)return null
-    need(result.rows.length===1&&result.rows[0].id===first.row.id)
+    const signals=[c.scope.invalidated,c.campaign.invalidated]
+    if(host.assignedClaim!==undefined){
+      const {dealId,campaignRevision,rootId,writerId,campaignId,requestId,revision}=first.key
+      const acquired=await host.assignedClaim(tx,{dealId,campaignRevision,rootId,ownerId:writerId,
+        sourceId:campaignId,requestId,revision,jobId:first.row.id})
+      if(!acquired)return null
+      need(acquired.id===first.row.id)
+      signals.push(acquired.invalidated)
+    }else{
+      const result=await tx.query<{id:string}>(
+        'select id::text from bao_jobs.claim_draft($1,$2,$3,$4)',params(first.job))
+      if(result.rows.length===0)return null
+      need(result.rows.length===1&&result.rows[0].id===first.row.id)
+    }
     const active=await frame(tx,c,true)
     const target=await intent(host,tx,active)
     const permit=read&&await verifyCreativeQuota(read,tx,quotaTarget(active),c.policy,null)
@@ -373,7 +385,7 @@ async function produce(host:CreativeHost,read:CreativeHost['quota'],engine:Agent
     const lease={...active.job,attempts,lease_until,status,result_id}
     remainingLease(lease,active.job,now)
     return {lease,id,job:active.job,now,seal:target.seal,input:target.input,permit,
-      prior:!!target.prior,scope:[c.scope.invalidated,c.campaign.invalidated]}
+      prior:!!target.prior,scope:signals}
   })
   if(!claim)return 'lookup' as const
   const {job,lease,id,scope,prior}=claim

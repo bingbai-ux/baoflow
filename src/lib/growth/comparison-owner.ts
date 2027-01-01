@@ -5,6 +5,7 @@ import type { StaffScope } from '../contracts/work'
 import { staffForLeads } from '../leads/repository'
 import { companyBrief } from './account'
 import { bindingRecord,stableRecord,type Binding,type Saved } from './archive'
+import type { Database,Transaction } from './crm-save'
 import type { CaseCreativeStore } from './case-creative'
 import { bindComparisonCommit,createComparisonDesk,type ComparisonPin,type ComparisonStore } from './comparison'
 import { createCaseCreativeHandoff } from './creative-handoff'
@@ -192,4 +193,55 @@ export function connectComparisonRecords(records:ComparisonRecords|ComparisonJou
   }
   if(typeof records.commit!=='function')return createComparisonDesk(null,identify)
   return createComparisonDesk({...readers(records),commit:(...args)=>records.commit(...args)},identify)
+}
+
+// Only the comparison owner may pin an authenticated transaction. Acquire
+// the round exclusively across connections, pin its reviewer, writer, rights,
+// archives and first-use reservations, and condition the append on its version.
+// Retain these through the database decision even when the reply is lost.
+// The owner's latched acknowledgement covers this exact append and the pins.
+// A creative assignment or recovery appointment cannot serve as that proof.
+export interface ComparisonService extends Inputs {
+  pin(tx:Transaction,actor:StaffScope,id:string):Promise<Readonly<PinnedRecords & {
+    transaction:Transaction;comparisonId:string;reviewerId:string
+    confirmed():boolean|null
+  }>|null>
+}
+
+// The existing writer commits immediately after the callback, rolls back
+// on rejection and resolves only on acknowledgement. Never retry a write.
+export function connectComparisonService(db:Database,owner:ComparisonService,identify=staffForLeads){
+  check(typeof window==='undefined'&&typeof db.transaction==='function'&&typeof owner.pin==='function')
+  const pin=owner.pin
+  return connectComparisonRecords({
+    writer:()=>owner.writer(),now:()=>owner.now(),current:(...args)=>owner.current(...args),
+    permissions:(...args)=>owner.permissions(...args),reserved:(...args)=>owner.reserved(...args),
+    original:(...args)=>owner.original(...args),
+    async transaction(actor,id,run){
+      let started=false
+      const acknowledged=await db.transaction(async tx=>{
+        check(!started&&owner.pin===pin)
+        started=true
+        const held=await owner.pin(tx,actor,id)
+        check(held&&typeof held.confirmed==='function')
+        const {invalidated,confirmed}=held
+        const active=()=>{
+          requireActive(invalidated)
+          check(owner.pin===pin&&held.transaction===tx&&held.comparisonId===id&&held.reviewerId===actor.actorId&&
+            held.invalidated===invalidated&&held.confirmed===confirmed)
+        }
+        active()
+        const validate=await run(held)
+        const at=await held.now()
+        active()
+        validate(at)
+        return ()=>{
+          active()
+          check(held.confirmed()===true)
+          active()
+        }
+      })
+      acknowledged()
+    },
+  },identify)
 }

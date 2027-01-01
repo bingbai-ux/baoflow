@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { PGlite } from '@electric-sql/pglite'
+import type { StaffScope } from '../src/lib/contracts/work'
+import { databaseTime } from '../src/lib/growth/clock'
+import { AssignedClaimUnconfirmed,bindCreativeDispatch,type CreativeDispatch } from '../src/lib/growth/creative-assigned'
+import { connectCreativeService,type AssignedCreative } from '../src/lib/growth/creative-owner'
+import type { RecoveryRoster } from '../src/lib/growth/creative-recovery'
+import type { CreativeSession } from '../src/lib/growth/creative-transaction'
+import { AgentExercise } from '../src/lib/growth/engine'
+import { director,event,id,pilot,reviewer } from './fixtures/growth'
+import { pair } from './fixtures/growth-creative'
+import { prepareCreativeQuota } from './fixtures/growth-quota-pg'
+import { sales } from './fixtures/standard-cup'
+
+const dealId=id(811),campaignId=id(812),requestId=id(813),appointmentId=id(814)
+const original={dealId,campaignRevision:1,rootId:requestId,ownerId:sales.actorId,requestId,
+  sourceId:campaignId,revision:2,jobId:'1',appointmentId,appointmentRevision:2}
+
+test('専用取得で任命元や原受付が欠けると通常処理に戻らない',async()=>{
+  assert.throws(()=>bindCreativeDispatch(dealId,()=>null),/専用担当/)
+  const invalidated=new AbortController().signal
+  const reject=async()=>assert.fail('未照合の取得')
+  const source:CreativeDispatch={original:async()=>({...original,invalidated}),pin:reject,claimAssignedDraft:reject}
+  const gate=bindCreativeDispatch(dealId,()=>source)
+  await assert.rejects(gate.claim({query:reject},{...original,requestId:id(815)}),/専用担当/)
+  await assert.rejects(gate.match({query:reject},{...original,jobId:'2'}),/専用担当/)
+})
+
+// Invoked by the isolated #11 + #16 review with the existing candidate.sql,
+// draft.sql and dispatch.mjs exports. No service connection, migration,
+// production data or substitution when #11 is unavailable.
+export async function verifyAssignedDraft(candidate:string,draft:string,
+  claimAssignedDraft:CreativeDispatch['claimAssignedDraft']){
+  let db=new PGlite()
+  const ownerId=sales.actorId,reviewerId=reviewer.actorId
+  const login=(who:StaffScope)=>(async()=>({actor:who.actorId,db:{from:()=>({
+    select(){return this},eq(){return this},single:()=>({data:{role:who.role},error:null}),
+  })}})) as unknown as AssignedCreative['writer']
+  try{
+    await db.exec(candidate)
+    await db.exec(draft)
+    await db.exec(`create schema auth;create function auth.uid() returns uuid language sql as
+      $$select current_setting('test.owner',true)::uuid$$`)
+    const authenticate=()=>db.query("select set_config('test.owner',$1,false)",[ownerId])
+    await authenticate()
+    const start=await databaseTime(db)
+    const {left,right,choice}=await pair(start)
+    const invalidated=new AbortController().signal,permitId=id(816)
+    const lead={...event.lead,leadId:id(817),version:2}
+    const ticket={...event,eventId:requestId,sourceId:lead.leadId,lead,revision:2,occurredAt:new Date(start).toISOString()}
+    const target={dealId,lead,evidenceVersion:1,requestId:id(818)}
+    const assignment={ownerId,reviewerId,target,requestId:id(819)}
+    const campaign={id:campaignId,revision:1,directorId:director.actorId,invalidated,
+      baseline:left.receipt,trial:right.receipt,choice,original:left.original}
+    const plan={campaignId,revision:1,dealId,directorId:director.actorId,medium:'web',
+      selectedRequestId:choice.baseline,permitId,permitRevision:1,invalidated}
+    const {evidence,...record}=left.live.record
+    const permit={id:permitId,revision:1,assignment:'marketing',decision:'allowed',medium:'web',
+      sku:choice.sku,specRevision:choice.specRevision,purpose:choice.purpose,use:choice.use,
+      brandVersion:choice.brandVersion,validUntil:choice.validUntil,dealId,intakeId:target.requestId,
+      clientId:lead.clientId,contactId:lead.contactId,leadId:lead.leadId,evidenceVersion:1,
+      authorizationRevision:record.authorizationRevision,invalidated} as const
+    const lookup={dealId,campaignId,campaignRevision:1,rootId:requestId,writerId:ownerId,reviewerId,
+      directorId:director.actorId,operator:reviewer,requestId,revision:2,attempt:1} as const
+    const roster:RecoveryRoster={
+      original:async()=>({ticket:lookup,action:'lookup',invalidated}),
+      pin:async()=>({id:id(820),revision:1,validUntil:null,action:'lookup',ticket:lookup,withdrawn:false,revoked:invalidated}),
+      stopped:async()=>true,
+    }
+    type Mode='normal'|'old'|'withdraw'|'unknown'|'wrong'
+    let quota:Awaited<ReturnType<typeof prepareCreativeQuota>>|undefined
+    let discarded=0,claims=0
+    function open(actor:StaffScope=sales,mode:Mode='normal'){
+      const worker=new AbortController()
+      let committed=false,connection:object|undefined
+      const session:CreativeSession={
+        async query<T>(sql:string,args:unknown[]=[]){
+          // CRM identities and grants are synthetic. Job reads, leases,
+          // commands and the transaction boundary run on the real fixture.
+          const rows=(...items:unknown[])=>({rows:structuredClone(items) as T[]})
+          if(sql.includes('pin_sales_scope'))return rows({id:assignment.requestId})
+          if(sql.includes('as evidence'))return rows({evidence})
+          if(sql.includes('from public.profiles w'))return rows({ok:1})
+          if(sql.includes('from public.profiles'))return rows(...[sales,reviewer,director].map(p=>({id:p.actorId,role:p.role})))
+          if(sql.includes('from sales_lead_queue q'))return rows({owner:ownerId,intakeOwner:ownerId,
+            intakeOn:ticket.occurredAt.slice(0,10),permission:'allowed',evidenceVersion:1,recordedAt:ticket.occurredAt,agreed:false})
+          if(sql.includes('bao_jobs.claim_draft'))claims++
+          return db.query<T>(sql,args)
+        },
+        async exec(command){
+          if(command.startsWith('begin'))connection=undefined
+          await db.exec(command)
+          committed=command==='commit'
+        },
+        discard(){discarded++},
+      }
+      const dispatch:CreativeDispatch={
+        claimAssignedDraft,
+        async original(tx){
+          connection??=tx
+          assert.equal(tx,connection)
+          return {...original,invalidated,jobId:mode==='wrong'?'99':original.jobId}
+        },
+        async pin(tx){
+          assert.equal(tx,connection)
+          return {...original,transaction:tx,action:'claim-draft',attempt:0,
+            appointmentRevision:mode==='old'?1:2,legacyStopped:true,legacyInUse:0,
+            invalidated:worker.signal,confirmed:()=>mode==='unknown'?null:committed}
+        },
+      }
+      const service:Parameters<typeof connectCreativeService>[1]={
+        writer:login(sales),dispatch,planning:{plan:async()=>plan,permit:async()=>permit},
+        async current(tx){
+          connection??=tx
+          assert.equal(tx,connection)
+          return {campaign,event:ticket,assignment,record:{...record,ref:lead},product:left.live.product,invalidated,policy:pilot}
+        },
+        quota:quota?.read,
+        async retain(tx,keys){
+          assert.equal(tx,connection)
+          if(keys.some(k=>k.kind==='quota')){
+            assert.deepEqual(keys.map(k=>k.kind).sort(),['assignment','quota','rights'])
+            if(mode==='withdraw')worker.abort()
+          }
+          return {records:keys,transaction:tx,invalidated,confirmed:()=>committed}
+        },
+      }
+      return connectCreativeService(session,service,dealId,login(actor),roster)
+    }
+    assert.equal(await open().register(),'registered')
+    const brief=await open(director).desk.open(dealId)
+    assert.ok(brief.state==='selected'&&brief.version)
+    assert.equal((await open(director).desk.save(dealId,brief.version,{action:'brief'})).state,'saved')
+    quota=await prepareCreativeQuota(db,start,campaignId,requestId,ticket)
+    const queued=await db.dumpDataDir('none')
+    const restart=async(loadDataDir:Blob)=>{
+      await db.close()
+      db=new PGlite({loadDataDir})
+      await authenticate()
+    }
+    await restart(queued)
+    const first=new AgentExercise(pilot)
+    await assert.rejects(open(sales,'old').produce(first,quota.planner),/cutover unverified/)
+    assert.equal(claims,0)
+    await assert.rejects(open(sales,'withdraw').produce(first,quota.planner))
+    assert.equal(claims,1)
+    assert.equal((await open().lookup()).status,'queued')
+    await assert.rejects(open(sales,'unknown').produce(first,quota.planner),AssignedClaimUnconfirmed)
+    assert.deepEqual([claims,discarded,first.history.length],[2,1,0])
+    await restart(await db.dumpDataDir('none'))
+    await assert.rejects(open(reviewer,'wrong').lookupRecovery(),/専用担当/)
+    assert.deepEqual(await open(reviewer).lookupRecovery(),{requestId,revision:2,status:'running',attempt:1})
+    assert.equal(await open().produce(first,quota.planner),'lookup')
+    assert.equal(claims,2)
+    // Separate branch of the same synthetic initial state, no retry of
+    // the unknown receipt. Check the normal quota and expense projection.
+    await restart(queued)
+    const engine=new AgentExercise(pilot)
+    assert.equal(await open().produce(engine,quota.planner),'recorded')
+    await quota.verify(()=>open())
+    assert.deepEqual([engine.history.length,claims],[1,3])
+  }finally{await db.close()}
+}

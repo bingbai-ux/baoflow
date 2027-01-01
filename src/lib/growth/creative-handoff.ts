@@ -46,6 +46,7 @@ export interface CreativeStore extends Pick<CampaignReader,'report'> {
 type Command={action:'brief'|'submit'|'resubmit'}|{action:'return'|'adopt'|'hold';review:Review}
 const limits={canPublish:false,canContact:false,canOrder:false,canSpend:false} as const
 const held={...limits,state:'hold',action:null} as const
+const blocked={state:'blocked'} as const
 const digest=(data:unknown)=>createHash('sha256').update(stableRecord(data)).digest('hex')
 function check(ok:unknown):asserts ok{
   if(!ok)throw Error('制作の依頼・担当・審査版を確認してください')
@@ -69,6 +70,11 @@ function reviewInput(command:Extract<Command,{review:Review}>,corrected:boolean)
   return {decision:review.decision,note:review.note.trim(),
     checks:Object.fromEntries(conditions.map(([key])=>[key,review.checks[key]])) as Review['checks'],
     scores:Object.fromEntries(axes.map(([key])=>[key,review.scores[key]])) as Review['scores']}
+}
+
+function exact(value:unknown,keys:readonly string[]){
+  return !!value&&typeof value==='object'&&Object.getPrototypeOf(value)===Object.prototype&&
+    Reflect.ownKeys(value).length===keys.length&&keys.every(key=>Object.hasOwn(value,key))
 }
 
 type ProductionCopy=Awaited<ReturnType<typeof inspectProduction>>
@@ -318,11 +324,12 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
     return {actor,scope,id,assigned,inspected,confirm,store}
   }
 
-  async function openRequest(input:string){
+  async function openRequest(input:string,reviewerOnly=false){
     const {actor,scope,id,assigned,inspected,confirm,store}=await inspect(input)
     const {campaign:c}=assigned
     const {directorId,choice,production:work}=c
     const {director,project,stage,history,edition,action,token,copy,link}=inspected
+    if(reviewerOnly)check(byCase&&project?.media&&actor.role==='admin'&&actor.actorId===assigned.reviewerId)
     // Verify the adopted edition and its full review history before reading
     // the director's media and cost records. Neither writer nor reviewer
     // needs either source to inspect the handoff.
@@ -362,6 +369,44 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
       ...(correction?{correction:{revision:returned.revision,note:correction.note}}:{}),
       ...(action==='review'&&copy?{text:copy.draft.text}:{})} as const
     return {actor,assigned,view,decide}
+  }
+
+  async function revision(id:string){
+    const current=await openRequest(id,true)
+    const {actor,assigned,view}=current
+    const {link,version}=assigned
+    const history=link?.history
+    check(link&&history&&history.length===version-1&&history[2]?.step.stage==='returned'&&
+      history[3]?.step.stage==='submitted')
+    // The verified selection includes the case, customer, people and medium.
+    // Keep the same four entries across a lost reply and a fresh login.
+    const stamp=digest([id,actor,link.selection,history.slice(0,4)])
+    if(link.stage==='adopted'||link.stage==='held'){
+      check(history.length===5)
+      return {current,result:{state:link.stage,stamp} as const}
+    }
+    check(history.length===4&&link.stage==='submitted'&&view.action==='review'&&
+      view.version&&typeof view.text==='string'&&view.text.trim()&&view.correction)
+    return {current,result:{state:'review',stamp,version:view.version,text:view.text,previous:view.correction.note} as const}
+  }
+
+  async function commit(id:string,version:string,input:Command,current:Awaited<ReturnType<typeof openRequest>>){
+    let writing=false
+    try{
+      check(store&&current.view.version===version)
+      let expected:string|undefined
+      const saved=await store.commit(current.actor,current.assigned,at=>{
+        check(!expected)
+        const change=current.decide(input,at)
+        expected=digest(change.link)
+        writing=true
+        return change
+      },byCase?{dealId:id,token:version}:undefined)
+      check(expected&&expected===digest(saved))
+      return {...limits,state:'saved',action:'open'} as const
+    }catch{
+      return writing?{...limits,state:'unconfirmed',action:'open'} as const:held
+    }
   }
 
   return {
@@ -413,25 +458,33 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
       try{return (await openRequest(id)).view}catch{return held}
     },
     async save(id:string,version:string,command:Command){
-      let writing=false
       try{
         check(store&&typeof version==='string'&&version.length===64)
-        const input=structuredClone(command)
-        const current=await openRequest(id)
-        check(current.view.version===version)
-        let expected:string|undefined
-        const saved=await store.commit(current.actor,current.assigned,at=>{
-          check(!expected)
-          const change=current.decide(input,at)
-          expected=digest(change.link)
-          writing=true
-          return change
-        },byCase?{dealId:id,token:version}:undefined)
-        check(expected&&expected===digest(saved))
-        return {...limits,state:'saved',action:'open'} as const
-      }catch{
-        return writing?{...limits,state:'unconfirmed',action:'open'} as const:held
-      }
+        return commit(id,version,structuredClone(command),await openRequest(id))
+      }catch{return held}
+    },
+    async recheck(id:string){
+      try{
+        check(arguments.length===1&&byCase)
+        return (await revision(id)).result
+      }catch{return blocked}
+    },
+    async decideRevision(id:string,stamp:string,version:string,review:Review){
+      try{
+        check(arguments.length===4&&byCase&&typeof stamp==='string'&&typeof version==='string'&&
+          exact(review,['decision','note','checks','scores'])&&exact(review.checks,conditions.map(([k])=>k))&&
+          exact(review.scores,axes.map(([k])=>k)))
+        const input=structuredClone(review)
+        requireReview(input)
+        check(input.decision==='recommend'||input.decision==='hold')
+        const {current,result}=await revision(id)
+        check(result.state==='review'&&result.stamp===stamp&&result.version===version)
+        const adopt=input.decision==='recommend'
+        const saved=await commit(id,version,{action:adopt?'adopt':'hold',review:input},current)
+        if(saved.state==='unconfirmed')return {state:'unknown'} as const
+        if(saved.state!=='saved')return blocked
+        return {state:adopt?'adopted':'held',stamp} as const
+      }catch{return blocked}
     },
   }
 }
