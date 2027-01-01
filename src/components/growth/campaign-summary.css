@@ -1,0 +1,51 @@
+.impact-case{container-type:inline-size;margin-top:16px;min-width:0;color:var(--ink);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.impact-case :is(.impact-label,.impact-label span,.impact-period,.impact-period span,.impact-formula,.impact-lines dl div,.impact-wait){display:flex;align-items:center;gap:8px}
+.impact-case :is(.impact-label,.impact-period,.impact-lines dl div){justify-content:space-between}
+.impact-case :is(.impact-label span,.impact-muted,.impact-metrics dt,.impact-period,.impact-formula){color:var(--muted);font-size:13px}
+.impact-case .impact-label{padding-bottom:12px;flex-wrap:wrap}
+.impact-case :is(h2,h3){font-size:16px;font-weight:600}
+.impact-case .impact-card{border:var(--rule);background:var(--fc-surface-card);border-radius:12px;padding:24px}
+.impact-case .impact-period{flex-wrap:wrap;gap:4px 12px;margin-bottom:24px}
+.impact-case .impact-period span:last-child{color:var(--green);font-weight:600;gap:5px}
+.impact-case .impact-metrics>div{display:block}
+.impact-case .impact-metrics{display:grid;gap:0;grid-template-columns:1fr 1fr 1.1fr;margin:0 0 24px}
+.impact-case .impact-metrics>div+div{border-left:var(--rule);padding-left:24px}
+.impact-case .impact-metrics dd{font-size:24px;font-weight:600;margin-top:4px}
+.impact-case small{font-size:14px;margin-left:4px}
+.impact-case .impact-result{background:var(--row);padding:20px 24px;border-radius:10px}
+.impact-case .impact-result h3{font-weight:600;font-size:14px}
+.impact-case .impact-value{font-size:42px;font-weight:650;line-height:1.15;margin:6px 0 18px;letter-spacing:-.04em}
+.impact-case .impact-value small{font-size:18px}
+.impact-case .impact-track{background:var(--line);height:10px;border-radius:var(--fc-r-pill);overflow:hidden;display:flex}
+.impact-case .impact-track i{background:var(--active);display:block;border-right:2px solid var(--row)}
+.impact-case .impact-formula{margin-top:10px;gap:12px;flex-wrap:wrap}
+.impact-case .impact-formula b{color:var(--ink);font-weight:600}
+.impact-case .impact-action{text-align:right;margin-top:20px}
+.impact-case .impact-action button{border:0;min-height:44px;padding-inline:18px;gap:12px}
+.impact-case .impact-wait{gap:12px;align-items:flex-start}
+.impact-case .impact-wait svg{flex:none;color:var(--amber);margin-top:2px}
+.impact-case .impact-wait p{color:var(--muted);margin-top:8px;line-height:1.7}
+.impact-case .work-dialog header button{min-height:44px;min-width:44px;background:none;border:0}
+.impact-case .impact-lines{padding:20px 24px 24px}
+.impact-case .impact-lines dl{display:block;margin:12px 0 16px}
+.impact-case .impact-lines dl div{padding:9px 0}
+.impact-case .impact-lines dd{font-weight:550;text-align:right}
+.impact-case .impact-lines .impact-sub{border-top:var(--rule);font-weight:600}
+.impact-case .impact-lines .impact-final{font-size:16px;color:var(--accent);margin-top:4px}
+.impact-case .impact-tips{padding:14px 16px;border-radius:8px;background:var(--tint);font-size:13px;line-height:1.75;margin-bottom:16px}
+@container (max-width:540px){
+.impact-case .impact-card{padding:16px}
+.impact-case .impact-period{margin-bottom:20px;font-size:12px}
+.impact-case .impact-metrics{grid-template-columns:.9fr .9fr 1.2fr;margin-bottom:20px}
+.impact-case .impact-metrics dt{font-size:12px}
+.impact-case .impact-metrics dd{font-size:21px}
+.impact-case .impact-metrics>div+div{padding-left:12px}
+.impact-case .impact-result{padding:16px}
+.impact-case .impact-formula{gap:6px;font-size:12px}
+.impact-case .impact-action button{width:100%}
+.impact-case .impact-lines{padding:16px}
+}
+.impact-case .impact-metrics>div{min-width:0}
+.impact-case .impact-lines dt small{display:block;color:var(--muted);font-size:12px;margin:2px 0 0}
+.impact-case .impact-muted small{font-size:inherit;margin:0}
+.impact-case .impact-muted+.impact-muted{margin-top:6px}

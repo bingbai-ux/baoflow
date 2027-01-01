@@ -11,7 +11,8 @@ import { paperCup, sales } from './standard-cup'
 type Login=NonNullable<Parameters<typeof createCompanyAccountTask>[1]>
 
 // In the existing isolated #9 journey, the lead, profile and event time are
-// actual SQL records. Only the declaration and cleared documents are synthetic.
+// actual SQL records. The declaration, cleared company documents and annual
+// purchase evidence below are synthetic and never written to the database.
 export async function verifyCompanyEvidence(db:ExerciseDB,crm:CrmCommands,target:CrmTarget,identify:Login){
   const {dealId,lead}=target
   const ownerId=sales.actorId
@@ -38,9 +39,10 @@ export async function verifyCompanyEvidence(db:ExerciseDB,crm:CrmCommands,target
   const documents={directory:[account],signal,annual,reference,cleared:structuredClone([signal,annual,reference])}
   const company={identity:example.identity,product:paperCup,signal:example.signal,documents}
   // The sales case, not the form, provides the current company and actor.
-  const inbox=createCaseInbox({ownerDb,companyEvidence:{
+  const companyEvidence:Omit<CompanyEvidenceReader,'ownerDb'>={
     declaration:async()=>({scope,invalidated,data:self}),company:async()=>({scope,invalidated,data:company}),
-  }},identify)
+  }
+  const inbox=createCaseInbox({ownerDb,companyEvidence},identify)
   // A potential entered by staff is still not a declaration by itself.
   const without=await empty(dealId)
   assert.ok(without.status==='checked'&&without.declaration===null)
@@ -52,6 +54,49 @@ export async function verifyCompanyEvidence(db:ExerciseDB,crm:CrmCommands,target
   assert.deepEqual([result.company?.signal.source,result.company?.annual?.units,result.company?.potentialJpy,
     result.annualSpendJpy,result.canContact,result.canOrder],['permitted',12000,303960,null,false,false])
   assert.doesNotMatch(JSON.stringify(result),/つばめ|corporationNumber|contactId|@/)
+
+  // A separate, fictional completed period. Neither the profile nor the
+  // reference lot is the source of this amount or the matching permission.
+  const grant=new AbortController(),record=new AbortController()
+  const edition={kind:'annual-purchases',id:id(920),revision:3,issuerId:id(921),
+    basisRevision:'synthetic-annual-1',currency:'JPY',tax:'included',clientId:account.clientId,
+    corporationNumber:account.corporationNumber,period:{from:'2024-04-01',through:'2025-03-31'}} as const
+  const permission={scope:structuredClone(scope),invalidated:grant.signal,data:{
+    id:id(922),revision:2,access:'permitted',purpose:'internal-sales',matching:'allowed',
+    checkedOn:day,stopped:false,edition:structuredClone(edition)}} as const
+  const purchases={scope:structuredClone(scope),invalidated:record.signal,data:{
+    edition:structuredClone(edition),complete:true,annualSpendJpy:88000,updatedOn:'2025-04-01'}} as const
+  let reads=0,transferred=false
+  companyEvidence.annualSpend={
+    async clearance(key){
+      assert.deepEqual(key,scope)
+      // Only the synthetic record changes owner. Keep the original login,
+      // the real CRM assignment and the company's other clearances intact.
+      return transferred?{...permission,scope:{...permission.scope,ownerId:id(923)}}:permission
+    },
+    async statement(key){
+      assert.deepEqual(key,scope)
+      reads++
+      return purchases
+    },
+  }
+  const checkSpend=async(expected:number|null)=>{
+    const row=await inbox.accountTask(dealId)
+    assert.ok(row.status==='checked'&&'annualSpend' in row)
+    assert.deepEqual([row.declaration?.annualJpy,row.company?.potentialJpy,row.annualSpendJpy,
+      row.canContact,row.canOrder],[13200,303960,expected,false,false])
+    assert.deepEqual(row.annualSpend,expected===null?{status:'hold'}:{status:'checked',period:edition.period,
+      currency:edition.currency,tax:edition.tax,revision:3,checkedOn:day,updatedOn:purchases.data.updatedOn})
+    assert.doesNotMatch(JSON.stringify(row),/つばめ|corporationNumber|contactId|issuerId|basisRevision|20000000-|@/)
+    assert.equal(reads,1)
+  }
+  await checkSpend(88000)
+  transferred=true
+  await checkSpend(null)
+  transferred=false
+  grant.abort()
+  await checkSpend(null)
+  record.abort()
   control.abort()
   const stopped=await inbox.accountTask(dealId)
   assert.ok(stopped.status==='hold'&&!('declaration' in stopped)&&!('company' in stopped))

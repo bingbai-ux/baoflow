@@ -14,7 +14,7 @@ import { conditions, type Review } from './review'
 // A missing service or inconclusive match is not evidence of an empty inbox.
 export type CaseDrafts=Omit<DeskServices,'claimed'> & {
   ownerDb:(actor:string)=>Promise<Parameters<typeof readCrmFields>[0]|null>
-  companyEvidence?:Pick<CompanyEvidenceReader,'declaration'|'company'>|null
+  companyEvidence?:Omit<CompanyEvidenceReader,'ownerDb'>|null
 }
 
 export type CaseVersion=Readonly<{revision:number;draftVersion:string}>
@@ -77,6 +77,7 @@ export function createCaseInbox(services:CaseDrafts|Pick<CaseDrafts,'ownerDb'|'c
     ownerDb:actor=>services.companyEvidence===evidence?services.ownerDb(actor):Promise.resolve(null),
     declaration:scope=>evidence.declaration(scope),
     company:scope=>evidence.company(scope),
+    get annualSpend(){return evidence.annualSpend},
   },identify):null
   async function accountTask(dealId:string){
     if(!services)return readSalesAccountTask(dealId,identify)

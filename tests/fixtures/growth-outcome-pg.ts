@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import type { JobRequest } from '../../src/lib/contracts/work'
 import { readCampaignDisplay, readCampaignOutcome, type CampaignOutcomeSource } from '../../src/lib/growth/campaign-outcome'
+import { createCampaignCase,type CampaignCaseDisplay } from '../../src/lib/growth/campaign-case'
 import type { CampaignRecords } from '../../src/lib/growth/campaign-records'
 import { createCaseOutcome,readCampaignPosting } from '../../src/lib/growth/case-outcome'
 import { databaseTime } from '../../src/lib/growth/clock'
@@ -30,6 +31,7 @@ type Crm=Pick<ExerciseDB,'query'>
 type Production={
   drafts:readonly [Draft,Draft];invalidated:AbortSignal
   issued?:(db:StaffDb,example:NonNullable<Awaited<ReturnType<Issued>>>)=>Issued
+  showCase?:(read:(actor:string)=>Promise<CampaignCaseDisplay>,withdraw:()=>void)=>Promise<void>
   campaign(crm:Crm):{
     approval:CampaignOutcomeSource['approval'];usage:NonNullable<CampaignRecords['drafts']>;job:JobRequest
     owner:Viewer;independent:Viewer;director:Viewer
@@ -133,7 +135,7 @@ function localStatement(db:ExerciseDB,manager:Login,dealId:string,
     const service={
       from(table:string){
         if(table==='order_agreements')return invoice
-        assert.equal(table,'profiles')
+        assert.ok(table==='profiles'||table==='deals')
         return staff.db.from(table)
       },
       rpc:work?async(name:string,args:unknown)=>{
@@ -487,6 +489,9 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
         const duty={...structuredClone({scope:selected,posting:exclusion}),active:true,invalidated:appointment.signal}
         const example={...issued,statementRevision,saleRevision,revision:currentCosts.revision,invalidated:live}
         let approvals=0,appointments=0,projected=0,agreements=0
+        // Reopen the same publication for this edition. The preceding
+        // edition's publisher is bound to the withdrawn issue.
+        let currentPublished:Issued|undefined
         const current:OutcomeRecords={
           writer,ownerDb:partner.ownerDb,
           async history(actor,owner,key){
@@ -523,31 +528,57 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
           async issuedCosts(actor,key){
             assert.deepEqual([actor,key],[director,currentScope])
             projected++
-            const client=await publicationClient(db,manager,dealId,()=>{agreements++})
-            return publisher(client,example)(actor,key)
+            currentPublished??=publisher(await publicationClient(db,manager,dealId,()=>{agreements++}),example)
+            return currentPublished(actor,key)
           },
         }
         const latest=forEdition(costRevision,revisedSale,{...conditions,version:String(statementRevision)},live)
-        const display=({store,assets,login:identify}:Viewer)=>readCampaignDisplay(dealId,{
+        const evidence=({store,assets}:Viewer):CampaignOutcomeSource=>({
           store,assets,approval:access.approval,scope:currentScope,records:latest,outcome:current,
-        },identify)
+        })
+        const viewer={...access.director,login},source=evidence(viewer)
+        const display=(who:Viewer)=>readCampaignDisplay(dealId,who===viewer?source:evidence(who),who.login)
         try{
           assert.deepEqual(await display(access.owner),hidden)
           assert.deepEqual(await display(access.independent),hidden)
           assert.deepEqual([approvals,appointments,projected,agreements],[0,0,0,0])
-          const viewer={...access.director,login}
           const acquisitionJpy=ad.jpy+productionJpy
-          assert.deepEqual(await display(viewer),{state:'matched',companyId,period,
+          const expected={state:'matched',period,
             attribution:{basis:'signed',medium:execution.medium,wonOn},estimate:null,
             measurement:{executedOn:period.from,observedOn:period.through,impressions:18,clicks:2,visits:2,discussions:1},
             actual:{bookedJpy:2533,returnedNetJpy:0,caseMinutes:18,grossProfitJpy:733,
               acquisitionJpy,contributionJpy:733-acquisitionJpy},
             costs:{media:{additionalJpy:ad.jpy,inGrossJpy:0},production:{additionalJpy:productionJpy,inGrossJpy:0},
-              referral:{additionalJpy:0,inGrossJpy:0}}})
+              referral:{additionalJpy:0,inGrossJpy:0}}} as const
+          assert.deepEqual(await display(viewer),{...expected,companyId})
           assert.deepEqual([approvals,appointments,projected,agreements],[1,1,1,2])
+          const {showCase}=production
+          if(showCase){
+            const sessions=new Map([[directorId,viewer.login],[ownerId,access.owner.login],
+              [independent.actor,access.independent.login]])
+            let available:CampaignOutcomeSource|null=source
+            // The bridge selects an existing session, never a role. Only
+            // this view loses its source when the exercise withdraws it.
+            const read=async(actor:string):Promise<CampaignCaseDisplay>=>{
+              const session=sessions.get(actor)
+              if(!session)return {state:'hidden'}
+              const identify:Login=async()=>{
+                const actual=await session()
+                return actual?.actor===actor?actual:null
+              }
+              const result=await createCampaignCase(async(staff,id)=>
+                staff.actor===directorId&&id===dealId?
+                  {actorId:directorId,dealId,companyId,invalidated:live,source:available}:null,identify)(dealId)
+              assert.deepEqual(result,actor!==directorId?{state:'hidden'}:available?expected:{state:'hold'})
+              return result
+            }
+            await showCase(read,()=>{available=null})
+            assert.equal(available,null)
+            assert.deepEqual([approvals,appointments,projected,agreements],[3,3,3,6])
+          }
           appointment.abort()
           assert.deepEqual(await display(viewer),hidden)
-          assert.deepEqual([approvals,appointments,projected,agreements],[2,2,1,2])
+          assert.deepEqual([approvals,appointments,projected,agreements],showCase?[4,4,3,6]:[2,2,1,2])
         }finally{appointment.abort();active.abort()}
       }
     })

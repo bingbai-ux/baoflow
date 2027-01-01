@@ -1,0 +1,108 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { createCampaignCase,type CampaignCaseResolver } from '../src/lib/growth/campaign-case'
+import type { CampaignOutcomeSource } from '../src/lib/growth/campaign-outcome'
+import { director,id,reviewer } from './fixtures/growth'
+import { scenario } from './fixtures/growth-campaign-records'
+import { sales } from './fixtures/standard-cup'
+
+type Login=Parameters<CampaignCaseResolver>[0]
+const hidden={state:'hidden'},hold={state:'hold'}
+const companyId=id(971)
+
+function session(dealId:string,clientId:string,base?:()=>Promise<Login|null>){
+  const profile={id:director.actorId,role:'admin'}
+  const deal={id:dealId,client_id:clientId,sales_user_id:String(sales.actorId),archived_at:null as string|null}
+  const identify=async()=>{
+    const original=await base?.()
+    const actor=profile.id
+    const db={...original?.db,from(table:string){
+      if(table!=='deals'&&table!=='profiles')return original?.db.from(table)
+      const row=table==='deals'?deal:profile
+      return {select(){return this},eq(column:string,value:string){
+        assert.deepEqual([column,value],['id',row.id])
+        return this
+      },async single(){return {data:{...row},error:null}}}
+    }}
+    return {actor,db:db as unknown as Login['db']}
+  }
+  return {identify,profile,deal}
+}
+
+test('G05/K08 | 担当管理者だけが保留を確認。営業・別担当・失効・終了案件には表示しない',async()=>{
+  const dealId=id(950),{identify,profile,deal}=session(dealId,id(951))
+  const stop=new AbortController()
+  const assignment={actorId:director.actorId,dealId,companyId,source:null,invalidated:stop.signal}
+  let reads=0
+  const read=createCampaignCase(async()=>{reads++;return assignment},identify)
+  profile.role='sales'
+  assert.deepEqual(await read(dealId),hidden)
+  profile.role='admin'
+  deal.archived_at='2027-01-06T00:00:00Z'
+  assert.deepEqual(await read(dealId),hidden)
+  deal.archived_at=null
+  assert.deepEqual(await read('invalid'),hidden)
+  assert.equal(reads,0)
+  assert.deepEqual(await read(dealId),hold)
+  profile.id=reviewer.actorId
+  assert.deepEqual(await read(dealId),hidden)
+  profile.id=director.actorId
+  stop.abort()
+  assert.deepEqual(await read(dealId),hidden)
+  assert.deepEqual(await createCampaignCase(async()=>null,identify)(dealId),hidden)
+})
+
+test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で再照会。欠測・任命撤回で旧金額を返さない',async()=>{
+  const s=await scenario(true,'additional')
+  const {store,identify,approvalReader,assets,issue}=s.placement()
+  issue()
+  const {ref,wonOn}=s.conversion,{accounting}=s.records
+  assert.ok('ownerDb' in accounting)
+  const {dealId,clientId}=ref,period={from:wonOn,through:wonOn},invoiceRevision=s.bill.revision
+  const {identify:login}=session(dealId,clientId,identify())
+  const scope={companyId,ref,period,invoiceRevision,statementRevision:1}
+  const [line]=s.bill.lines,stop=new AbortController()
+  Object.assign(s.bill,{issuer:companyId})
+  const costIssue={companyId,evidenceId:id(974),revision:1,saleRevision:5,wonOn,
+    mediaEvidenceId:s.signed.conversion.media.evidenceId,costRevision:1,
+    expenses:s.accountingExpenses.map(({id,basis,jpy})=>{assert.ok(jpy!==null);return {id,basis,jpy}})}
+  Object.assign(s.signed,{costIssue:structuredClone(costIssue)})
+  let revoke=false
+  const source:CampaignOutcomeSource={scope,store,records:s.records,approval:approvalReader,assets,outcome:{
+    writer:identify(sales),ownerDb:accounting.ownerDb,partner:s.referral?.records,attribution:accounting.signedConversion,
+    async history(_,owner,target){
+      const history=await accounting.history(owner,target)
+      return history&&{...history,cases:history.cases.map(row=>({...row,edition:{invoiceRevision,saleRevision:5}}))}
+    },
+    accounting:{revision:accounting.revision,async statement(...args){
+      const statement=await accounting.statement(...args)
+      return statement&&{...statement,costIssue,saleRevision:5}
+    }},
+    async issuedCosts(){
+      if(revoke)stop.abort()
+      return {...scope,directorId:director.actorId,ownerId:sales.actorId,saleRevision:5,evidenceId:id(974),
+        revision:1,currency:'JPY',tax:'excluded',invalidated:new AbortController().signal,
+        lines:[{orderId:id(975),quoteId:line.quote_id,priceRevision:line.price_revision,costJpy:1800,state:'confirmed'}]}
+    },
+  }}
+  const grant={actorId:director.actorId,dealId,companyId,invalidated:stop.signal,source}
+  const read=createCampaignCase(async()=>grant,login)
+  grant.companyId=id(991)
+  assert.deepEqual(await read(dealId),hidden)
+  assert.equal(s.reads.media,0)
+  grant.companyId=companyId
+  const view=await read(dealId)
+  assert.equal(view.state,'matched')
+  assert.deepEqual(view.attribution,{basis:'signed',medium:'web',wonOn})
+  assert.deepEqual(view.actual,{bookedJpy:2533,returnedNetJpy:0,caseMinutes:30,
+    grossProfitJpy:733,acquisitionJpy:172,contributionJpy:561})
+  assert.doesNotMatch(JSON.stringify(view),/Id"|[a-f0-9]{8}-|evidence|revision|source|record|actor|receipt/i)
+  const issued=source.outcome.issuedCosts
+  source.outcome.issuedCosts=null
+  assert.deepEqual(await read(dealId),hold)
+  source.outcome.issuedCosts=issued
+  revoke=true
+  assert.deepEqual(await read(dealId),hidden)
+  assert.equal(stop.signal.aborted,true)
+  s.unchanged()
+})

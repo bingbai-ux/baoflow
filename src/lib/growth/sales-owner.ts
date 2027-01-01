@@ -332,9 +332,25 @@ export function connectAssignedSales(source:AssignedSales){
     requireActive(grant.revoked)
     return row&&{...row,invalidated:AbortSignal.any([grant.revoked,row.invalidated])}
   }
+  // An unavailable purchase source must not replace the other company
+  // records, or follow a new registration in the middle of this read.
+  const annual=documents?.annualSpend
+  const clearance=annual?.clearance,statement=annual?.statement
+  const currentAnnual=()=>documents?.annualSpend===annual&&annual?.clearance===clearance&&annual?.statement===statement
+  const purchases:Company['annualSpend']=annual&&{
+    clearance:key=>published(key,()=>{
+      check(currentAnnual()&&clearance)
+      return clearance.call(annual,key)
+    }),
+    statement:key=>published(key,()=>{
+      check(currentAnnual()&&statement)
+      return statement.call(annual,key)
+    }),
+  }
   const companyEvidence:Company|null=documents&&declare&&research?{
     declaration:key=>published(key,()=>declare.call(documents,key)),
     company:key=>published(key,()=>research.call(documents,key)),
+    get annualSpend(){return currentAnnual()?purchases:null},
   }:null
   const runtime=createSalesRuntime({
     ...('companyEvidence' in source?{companyEvidence}:{}),
