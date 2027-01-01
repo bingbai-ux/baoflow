@@ -31,7 +31,7 @@ if((process.argv.length!==2 && !business) || process.env.BAO_TEST_STACK!=='isola
   [file,delivery,clock,'.next',...(business?['stock-inbound.png','stock-received.png','stock-outbound.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Expected the pinned isolated review workspace')
 for(const path of ['src/lib/finance/delivery-balance.ts','src/lib/finance/stock-source.ts','src/lib/finance/storage-bill.ts',
-  'src/lib/finance/supply-records.ts','src/lib/finance/replenishment.ts','tests/hq-order-stock.mjs','tests/hq-supply.mjs']){
+  'src/lib/commerce/usage.ts','src/lib/finance/supply-records.ts','src/lib/finance/replenishment.ts','tests/hq-order-stock.mjs','tests/hq-supply.mjs']){
   if(!existsSync(path)||realpathSync(path)!==join(root,path)||!git('ls-files','--',path))
     throw Error('Assemble the assigned finance readers first')
 }

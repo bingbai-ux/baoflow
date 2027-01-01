@@ -68,7 +68,93 @@ function exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,
   }
 }
 
-export function verifyPurchaseSupply({staff,colleague,foreign,ref,orderId,order,other,
+// One stock item, its independently issued all-sites permission and the
+// customer's own declaration. Simulated issuers only. The staff reader
+// receives a publication, never the customer's session or UI input.
+async function checkDeclaration({scope,purchase,records,supply,staff,colleague}){
+  const {randomUUID}=await import('node:crypto')
+  const {readUsageStatement,changeUsageDeclaration}=await import('../src/lib/commerce/usage.ts')
+  const {issuedPurchaseSupply}=await import('../src/lib/finance/supply-records.ts')
+  const {clientId,orderId,salesId,dealId,asOf,from,itemId}=purchase
+  const {record:{master,offer}}=await records.catalog(purchase)
+  const {record:plan}=await records.planning(purchase)
+  const {product,packing}=master
+  check(product.specification.drawing?.version==='D1'&&product.specRevision===purchase.specRevision&&
+    packing.unitsPerCarton===20&&plan.itemId===itemId,'agreed drawing and shared stock article')
+  const {sku,specRevision,unit}=product,{packingRevision}=packing
+  const subject={clientId,sku,specRevision,unit,packingRevision}
+  const key={...subject,actorId:scope.actorId}
+  const consentId=randomUUID(),evidenceId=randomUUID(),consentRevision=1
+  const grant=new AbortController()
+  const version={consentId,evidenceId,consentRevision}
+  const consent={...key,...version,active:true,purpose:'replenishment',scope:'all-sites',
+    fromMs:Date.parse(from+'T00:00:00+09:00'),untilMs:Date.parse(asOf+'T00:00:00+09:00')+86400000}
+  const permission=structuredClone(consent)
+  const retained=structuredClone({scope,master})
+  let state={available:true,expected:{...version,revision:0},current:null}
+  let edition=new AbortController()
+  function update(command){
+    const next=changeUsageDeclaration({scope,offer,permission,nowMs:Date.now()},{...retained,...state},state.expected,command)
+    check(next?.expected.revision===state.expected.revision+1,'only the current declaration can be changed')
+    edition.abort()
+    edition=new AbortController()
+    state=next
+  }
+  let consulted=0
+  const customer={
+    nowMs:Date.now,
+    async permission(k){
+      check(same(k,key),'same buyer, company and carton')
+      return {record:permission,invalidated:grant.signal}
+    },
+    async declaration(k){
+      check(same(k,key),'usage owner')
+      consulted++
+      return {record:{...retained,...state},invalidated:edition.signal}
+    },
+  }
+  const authority={...consent,salesId,itemId,locationId:plan.locationId,allSitesPool:true}
+  // The receiver retains the edition it authorised independently. It does
+  // not re-authorise an updated declaration based on the new read.
+  const selection={salesId,dealId,orderId,from}
+  function approval(record){
+    const original={buyer:scope,stopped:false,authority:{...authority,record:structuredClone(record)}}
+    return issuedPurchaseSupply(selection,async(name,requested)=>{
+      check(same(selection,requested)&&name!=='usage','no POS, estimates or client-selected item')
+      if(name==='permission')return {rows:[{purchase,records:{permission:original}}],invalidated:grant.signal}
+      const field=await records[name](purchase)
+      return {rows:[{purchase:field.purchase,records:{[name]:name==='planning'?
+        {...field.record,consentId,revision:record.revision}:field.record}}],invalidated:field.invalidated}
+    },()=>readUsageStatement(scope,master,customer)).records
+  }
+  const read=(approved,db=staff)=>supply(db,dealId,orderId,from,approved)
+  const held=answer=>check(same(answer,{state:'held'}),'revoked or stale declaration withheld')
+  const share=(period,text)=>update({kind:'share',agreed:true,usage:{period,text}})
+  share('day','10')
+  const daily=approval(state.current)
+  held(await read(daily,colleague))
+  check(consulted===0,'no buyer data before PO assignment')
+  async function confirmed(approved,days,units){
+    const result=await read(approved)
+    const p=result.replenishment
+    check(result.state==='read'&&p?.available===30&&p.dispatch.outbound===10&&p.quantity===100&&
+      !p.canOrder&&!p.canSend&&p.action==='review'&&p.usage.consumed===null&&
+      p.usage.days===days&&p.usage.estimated===units&&p.usage.confidence==='reported'&&
+      p.usage.source==='declared-estimate'&&!p.usage.recent.length,'reported demand only, outgoing stock separate')
+    return [p.stockoutOn,p.reorderBy,p.quantity]
+  }
+  const first=await confirmed(daily,1,10)
+  share('month','300')
+  held(await read(daily))
+  const monthly=approval(state.current)
+  check(first[0]&&same(first,await confirmed(monthly,30,300)),'one rate across two independently approved editions')
+  update({kind:'withdraw'})
+  held(await read(monthly))
+  check(state.current===null,'no retained customer quantity after withdrawal')
+  console.log('PASS HQ declared supply / signed-in buyer, shared 30 units, 10/day = 300/month, dispatch 10 kept separate. Withdrawn or stale held.')
+}
+
+export function verifyPurchaseSupply({staff,colleague,client,foreign,ref,orderId,order,other,
   salesId,buyerId,from,through,cutoff,readAtClose}){
   const {dealId,clientId}=ref
   check(other && other!==clientId,'separate customer')
@@ -94,6 +180,12 @@ export function verifyPurchaseSupply({staff,colleague,foreign,ref,orderId,order,
     if(pending){
       held(await supply(staff,dealId,orderId,from,{...records,receiving:source({ordersVerified:true,confirmations:[]})}))
     }else{
+      const {customerWorkspace}=await import('../src/lib/portal/customer-workspace.ts')
+      const ws=await customerWorkspace(client)
+      check(ws.actorId===buyerId&&ws.companyId===clientId&&ws.deals.some(d=>d.id===dealId)&&
+        ws.items.some(item=>item.id===purchase.itemId&&item.quantity_on_hand===counted),'same buyer, case and stock')
+      const scope={role:'client',actorId:ws.actorId,clientId:ws.companyId}
+      await checkDeclaration({scope,purchase,records,supply,staff,colleague})
       held(await supply(colleague,dealId,orderId,from,records))
       held(await supply(foreign,dealId,orderId,from,records))
       held(await supply(staff,dealId,dealId,from,records))

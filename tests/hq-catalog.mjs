@@ -45,6 +45,45 @@ function supplement(original){
 }
 
 // One independent supplier line, retained in memory for this exercise.
+// Only the issuer owns the source rows. Exercise #17's common selection
+// under a single synthetic writer. Real storage must lock these records and
+// the account through commit. This fixture makes no production lock claim.
+function catalogOwner(staff,actorId,proposals,entries,available=()=>true){
+  let busy=false
+  const changes={registered:0,decided:0}
+  async function actor(){
+    const user=await staff.auth.getUser()
+    if(user.error||user.data.user?.id!==actorId)return null
+    const profile=await staff.from('profiles').select('id,role').eq('id',actorId).single()
+    return !profile.error&&profile.data?.id===actorId&&profile.data.role==='admin'?{actorId,role:'admin'}:null
+  }
+  async function transaction({id,registrationId},select){
+    if(busy||!available())return 'conflict'
+    busy=true
+    try{
+      const snapshot=()=>structuredClone({proposal:proposals.get(id)??null,entry:entries.get(id)??null,
+        registration:registrationId?entries.get(registrationId)??null:null})
+      const rows=snapshot()
+      const current=await actor()
+      if(!current)return 'conflict'
+      const change=await select({...structuredClone(rows),actor:current})
+      if(!change||!same(current,await actor())||!available()||!same(rows,snapshot()))return 'conflict'
+      if(change.kind==='register'){
+        assert.ok(!rows.entry&&rows.proposal&&change.actorId===actorId)
+        entries.set(id,{original:rows.proposal,decision:null})
+        changes.registered++
+      }else{
+        assert.ok(change.kind==='decide'&&rows.entry&&!rows.entry.decision&&change.decision.action==='adopt'&&
+          change.decision.originalId===id&&change.decision.actorId===actorId)
+        entries.set(id,{...rows.entry,decision:structuredClone(change.decision)})
+        changes.decided++
+      }
+      return 'saved'
+    }finally{busy=false}
+  }
+  return {changes,transaction}
+}
+
 /** @param {Parameters<typeof filmEditions>[0]} [receipt] */
 async function verifyFilm(staff,client,actorId,receipt){
   const {base,next:edition}=await filmEditions(receipt)
@@ -54,26 +93,14 @@ async function verifyFilm(staff,client,actorId,receipt){
   const entries=new Map()
   const proposals=new Map([[id,base],[edition.id,edition]])
   const retained=()=>same(entries.get(id),{original:base,decision:null})
-  let reads=0,saves=0,decisions=0
+  let reads=0
+  const {changes,transaction}=catalogOwner(staff,actorId,proposals,entries)
   /** @type {FilmStore} */
   const store={
     async proposal(key){reads++;return proposals.get(key)??null},
     async read(key){return entries.get(key)??null},
-    async register(expected,by){
-      if(entries.has(expected.id)||by!==actorId||!same(expected,proposals.get(expected.id))||
-        (expected.id!==id&&!retained()))return 'conflict'
-      saves++
-      entries.set(expected.id,{original:structuredClone(expected),decision:null})
-      return 'saved'
-    },
+    transaction,
     async forQuote(){return null},
-    async decide(expected,decision){
-      if(decision.originalId!==edition.id||decision.actorId!==actorId||decision.action!=='adopt'||
-        expected.decision||!same(entries.get(edition.id),expected)||!retained())return 'conflict'
-      decisions++
-      entries.set(edition.id,{...expected,decision:structuredClone(decision)})
-      return 'saved'
-    },
   }
   const lookup=/** @type {const} */({id,action:'inspect'})
   assert.equal((await bindFilmCatalog(client,store).candidate(lookup)).state,'held')
@@ -93,7 +120,7 @@ async function verifyFilm(staff,client,actorId,receipt){
   assert.equal(review.state,'review')
   assert.equal(review.checked.state,'held')
   assert.equal((await next.review({id,action:'adopt',reviewKey:review.reviewKey})).state,'held')
-  assert.deepEqual([saves,decisions],[1,0])
+  assert.deepEqual([changes.registered,changes.decided],[1,0])
   const inspect=/** @type {const} */({id:edition.id,action:'inspect'})
   const addition=await next.candidate(inspect)
   assert.equal(addition.state,'candidate')
@@ -108,7 +135,7 @@ async function verifyFilm(staff,client,actorId,receipt){
   assert.equal(result.state,'adopted')
   assert.deepEqual([result.drawingVerified,result.physicalVerified,result.rightsVerified,
     result.publish,result.purchase,result.manufacture],[false,false,false,false,false,false])
-  assert.deepEqual([saves,decisions,retained()],[2,1,true])
+  assert.deepEqual([changes.registered,changes.decided,retained()],[2,1,true])
   const decision=entries.get(edition.id)?.decision
   assert.ok(decision?.action==='adopt'&&edition.diagram)
   console.log('PASS HQ film / admin registered a synthetic row, adopted only the later drawing edition for comparison. Buyer excluded. No publication, purchase or production.')
@@ -152,7 +179,8 @@ export async function verifyCatalog({staff,client,actorId}){
   /** @type {Map<string,NonNullable<Awaited<ReturnType<Store['read']>>>>} */
   const entries=new Map()
   const proposals=new Map([[id,original]])
-  let reads=0,attempts=0,decisions=0,withdrawn=false
+  let reads=0,withdrawn=false
+  const {changes,transaction}=catalogOwner(staff,actorId,proposals,entries,()=>!withdrawn)
   /** @type {Store} */
   const store={
     async proposal(key){reads++;return proposals.get(key)??null},
@@ -162,20 +190,7 @@ export async function verifyCatalog({staff,client,actorId}){
       if(key===id&&withdrawn&&entry)return {...entry,original:{...entry.original,current:false}}
       return entry??null
     },
-    async register(expected,by){
-      attempts++
-      if(withdrawn||entries.has(expected.id)||by!==actorId||!same(proposals.get(expected.id),expected))return 'conflict'
-      entries.set(expected.id,{original:structuredClone(expected),decision:null})
-      return 'saved'
-    },
-    async decide(expected,decision){
-      decisions++
-      const key=decision.originalId
-      if(withdrawn||key===id||decision.action!=='adopt'||decision.actorId!==actorId||expected.decision||
-        !same(entries.get(key),expected)||!same(entries.get(id),{original,decision:null}))return 'conflict'
-      entries.set(key,{...expected,decision:structuredClone(decision)})
-      return 'saved'
-    },
+    transaction,
     async forQuote(){return null},
   }
   const inspect=/** @type {const} */({id,action:'inspect'})
@@ -207,7 +222,7 @@ export async function verifyCatalog({staff,client,actorId}){
   assert.ok(same(await buyer.candidate(inspect),denied))
   assert.ok(same(await buyer.candidate(save),denied))
   assert.equal(reads,before)
-  assert.equal(attempts,1)
+  assert.equal(changes.registered,1)
 
   const next=supplement(original)
   proposals.set(next.id,next)
@@ -217,7 +232,7 @@ export async function verifyCatalog({staff,client,actorId}){
   const append=/** @type {const} */({id:next.id,action:'register',candidateKey:completed.candidateKey})
   assert.equal((await reopened.candidate({...append,candidateKey:preview.candidateKey})).state,'held')
   assert.equal((await reopened.candidate(append)).state,'registered')
-  assert.equal(attempts,2)
+  assert.equal(changes.registered,2)
   const checked=await reopened.review(second)
   assert.ok(checked.state==='review'&&checked.checked.state==='checked'&&checked.decision===null)
   const adopt=/** @type {const} */({id:next.id,action:'adopt',reviewKey:checked.reviewKey})
@@ -225,11 +240,11 @@ export async function verifyCatalog({staff,client,actorId}){
   assert.ok(same(await buyer.review(adopt),denied))
   assert.equal(reads,count)
   assert.equal((await reopened.review({...adopt,reviewKey:review.reviewKey})).state,'held')
-  assert.equal(decisions,0)
+  assert.equal(changes.decided,0)
   const adopted=await reopened.review(adopt)
   assert.equal(adopted.state,'adopted')
   assert.deepEqual([adopted.publish,adopted.manufacture,adopted.purchase],[false,false,false])
-  assert.equal(decisions,1)
+  assert.equal(changes.decided,1)
   assert.ok(same(await reopened.candidate(inspect),registered))
   assert.ok(same(entries.get(id),{original,decision:null}))
   const decision=entries.get(next.id)?.decision
