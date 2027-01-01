@@ -7,12 +7,12 @@ import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {customerWorkspace} from '../src/lib/portal/customer-workspace.ts'
 import {canReorder} from '../src/lib/commerce/reorder-eligibility.ts'
 import {selectLine,stableStamp} from '../src/lib/commerce/checkout.ts'
-import {bindCustomerReorder} from '../src/lib/commerce/customer-reorder.ts'
+import {bindCustomerReorder,readCustomerReorderReceipt} from '../src/lib/commerce/customer-reorder.ts'
 import {confirmedReorderLine} from '../src/lib/commerce/confirmed-line.ts'
 import {readCustomerReceipts,readCaseReceipts} from '../src/lib/finance/customer-receipts.ts'
 import {readFactoryReceipts} from '../src/lib/finance/factory-receipts.ts'
 import {readDeliveredSource} from '../src/lib/commerce/delivered-source.ts'
-import {readCustomerProof} from '../src/lib/product/customer-proof.ts'
+import {readCustomerProof,openCustomerProofSelection} from '../src/lib/product/customer-proof.ts'
 import {createCaseInbox} from '../src/lib/growth/case-inbox.ts'
 import {readSalesIntake} from '../src/lib/growth/intake.ts'
 import {readDeliveryBalance} from '../src/lib/finance/delivery-balance.ts'
@@ -158,6 +158,7 @@ async function checkIntake({staff,leadId,company,dealId,contactId,foreign}){
   verify(same(view,{...stopped,status:'checked',permission:'unknown',phase,dueOn:due_on,leadVersion:version,
     evidenceVersion:0}),'sales receipt for owner')
   verify(same(await readSalesIntake(target,owner),view),'server-derived and pinned intake disagree')
+  verify(same(await inbox.next(dealId),{action:null,reason:'営業案内は保留'}),'unsigned enquiry stays on hold')
   const missing={...stopped,state:'hold',reason:'unavailable',next:null}
   verify(same(await inbox.open(dealId),missing) && same(await inbox.status(dealId),missing) &&
     same(await inbox.openReview(dealId),missing),'missing archive is not an empty inbox or review assignment')
@@ -237,6 +238,12 @@ async function runJourney(ctx,after){
   const key={dealId,variantId:first.v.id,orderId:first.f.id}
   const scope={...key,specRevision:first.v.spec_revision,proofId:ctx.proofId}
   await checkAccount(active,scope,true)
+  const shipment=new URL(account.deals[0].jobs[0].href,'https://customer.invalid')
+  const plan=shipment.searchParams.get('plan')
+  verify(plan && shipment.pathname==='/portal/shipments/'+key.orderId,'link to inspected plan')
+  const {guidance}=await openCustomerProofSelection(active,{id:key.orderId,plan})
+  verify(same(guidance,{state:'started',next:null,upload:false,manufacture:false,rights:'unknown'}),
+    'delivery link must not reopen proof selection')
   let submitted=0,proofReads=0
   const submission=await readCupSubmission(buyer,key,{
     async load(ref){
@@ -262,14 +269,35 @@ async function runJourney(ctx,after){
   const verifyOriginal=async()=>verify(same(first,await originals(ctx)),'prior order changed')
   // The exercise's private receipt commits in PGlite. Recheck the separate
   // authenticated projection before the isolated transaction commits. This is not cross-DB atomicity.
+  // The issuing host has no agreed storage yet. Keep only a synthetic
+  // confirmation in this process, separate from browser storage. Stage it
+  // with the matching save and expose it only after the transaction returns.
+  let pending,issued,issuer
+  let available=true,lookups=0,saves=0
+  const lookup=()=>readCustomerReorderReceipt(()=>active,dealId,transact)
   const transact=async(owner,sourceId,run)=>{
     verify(same(owner,buyer) && sourceId===dealId,'bound owner and delivered case')
     const record=await originals(ctx)
     const {d,a,o,q,v,f}=record
     const {signed,shop}=projection(record,buyer)
     const inCase=caseTransaction(db,{scope:owner,catalog:()=>[shop],factoryNow:()=>Date.now()})
-    return inCase(async tx=>{
+    let staged
+    const outcome=await inCase(async tx=>{
       const result=await run({...tx,source:'synthetic',
+        async save(draft){
+          verify(!staged && !issued && pending && draft.requestId===pending.requestId &&
+            draft.fingerprint===pending.fingerprint && draft.dealId===caseId,'one matching server confirmation')
+          await tx.save(draft)
+          staged={actorId:owner.actorId,clientId:owner.clientId,sourceId,dealId:caseId,status:'accepted',
+            requestId:pending.requestId,proof:pending.proof}
+          saves++
+        },
+        async readIssued(scope,id,target){
+          verify(same(scope,buyer) && id===dealId && target===caseId,'server receipt assignment')
+          lookups++
+          if(!available)return null
+          return issued?{count:1,rows:[{...issued}]}:{count:0,rows:[]}
+        },
         records:{deal:d,agreement:a,offer:o,quote:q,variant:v,purchase:f},
         basis:async(scope,id)=>same(scope,buyer) && id===dealId?structuredClone(initial.basis):null,
         agreedLine:async(scope,ref)=>same(scope,buyer)&&same(ref,signed.ref)?signed:null,
@@ -282,9 +310,20 @@ async function runJourney(ctx,after){
       verify(last && same(last.deals,account.deals) && same(last.dates,account.dates),'last authenticated workspace')
       return result
     })
+    if(staged)issued=staged
+    return outcome
   }
   const session={after}
-  const bind=(id=dealId)=>bindCustomerReorder(()=>active,id,transact)
+  const bind=(id=dealId)=>{
+    const port=bindCustomerReorder(()=>active,id,transact)
+    return {...port,async prepareRecovery(requestId,fingerprint){
+      const proof=await port.prepareRecovery(requestId,fingerprint)
+      verify(proof && !pending && !issuer && id===dealId,'fresh server confirmation')
+      issuer=port
+      pending={requestId,fingerprint,proof}
+      return proof
+    }}
+  }
   const launch=await launchPortal(session,async()=>({bind,workspace,sourceId:dealId}))
   const v=await launch(390)
   const start='もう一度注文する',next='受付記録を確認'
@@ -329,11 +368,22 @@ async function runJourney(ctx,after){
   verify(other.companyId!==buyer.clientId && !other.deals.some(d=>d.id===dealId),'other company scope')
   await checkAccount(foreign,scope,false)
   active=foreign
-  verify(!await bind().recover(inquiry),'foreign read')
+  const prior=lookups
+  verify(!await bind().recover(inquiry) && same(await lookup(),{state:'held'}) && lookups===prior,'foreign read')
   active=await loginAgain()
   await checkAccount(active,scope,true)
   console.log('PASS HQ signed-in history / two customer sessions, 3 deliveries, 100 units, 2787 JPY and a closed proof. Other firm held. No new rights.')
   await showPortal(active)
+  // Fresh authenticated lookup takes only the original deal. Neither the
+  // previous session nor its IndexedDB inquiry is an input to lookup().
+  const expected={state:'review',requestId:before[0].draft.requestId,dealId:caseId,
+    fingerprint:before[0].draft.fingerprint}
+  available=false
+  verify(same(await lookup(),{state:'held'}),'issuing record unavailable')
+  available=true
+  const startReads=lookups
+  verify(same(await lookup(),expected) && lookups===startReads+2,'independent lookup on second login')
+  verify(same(await issuer.status(requestId),expected),'original session receipt before cancellation')
   verify(!await bind(caseId).recover(inquiry),'other case')
   verify(!await bind().status(held.requestId),'number alone')
   await v.fresh()
@@ -343,6 +393,11 @@ async function runJourney(ctx,after){
   verify(actions('status')===1 && actions('recover')===1 && actions('accept')===1 &&
     actions('inspect')===1 && same(before,await saved()),'read-only recovery')
   await v.fits()
+  issued.status='cancelled'
+  verify(same(await lookup(),{state:'held'}) && !await bind().recover(inquiry) &&
+    !await issuer.status(requestId),'cancellation holds all receipt routes')
+  verify(saves===1 && same(before,await saved()),'no retransmission or draft change after cancellation')
+  console.log('PASS HQ receipts / fresh login used original case only, missing issuer held, cancellation held 3 routes. Synthetic issuer, 1 save, 0 resends.')
   await verifyOriginal()
   verify(!((await active.auth.signOut({scope:'local'})).error),'end synthetic session')
   console.log('PASS HQ reorder / 2 independent customer logins, 3 inspected plans, 1 signed line at 20 units/carton, 1 offline draft, 1 lost reply, 1 lookup, 0 resends. Old order unchanged.')
