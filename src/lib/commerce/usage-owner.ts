@@ -1,6 +1,6 @@
-import { sameProduct, type PackingKey } from '../contracts/catalog'
+import { sameProduct, type CatalogOffer, type PackingKey } from '../contracts/catalog'
 import type { ClientScope, SupplyReader } from '../contracts/work'
-import { customerWorkspace } from '../portal/customer-workspace'
+import { customerWorkspace, type CustomerStock } from '../portal/customer-workspace'
 import { sameBuyer, stableStamp } from './checkout'
 import type { CheckoutSession } from './customer-checkout'
 import { isRecord, requestNumber, reviewFingerprint } from './draft'
@@ -63,12 +63,12 @@ export function bindUsagePublication(issuer:UsageIssuer|null){
 }
 
 function check(ok:unknown):asserts ok {if(!ok)throw Error('本人と使用量の最新版を確認してください')}
-async function buyer(db:CheckoutSession):Promise<ClientScope>{
+async function workspace(db:CheckoutSession){
   const {data,error}=await db.auth.getUser()
   check(!error&&requestNumber(data.user?.id))
   const ws=await customerWorkspace(db)
   check(ws.actorId===data.user.id&&requestNumber(ws.companyId))
-  return Object.freeze({role:'client',actorId:ws.actorId,clientId:ws.companyId})
+  return {owner:Object.freeze({role:'client',actorId:ws.actorId,clientId:ws.companyId}),items:ws.items}
 }
 
 // Private server binding. No purchase, quote or cart depends on a statement.
@@ -95,7 +95,8 @@ export async function readIssuedUsage(owner:ClientScope,master:Master|null,issue
 }
 
 type RetainRead=(signal:AbortSignal,checkedAt:number,untilMs:number)=>void
-type Access={db:CheckoutSession;selectedBuyer?:ClientScope;retain?:RetainRead}|
+type StockCheck=Readonly<{itemId:string;current:()=>boolean}>
+type Access={db:CheckoutSession;selectedBuyer?:ClientScope;retain?:RetainRead;stock?:StockCheck}|
   {owner:ClientScope;retain:RetainRead}
 function usageAccess(access:Access,master:Master|null,issuer:UsageIssuer|null){
   const held={state:'held'} as const,recheck={state:'recheck'} as const
@@ -111,7 +112,7 @@ function usageAccess(access:Access,master:Master|null,issuer:UsageIssuer|null){
       if(input&&!customer)return held
       const change=input&&structuredClone(input)
       const selectedBuyer=customer?access.selectedBuyer:undefined
-      const owner=customer?selectedBuyer??await buyer(access.db):Object.freeze({...access.owner})
+      const owner=customer?selectedBuyer??(await workspace(access.db)).owner:Object.freeze({...access.owner})
       check(!bound||sameBuyer(bound,owner))
       bound=owner
       const {sku,specRevision,unit}=master.product
@@ -124,7 +125,7 @@ function usageAccess(access:Access,master:Master|null,issuer:UsageIssuer|null){
         entered=true
         const signal=tx.invalidated
         const active=()=>signal instanceof AbortSignal&&!signal.aborted&&tx.invalidated===signal&&
-          (customer||sameBuyer(owner,access.owner))&&sameBuyer(owner,tx.owner)&&
+          (customer?!access.stock||access.stock.current():sameBuyer(owner,access.owner))&&sameBuyer(owner,tx.owner)&&
           stableStamp([tx.master.product,tx.master.packing])===selected&&
           stableStamp([master.product,master.packing])===selected
         check(active())
@@ -140,7 +141,8 @@ function usageAccess(access:Access,master:Master|null,issuer:UsageIssuer|null){
         // A customer sees only a comparison value, never the internal
         // evidence or grant. Compare inside the same locked transaction.
         const fingerprint=(row:Projection)=>reviewFingerprint({
-          stamp:stableStamp(['buyer-usage',owner,selected,permission,row.expected,row.current]),
+          stamp:stableStamp(['buyer-usage',owner,selected,permission,row.expected,row.current,
+            ...(customer&&access.stock?[access.stock.itemId]:[])]),
         })
         const expected=change&&'expected' in change?change.expected:structuredClone(prior.record.expected)
         if(change&&'version' in change)
@@ -158,7 +160,10 @@ function usageAccess(access:Access,master:Master|null,issuer:UsageIssuer|null){
           current=staged
         }
         const edition=current.invalidated
-        if(customer)check(sameBuyer(owner,await buyer(access.db)))
+        if(customer){
+          const latest=await workspace(access.db)
+          check(sameBuyer(owner,latest.owner)&&(!access.stock||stockUnit(latest.items,access.stock.itemId)===unit))
+        }
         verify=()=>{
           const now=tx.nowMs()
           check(active()&&now>=nowMs&&grant.invalidated===consent&&!consent.aborted&&
@@ -174,7 +179,7 @@ function usageAccess(access:Access,master:Master|null,issuer:UsageIssuer|null){
         result=verify()
         validated=true
       })
-      check(validated&&result)
+      check(validated&&result&&(!customer||!access.stock||access.stock.current()))
       uncertain=false
       return {state:'read',...result,...(version?{version}:{})} as const
     }catch{
@@ -186,25 +191,65 @@ function usageAccess(access:Access,master:Master|null,issuer:UsageIssuer|null){
 
 export type BuyerUsageCommand=Readonly<{kind:'read'}|({version:string}&UsageCommand)>
 
+export type StockUsageResolver=(owner:ClientScope,itemId:string)=>Promise<Readonly<{
+  scope:ClientScope;itemId:string;offer:CatalogOffer;invalidated:AbortSignal
+}>|null>
+
+function stockUnit(items:readonly CustomerStock[],itemId:string){
+  const matches=items.filter(item=>item.id===itemId)
+  check(matches.length===1)
+  return matches[0].unit
+}
+
+// An inventory row selects a product, never a consumption amount. Its
+// assignment must remain current through the statement owner's commit.
+export function bindStockUsageAction(session:()=>Promise<CheckoutSession>,displayed:ClientScope,itemId:string,
+  resolve:StockUsageResolver|null,issuer:UsageIssuer|null){
+  if(typeof window!=='undefined'||!issuer||typeof resolve!=='function'||typeof issuer.transact!=='function')return null
+  const expected=Object.freeze({...displayed}),transact=issuer.transact
+  return buyerUsageAction(session,issuer,async(owner,items)=>{
+    check(sameBuyer(owner,expected)&&requestNumber(itemId)&&issuer.transact===transact)
+    const unit=stockUnit(items,itemId)
+    const row=await resolve(owner,itemId)
+    check(row&&row.offer.packing&&row.offer.product.unit===unit&&row.offer.packing.unit===unit)
+    const {invalidated,offer}=row
+    const stamp=stableStamp([offer.product,offer.packing])
+    const current=()=>invalidated instanceof AbortSignal&&!invalidated.aborted&&row.invalidated===invalidated&&
+      issuer.transact===transact&&row.itemId===itemId&&sameBuyer(owner,row.scope)&&
+      stableStamp([row.offer.product,row.offer.packing])===stamp
+    return {offer,stock:{itemId,current}}
+  })
+}
+
 // Private composition for a selected catalog edition. The browser cannot
 // select a buyer or supply its own product, permission or storage adapter.
 export function createBuyerUsageAction(session:()=>Promise<CheckoutSession>,selection:PackingKey,
   catalog:SupplyReader|null,issuer:UsageIssuer|null,retain?:RetainRead){
   const {sku,specRevision,packingRevision}=selection
+  return buyerUsageAction(session,issuer,catalog?(async owner=>{
+    const offer=await catalog.offer(owner,{sku,specRevision})
+    check(offer?.packing&&sameProduct(offer.product,{sku,specRevision})&&offer.packing.packingRevision===packingRevision)
+    return {offer}
+  }):null,retain)
+}
+
+function buyerUsageAction(session:()=>Promise<CheckoutSession>,issuer:UsageIssuer|null,
+  select:((owner:ClientScope,items:readonly CustomerStock[])=>Promise<{offer:CatalogOffer;stock?:StockCheck}>)|null,
+  retain?:RetainRead){
   const held={state:'held'} as const
   return async (input:BuyerUsageCommand)=>{
     try{
-      if(typeof window!=='undefined'||!catalog||!issuer)return held
+      if(typeof window!=='undefined'||!select||!issuer)return held
       const command=structuredClone(input)
       if(command.kind==='read')check(isRecord(command,['kind']))
       else check((command.kind==='share'?isRecord(command,['kind','version','agreed','usage']):
         command.kind==='withdraw'&&isRecord(command,['kind','version']))&&
         typeof command.version==='string'&&/^[a-f0-9]{64}$/.test(command.version))
-      const db=await session(),owner=await buyer(db)
-      const offer=await catalog.offer(owner,{sku,specRevision})
-      check(offer?.packing&&sameProduct(offer.product,{sku,specRevision})&&offer.packing.packingRevision===packingRevision)
+      const db=await session(),{owner,items}=await workspace(db)
+      const {offer,stock}=await select(owner,items)
+      check(!stock||stock.current())
       const master=structuredClone({product:offer.product,packing:offer.packing})
-      const access=usageAccess({db,selectedBuyer:owner,retain},master,issuer)
+      const access=usageAccess({db,selectedBuyer:owner,retain,stock},master,issuer)
       const result=await access(command.kind==='read'?undefined:{version:command.version,
         command:command.kind==='withdraw'?{kind:'withdraw'}:{kind:'share',agreed:command.agreed,usage:command.usage}})
       if(result.state!=='read')return result

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import type { CheckoutSession } from '../src/lib/commerce/customer-checkout'
 import { bindBuyerSession } from '../src/lib/commerce/buyer-session'
 import { readUsageStatement, type UsageOriginals, type UsageCommand } from '../src/lib/commerce/usage'
-import { bindBuyerUsage, bindUsagePublication, createBuyerUsageAction, readIssuedUsage, type UsageIssuer } from '../src/lib/commerce/usage-owner'
+import { bindBuyerUsage, bindStockUsageAction, bindUsagePublication, createBuyerUsageAction, readIssuedUsage, type UsageIssuer } from '../src/lib/commerce/usage-owner'
 import { sampleUsageContext } from './fixtures/commerce-usage'
 import { comparePurchase } from '../src/lib/commerce/purchase-comparison'
 import { storageShop } from './fixtures/commerce-storage'
@@ -17,14 +17,17 @@ function fixture(){
     product:{...offer.product,basis:{kind:'approved' as const,reference:'test-product'}},
     packing:{...offer.packing,basis:{kind:'approved' as const,reference:'test-packing'}},
   }
-  const state={actor:scope.actorId,lost:false,stop:false,saves:0}
+  const state={actor:scope.actorId,company:scope.clientId,lost:false,stop:false,saves:0,
+    items:[] as {id:string;unit:string}[],beforeValidate:()=>{}}
   const db={
     auth:{async getUser(){return {data:{user:{id:state.actor}},error:null}}},
     rpc(name:string){
       assert.equal(name,'phase1_customer_workspace')
-      const page=[{section:'account',id:'account',company_id:scope.clientId,ordinal:0,payload:{
-        id:scope.actorId,profileId:scope.actorId,role:'client',company:'合成法人',orders:[],dateMode:'inline',dates:{}}}]
-      return {order(){return this},range(){return {data:page,count:1,error:null}}}
+      const page=[{section:'account',id:'account',company_id:state.company,ordinal:0,payload:{
+        id:scope.actorId,profileId:scope.actorId,role:'client',company:'合成法人',orders:[],dateMode:'inline',dates:{}}},
+        ...state.items.map((item,i)=>({section:'stock',id:'stock:'+item.id,company_id:state.company,ordinal:i+1,
+          payload:{...item,quantity_on_hand:777,reserved_quantity:0}}))]
+      return {order(){return this},range(){return {data:page,count:page.length,error:null}}}
     },
   } as unknown as CheckoutSession
   const {evidenceId,consentId,consentRevision}=permission
@@ -49,6 +52,7 @@ function fixture(){
         return true
       }})
     if(state.stop)grant.abort()
+    state.beforeValidate()
     validate()
     if(staged!==row){
       state.saves++
@@ -61,6 +65,76 @@ function fixture(){
   const read=()=>readUsageStatement(scope,master,originals)
   return {db,master,issuer,permission,scope,expected,state,read}
 }
+
+test('見積が閉じた後も本人の在庫から申告の原入力を確認し、訂正・撤回を補充へ反映する',async()=>{
+  const {db,master,scope,issuer,state}=fixture()
+  const publication=bindUsagePublication(issuer)!
+  const id=randomUUID(),unit=master.product.unit
+  state.items=[{id,unit}]
+  const resolve=async()=>({scope,itemId:id,offer:{...master,price:null},invalidated:new AbortController().signal})
+  const open=()=>bindStockUsageAction(async()=>db,scope,id,resolve,publication.declarations)!
+  const supply=()=>publication.declaration(scope,master)
+  const initial=await open()({kind:'read'})
+  assert.ok(initial.state==='read'&&initial.usage===null)
+  const usage={period:'month',text:'1.000000'} as const
+  state.lost=true
+  assert.deepEqual(await open()({kind:'share',version:initial.version,agreed:true,usage}),{state:'recheck'})
+  state.lost=false
+  const first=await open()({kind:'read'}),supplied=await supply()
+  assert.ok(first.state==='read'&&supplied)
+  assert.deepEqual(first,{state:'read',version:first.version,unit,usage})
+  const correction={kind:'share',version:first.version,agreed:true,usage:{period:'day',text:'0.25'}} as const
+  const revised=await open()(correction),latest=await supply()
+  assert.ok(revised.state==='read'&&supplied.invalidated.aborted&&latest?.statement.revision===2)
+  assert.deepEqual(revised.usage,correction.usage)
+  assert.deepEqual(await open()(correction),{state:'held'})
+  const removed=await open()({kind:'withdraw',version:revised.version})
+  assert.ok(removed.state==='read'&&removed.usage===null&&latest.invalidated.aborted)
+  assert.equal(await supply(),null)
+  assert.equal(state.saves,3)
+  assert.deepEqual(state.items,[{id,unit}])
+})
+
+test('在庫の本人・会社・一意な品目と単位を固定し、他の在庫の照合版や確定直前の任命失効を拒む',async()=>{
+  const {db,master,scope,issuer,state}=fixture()
+  const id=randomUUID(),other=randomUUID(),unit=master.product.unit
+  const assignment=new AbortController(),session=async()=>db
+  const mapped={scope,itemId:id,offer:{...master,price:null},invalidated:assignment.signal}
+  let calls=0
+  const resolve=async()=>{calls++;return mapped}
+  const read={kind:'read'} as const,held={state:'held'}
+  assert.equal(bindStockUsageAction(session,scope,id,null,issuer),null)
+  assert.equal(bindStockUsageAction(session,scope,id,resolve,null),null)
+  const action=bindStockUsageAction(session,scope,id,resolve,issuer)!
+  state.items=[{id:other,unit}]
+  assert.deepEqual(await action(read),held)
+  state.items=[{id,unit},{id,unit}]
+  assert.deepEqual(await action(read),held)
+  state.items=[{id,unit},{id:other,unit}]
+  state.company=randomUUID()
+  assert.deepEqual(await action(read),held)
+  state.company=scope.clientId
+  assert.deepEqual(await bindStockUsageAction(session,{...scope,actorId:randomUUID()},id,resolve,issuer)!(read),held)
+  assert.equal(calls,0)
+  state.items[0].unit='別単位'
+  assert.deepEqual(await action(read),held)
+  state.items[0].unit=unit
+  mapped.scope={...scope,clientId:randomUUID()}
+  assert.deepEqual(await action(read),held)
+  mapped.scope=scope
+  mapped.itemId=other
+  assert.deepEqual(await action(read),held)
+  const otherRow=await bindStockUsageAction(session,scope,other,resolve,issuer)!(read)
+  mapped.itemId=id
+  const row=await action(read)
+  assert.ok(row.state==='read'&&otherRow.state==='read')
+  const share={kind:'share',agreed:true,usage:{period:'day',text:'2'},version:row.version} as const
+  assert.deepEqual(await action({...share,version:otherRow.version}),held)
+  state.beforeValidate=()=>assignment.abort()
+  assert.deepEqual(await action(share),{state:'recheck'})
+  assert.deepEqual(await action(read),held)
+  assert.equal(state.saves,0)
+})
 
 test('本人の任意申告は最新版だけを更新。応答不明は再照会し、訂正・撤回後の旧版を補充へ渡さない',async()=>{
   const {db,master,issuer,scope,expected,state,read}=fixture()
