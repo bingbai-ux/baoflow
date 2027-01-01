@@ -1,6 +1,6 @@
-// The existing isolated pair supplies real test logins only. The PDF, later
-// drawing, preview grant and catalog decisions remain in memory. None links
-// the sample to either of the two signed purchase orders or their quotes.
+// The isolated pair supplies test logins. Its catalog is never linked to
+// either cup order. The separate multi-product case retains the selected
+// synthetic film row, offer and internal permission before customer review.
 import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
@@ -45,8 +45,9 @@ function supplement(original){
 }
 
 // One independent supplier line, retained in memory for this exercise.
-async function verifyFilm(staff,client,actorId){
-  const {base,next:edition}=await filmEditions()
+/** @param {Parameters<typeof filmEditions>[0]} [receipt] */
+async function verifyFilm(staff,client,actorId,receipt){
+  const {base,next:edition}=await filmEditions(receipt)
   const {id}=base
   /** @typedef {import('../src/lib/product/catalog-adoption.ts').FilmCatalogStore} FilmStore */
   /** @type {Map<string, NonNullable<Awaited<ReturnType<FilmStore['read']>>>>} */
@@ -108,8 +109,37 @@ async function verifyFilm(staff,client,actorId){
   assert.deepEqual([result.drawingVerified,result.physicalVerified,result.rightsVerified,
     result.publish,result.purchase,result.manufacture],[false,false,false,false,false,false])
   assert.deepEqual([saves,decisions,retained()],[2,1,true])
-  assert.equal(entries.get(edition.id)?.decision?.action,'adopt')
+  const decision=entries.get(edition.id)?.decision
+  assert.ok(decision?.action==='adopt'&&edition.diagram)
   console.log('PASS HQ film / admin registered a synthetic row, adopted only the later drawing edition for comparison. Buyer excluded. No publication, purchase or production.')
+  return {store,base,edition,decision}
+}
+
+// Synthetic quote-side retention and a separate, revocable permission for
+// this row alone. Use the submitted factory line and original confirmation,
+// never the later purchase or the selectedFilmLine projection being checked.
+export async function retainFilmSelection({staff,client,actorId,salesId,key,supply,diagram}){
+  assert.ok(process.env.BAO_TEST_STACK==='isolated'&&staff!==client&&actorId!==salesId&&
+    [staff,client].every(db=>['http://127.0.0.1:56081','http://127.0.0.1:56081/'].includes(db.supabaseUrl)))
+  const {factoryId,specRevision}=key
+  const {store,base,edition,decision}=await verifyFilm(staff,client,actorId,{factoryId,specRevision,diagram})
+  assert.ok(edition.diagram&&same(diagram,edition.diagram))
+  const comparison={id:randomUUID(),revision:randomUUID()}
+  const retained=structuredClone({key,decision,salesId,supply,comparison})
+  const permission=new AbortController()
+  const grant=structuredClone({...comparison,purpose:/** @type {const} */('film-comparison'),salesId,key,
+    registeredId:base.id,originalId:edition.id,decisionId:decision.id,drawing:edition.diagram,
+    row:edition.row,validFrom:edition.validFrom,expiresAt:edition.expiresAt})
+  assert.deepEqual([grant.row.version,grant.row.page,grant.row.row,grant.row.quantityUnit],['F1',1,2,'kg'])
+  /** @type {import('../src/lib/product/catalog-adoption.ts').FilmCatalogStore} */
+  const catalog={
+    read:store.read,
+    async forQuote(selected){return same(selected,retained.key)?[structuredClone(retained)]:null},
+    async comparison(selected){
+      return same(selected,grant.key)?{grant:structuredClone(grant),invalidated:permission.signal}:null
+    },
+  }
+  return {catalog,revoke:()=>permission.abort()}
 }
 
 export async function verifyCatalog({staff,client,actorId}){

@@ -41,7 +41,8 @@ if((process.argv.length!==2 && !film && !integrated) || process.env.BAO_TEST_STA
     git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be') ||
   [file,'.next',...(supplierScreen?['supplier.png']:[]),...(supply?[clock]:[]),...(referral?['referral.png']:[]),...(supplyScreen?['replenishment.png']:[]),...(business?['finance.png','quality.png','purchases.png','account.png','handoff.png','shipment.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Expected the pinned isolated integration workspace')
-for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),
+for(const path of [...(film?[multi,'src/lib/product/film-order.ts','src/lib/product/catalog-adoption.ts',
+  'tests/hq-catalog.mjs','tests/fixtures/product-adoption.ts']:[]),
   ...(business&&!accounts?['src/lib/product/shipment.ts']:[]),
   ...(operationsScreen?['tests/hq-operations-screen.mjs','tests/hq-operations-source.mjs']:[]),
   ...(referral?['tests/hq-case-referral.mjs']:[]),
@@ -375,14 +376,38 @@ ${lines(604,608)}
   console.log('PASS HQ pair shipment / one inspection held. Both delivered, 5066 + 507 = 5573 JPY. No single-line reorder.')
 })
 `
-// Use the actual #9 selection after approval. The pending branch must
-// stop before issuance, so it never calls the purchase-based reader.
+// Retain the exact #9 selection before the customer looks at the offer.
+// A pending request must still stop before the quotation and PO reads.
 function filmExample(){
   const source=readFileSync(multi,'utf8')
   const anchor='  const otherOrder=issued.find(o=>o.factory_id===factories[0])!'
-  if(source.split(anchor).length!==2)throw Error('Missing unique selected purchase')
-  return source.replace(anchor,anchor+`
+  const draft='  await expect(sendPrice).toBeEnabled()'
+  if([draft,anchor].some(key=>source.split(key).length!==2))throw Error('Expected the original quote and purchase')
+  return source.replace(draft,draft+`
   const {readFilmOrderCheck}=await import('../../src/lib/product/film-order')
+  const {retainFilmSelection}=await import('../hq-catalog.mjs')
+  const registrar=await account('catalog','admin')
+  const roll=variants[5],chosen=selected[2]
+  const replies=late.filter(line=>line.variant_id===roll.variant_id&&line.quantity===300)
+  expect(replies).toHaveLength(1)
+  const confirmedFilm=await checked(sales.rpc('phase1_confirmation_state',{p_deal_id:deal}))
+  expect(confirmedFilm).toMatchObject({current:true,stale:false})
+  expect(chosen).toMatchObject({quantity:300,moq:100,quantity_unit:'kg',
+    factory_response:{line:replies[0],invitation_id:invitation(1).invitationId}})
+  const keyAtQuote={dealId:deal,companyId:company,factoryId:factories[1],quoteId:chosen.id,
+    productId:roll.product_id,variantId:roll.variant_id,specRevision:roll.spec_revision,priceRevision:chosen.price_revision,
+    quantity:300,quantityUnit:'kg',invitationId:invitation(1).invitationId,
+    confirmationId:confirmedFilm.latestId,revision:confirmedFilm.revision}
+  const filmSource=await retainFilmSelection({staff:registrar,client:customer,actorId:sessions.get('catalog')!.user.id,
+    salesId:sessions.get('sales')!.user.id,key:keyAtQuote,supply:replies[0].supply_terms,
+    diagram:{id:drawing.id,version:'B',sha256:drawing.sha256}})
+  const proposed={id:deal,quote:chosen.id}
+  const compared=await readFilmOrderCheck(sales,proposed,filmSource.catalog)
+  expect(compared).toMatchObject({state:'questions',catalog:'adopted',quantity:300,unit:'kg',
+    manufacture:false,purchase:false,publish:false,rightsVerified:false,drawingVerified:false,physicalVerified:false})
+  expect(await readFilmOrderCheck(customer,proposed,filmSource.catalog)).toMatchObject({state:'held'})
+  console.log('PASS HQ film quote / synthetic F1 page 1 row 2 and uploaded drawing B retained before customer review.')
+`).replace(anchor,anchor+`
   const filmKey={id:deal,order:filmOrder.id}
   const noPermission={manufacture:false,purchase:false}
   const hidden={state:'held',...noPermission}
@@ -394,7 +419,13 @@ function filmExample(){
     machine:{widthMm:350,coreMm:76,thicknessMicrons:60},print:{side:'外巻き',pitchMm:200},
     roll:{spliceLimit:0,tape:'なし'}
   })
-  console.log('PASS HQ film / selected 300 kg, width 350 mm, pitch 200 mm. Other product, buyer and factory held.')
+  expect(await readFilmOrderCheck(sales,filmKey,filmSource.catalog)).toEqual(compared)
+  expect(await readFilmOrderCheck(sales,{id:deal,order:otherOrder.id},filmSource.catalog)).toEqual(hidden)
+  expect(await readFilmOrderCheck(factoryB,filmKey,filmSource.catalog)).toEqual(hidden)
+  filmSource.revoke()
+  expect(await readFilmOrderCheck(sales,filmKey,filmSource.catalog)).toEqual(hidden)
+  expect(await readFilmOrderCheck(sales,proposed,filmSource.catalog)).toEqual(hidden)
+  console.log('PASS HQ film / 300 kg, width 350 mm, pitch 200 mm. Same comparison in offer and PO. Revocation hides both.')
 `)
 }
 // A second case belongs to a separate, newly created synthetic administrator.
