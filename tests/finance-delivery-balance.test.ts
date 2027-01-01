@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
-import { readDeliveryBalance } from '../src/lib/finance/delivery-balance'
+import { readDeliveryBalance, readOrderStock } from '../src/lib/finance/delivery-balance'
 
-const ref={clientId:'client',dealId:'case',agreementId:'signed',seq:1}
+const uuid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
+const ref={clientId:uuid(1),dealId:uuid(2),agreementId:'signed',seq:1}
 const today='2027-01-07',received='2027-01-05'
 const terms={mode:'half_prepaid',balance_due:'after_delivery',upfront_jpy:'1394',shipment_required_jpy:'1394',
   total_jpy:'2787',rounding:'half_upfront_ceil_yen'}
@@ -55,7 +56,7 @@ function project(row:unknown,fields:string):unknown{
   if(!row)return null
   return Object.fromEntries(fields.split(/,(?![^()]*\))/).map(field=>{
     const [key,path]=field.split(/[(:]/)
-    if(field.includes('('))return [key,project((row as Record<string,unknown>)[key],field.slice(key.length+1,-1))]
+    if(field.includes('('))return [key,project((row as Record<string,unknown>)[key],field.slice(field.indexOf('(')+1,-1))]
     const value=(path??key).split(/->>?/).reduce<unknown>((v,k)=>(v as Record<string,unknown>)?.[k],row)
     return [key,value==null?null:path?.includes('->>')?String(value):value]
   }))
@@ -82,8 +83,118 @@ function local(x:Data,hook?:Hook,actor:string|null='sales',noCount?:string){
     auth:{autoRefreshToken:false,persistSession:false,detectSessionInUrl:false}})
   const db={auth:{getUser:async()=>({data:{user:actor?{id:actor}:null},error:null})},
     from:client.from.bind(client)} as unknown as SupabaseClient
-  return {requests,read:()=>readDeliveryBalance(db,ref,today)}
+  return {db,requests,read:()=>readDeliveryBalance(db,ref,today)}
 }
+
+// Same signed order as the delivery examples. The last plan sends 20 rather
+// than 60, leaving 40 for one warehouse receipt. One defect was rechecked.
+function splitOrder(){
+  const x=example()
+  const actor=uuid(3),po=uuid(4),item=uuid(5),shipment=uuid(6)
+  const arrived='2027-01-05T12:00:00Z',shipped='2027-01-06T12:00:00Z'
+  x.deals[0].simple_status='in_production'
+  x.profiles[0].id=x.deals[0].sales_user_id=actor
+  x.shipment_plans[2]=plan('p3',20)
+  x.fulfillment_inspections[4].accepted=x.shipment_customer_receipts[4].quantity=20
+  x.factory_purchase_orders[0].id=x.fulfillment_lots[0].order_id=po
+  for(const p of x.shipment_plans)p.order_id=po
+  const selected={id:item,client:ref.clientId,deal:ref.dealId,unit:'個',quantity:30,cartons:null,updatedAt:shipped}
+  const movement={item_id:item,quantity_unit:'個',cartons_delta:null,created_by:actor}
+  const request=(n:number,quantity:number,sent=false)=>({item_id:item,id:uuid(n),request_id:uuid(100+n),quantity,
+    request:{id:uuid(100+n),client_id:ref.clientId,status:sent?'shipped':'confirmed',updated_at:shipped,
+      confirmed_by:actor,shipped_by:sent?actor:null,shipped_at:sent?shipped:null}})
+  const inbound=(cancelled:boolean)=>{
+    const id=cancelled?uuid(7):shipment
+    return {id,...owner,purchase_order_id:po,status:cancelled?'cancelled':'received',
+      received_by:cancelled?null:actor,received_at:cancelled?null:arrived,
+      inbound_shipment_items:[{id:uuid(cancelled?8:9),shipment_id:id,item_id:cancelled?null:item,quantity_unit:'個',
+        expected_quantity:40,received_quantity:cancelled?null:40,received_cartons:null as number|null}]}
+  }
+  const data={...x,inventory_items:[{...owner,id:item,unit:'個',quantity_on_hand:30,cartons_on_hand:null,
+    cartons_verified:false,updated_at:shipped}],
+    inventory_transactions:[
+      {...movement,...deal,id:uuid(10),tx_type:'inbound',quantity_delta:40,occurred_on:received,created_at:arrived},
+      {...movement,deal_id:null,id:uuid(11),tx_type:'outbound',quantity_delta:-10,occurred_on:'2027-01-06',created_at:shipped}],
+    shipment_request_items:[request(12,4),request(13,10,true)],inbound_shipments:[inbound(false)]}
+  return {actor,data,selected,cancelled:inbound(true),extra:request(14,5)}
+}
+
+const split={state:'read',unit:'個',ordered:100,
+  direct:{planned:60,accepted:60,openDefects:0,resolvedDefects:1,planCount:3,receivedCount:3},
+  stock:{received:40,outbound:10,onHand:30,reserved:4,available:26,consumed:null,counted:null,cartons:null,movementCount:2}}
+
+for(const cancelled of [false,true])test('同一発注の直送60個と入庫40個。'+(cancelled?'未入庫の取消後に作り直した予定':'通常の入庫'),async()=>{
+  const s=splitOrder()
+  if(cancelled)s.data.inbound_shipments.push(s.cancelled)
+  const source=local(s.data,undefined,s.actor)
+  assert.deepEqual(await readOrderStock(source.db,ref,today,s.selected),split)
+  for(const table of ['order_agreements','shipment_plans','inbound_shipments','inventory_transactions','shipment_request_items'])
+    assert.equal(source.requests.filter(r=>r.table===table).length,2,table)
+  const reads=source.requests.map(r=>r.table).filter(t=>t==='order_agreements'||t==='shipment_request_items')
+  assert.deepEqual(reads,['order_agreements','shipment_request_items','order_agreements','shipment_request_items'])
+})
+
+for(const change of ['引当追加','在庫選択変更'])test('同一発注の注文再照合中に'+change+'で保留',async()=>{
+  const s=splitOrder()
+  let changed=false
+  const source=local(s.data,(table,n)=>{
+    if(table!=='order_agreements'||n!==2)return
+    changed=true
+    if(change==='引当追加')s.data.shipment_request_items.push(s.extra)
+    else s.selected.id=uuid(42)
+  },s.actor)
+  const result=await readOrderStock(source.db,ref,today,s.selected)
+  assert.ok(changed)
+  assert.deepEqual(result,{state:'held'})
+  if(change==='引当追加'){
+    const next=local(s.data,undefined,s.actor)
+    assert.deepEqual(await readOrderStock(next.db,ref,today,s.selected),{
+      ...split,stock:{...split.stock,reserved:9,available:21}})
+  }
+})
+
+test('同一発注でも取消に受入記録が残る、別の納品先、実績不明、追加入庫は保留',async()=>{
+  const edits:((s:ReturnType<typeof splitOrder>)=>void)[]=[
+    s=>s.cancelled.received_by=s.actor,
+    s=>s.cancelled.received_at=s.selected.updatedAt,
+    s=>s.cancelled.client_id=uuid(50),
+    s=>s.cancelled.deal_id=uuid(51),
+    s=>s.cancelled.inbound_shipment_items[0].item_id=uuid(52),
+    s=>s.cancelled.inbound_shipment_items[0].received_quantity=0,
+    s=>s.cancelled.inbound_shipment_items[0].received_quantity=40,
+    s=>s.cancelled.inbound_shipment_items[0].received_cartons=1,
+    s=>s.cancelled.inbound_shipment_items=[],
+    s=>s.cancelled.status='in_transit',
+    s=>s.data.inbound_shipments[0].inbound_shipment_items[0].received_quantity=null,
+    s=>s.data.inbound_shipments[0].inbound_shipment_items[0].received_quantity=39,
+    s=>s.data.inbound_shipments[0].purchase_order_id=uuid(53),
+    s=>s.data.inbound_shipments.splice(0,1),
+    s=>s.data.inventory_transactions.push({...s.data.inventory_transactions[0],id:uuid(54)}),
+    s=>s.data.inbound_shipments.push({...s.data.inbound_shipments[0],id:uuid(55),inbound_shipment_items:[
+      {...s.data.inbound_shipments[0].inbound_shipment_items[0],id:uuid(56),shipment_id:uuid(55)}]}),
+  ]
+  for(const [n,edit] of edits.entries()){
+    const s=splitOrder()
+    s.data.inbound_shipments.push(s.cancelled)
+    edit(s)
+    const src=local(s.data,undefined,s.actor)
+    assert.deepEqual(await readOrderStock(src.db,ref,today,s.selected),{state:'held'},'case '+n)
+  }
+})
+
+test('同一発注の再読で取消行だけが変化した場合や審査対象の変更も保留',async()=>{
+  for(const change of ['cancelled','agreement','selection']){
+    const s=splitOrder()
+    s.data.inbound_shipments.push(s.cancelled)
+    const src=local(s.data,(table,n)=>{
+      if(n!==2)return
+      if(table==='inbound_shipments'&&change==='cancelled')s.cancelled.inbound_shipment_items[0].expected_quantity--
+      if(table==='order_agreements'&&change==='agreement')s.data.order_agreements[0].snapshot.revision='new'
+      if(table==='inventory_items'&&change==='selection')s.selected.quantity--
+    },s.actor)
+    assert.deepEqual(await readOrderStock(src.db,ref,today,s.selected),{state:'held'},change)
+  }
+})
 const line={unit:'個',ordered:100,planned:100,accepted:100,openDefects:0,resolvedDefects:1,planCount:3,receivedCount:3}
 const expected={state:'read',delivery:'delivered',warehouseOnHand:null,lines:[line]}
 async function held(edits:Edit[]){

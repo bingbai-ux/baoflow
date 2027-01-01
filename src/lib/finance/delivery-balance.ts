@@ -201,25 +201,31 @@ function project(data:Evidence,scope:Scope,ref:OrderRef,today:string){
 
 type Delivery=ReturnType<typeof project>
 
-// Observe the same accepted version around any warehouse lookup. The #9
-// allocation guard caps direct plans and warehouse receipts together.
+// Interleave the two observations: order, stock, order, stock. An allocation
+// committed during the second order read can change without a stock version
+// change. Each comparison ends at its own last read, never at a future save.
 async function checkDelivery<T>(db:SupabaseClient,reference:OrderRef,today:string,
-  projectResult:(view:Delivery,first:Evidence,scope:Scope,ref:OrderRef)=>Promise<T>){
+  projectResult:(view:Delivery,order:{first:Evidence;scope:Scope;ref:OrderRef;recheck:()=>Promise<void>})=>Promise<T>){
   try{
     check(typeof today==='string' && isoDay(today),reason)
     const ref=structuredClone(reference)
     const scope=await readReceiptScope(db,ref)
     const first=await evidence(db,ref,scope)
-    const result=await projectResult(project(first,scope,ref,today),first,scope,ref)
-    check(stableSnapshot(first)===stableSnapshot(await evidence(db,ref,scope)) &&
-      stableSnapshot(scope)===stableSnapshot(await readReceiptScope(db,ref)) &&
-      stableSnapshot(ref)===stableSnapshot(reference),reason)
+    async function recheck(){
+      check(stableSnapshot(first)===stableSnapshot(await evidence(db,ref,scope)) &&
+        stableSnapshot(scope)===stableSnapshot(await readReceiptScope(db,ref)),reason)
+    }
+    const result=await projectResult(project(first,scope,ref,today),{first,scope,ref,recheck})
+    check(stableSnapshot(ref)===stableSnapshot(reference),reason)
     return result
   }catch{return {state:'held'} as const}
 }
 
 export function readDeliveryBalance(db:SupabaseClient,reference:OrderRef,today:string){
-  return checkDelivery(db,reference,today,async view=>view)
+  return checkDelivery(db,reference,today,async(view,{recheck})=>{
+    await recheck()
+    return view
+  })
 }
 
 // A selected warehouse item is not a customer delivery. Only report the
@@ -228,13 +234,13 @@ export function readDeliveryBalance(db:SupabaseClient,reference:OrderRef,today:s
 export async function readOrderStock(db:SupabaseClient,reference:OrderRef,today:string,
   selected:Parameters<typeof readAllocatedStock>[1]){
   const item={...selected}
-  return checkDelivery(db,reference,today,async(view,first,scope,ref)=>{
+  return checkDelivery(db,reference,today,async(view,{first,scope,ref,recheck})=>{
     check(first.orders.length===1 && view.lines.length===1 && item.deal===ref.dealId &&
       item.client===ref.clientId,reason)
     const [line]=view.lines
     const due=line.ordered-line.planned
     check(amount(due,1) && line.unit===item.unit,reason)
-    const stock=await readAllocatedStock(db,item,{actor:scope.actorId,orderId:first.orders[0].id,due,unit:line.unit})
+    const stock=await readAllocatedStock(db,item,{actor:scope.actorId,orderId:first.orders[0].id,due,unit:line.unit},recheck)
     check(stableSnapshot(item)===stableSnapshot(selected),reason)
     return {state:'read',unit:line.unit,ordered:line.ordered,direct:{planned:line.planned,accepted:line.accepted,
       openDefects:line.openDefects,resolvedDefects:line.resolvedDefects,planCount:line.planCount,receivedCount:line.receivedCount},

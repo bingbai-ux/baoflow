@@ -126,9 +126,9 @@ function reconcile(item:Version,verified:boolean|null,{movements,lines}:Awaited<
 
 type Allocation=Readonly<{actor:string;orderId:string;due:number;unit:string}>
 type Inbound={id:string;client_id:string;deal_id:string;purchase_order_id:string;status:string;
-  received_by:string;received_at:string;
-  inbound_shipment_items:Array<{id:string;shipment_id:string;item_id:string;quantity_unit:string;
-    expected_quantity:number;received_quantity:number;received_cartons:number|null}>}
+  received_by:string|null;received_at:string|null;
+  inbound_shipment_items:Array<{id:string;shipment_id:string;item_id:string|null;quantity_unit:string;
+    expected_quantity:number;received_quantity:number|null;received_cartons:number|null}>}
 
 // The PO is a direct link. Do not identify goods by their description, unit or
 // price. Only support one clean receipt into a dedicated item for this order.
@@ -137,36 +137,53 @@ async function allocation(db:SupabaseClient,item:Version,link:Allocation){
     'id,client_id,deal_id,purchase_order_id,status,received_by,received_at,'+
     'inbound_shipment_items(id,shipment_id,item_id,quantity_unit,expected_quantity,received_quantity,received_cartons)',
     {count:'exact'}).eq('purchase_order_id',link.orderId).order('id').range(from,to).returns<Inbound[]>())
-  check(!rows.error && rows.rows.length===1,mismatch)
-  const [receipt]=rows.rows
-  check(uuid(receipt.id) && receipt.client_id===item.client && receipt.deal_id===item.deal &&
-    receipt.purchase_order_id===link.orderId && receipt.status==='received' &&
-    uuid(receipt.received_by) && Array.isArray(receipt.inbound_shipment_items) &&
-    receipt.inbound_shipment_items.length===1,mismatch)
-  const [line]=receipt.inbound_shipment_items
-  check(uuid(line.id) && line.shipment_id===receipt.id && line.item_id===item.id &&
-    line.quantity_unit===link.unit && line.expected_quantity===link.due && line.received_quantity===link.due &&
-    (line.received_cartons===null || quantity(line.received_cartons)),mismatch)
-  return receipt
+  check(!rows.error,mismatch)
+  const ids=new Set<string>()
+  let receipt:Inbound|undefined
+  for(const plan of rows.rows){
+    check(uuid(plan.id) && plan.client_id===item.client && plan.deal_id===item.deal &&
+      plan.purchase_order_id===link.orderId && Array.isArray(plan.inbound_shipment_items) &&
+      plan.inbound_shipment_items.length===1,mismatch)
+    const [line]=plan.inbound_shipment_items
+    check(uuid(line.id) && !ids.has(line.id) && line.shipment_id===plan.id &&
+      line.quantity_unit===link.unit && isInventoryInteger(line.expected_quantity,1),mismatch)
+    ids.add(line.id)
+    // #9 excludes cancelled plans from the allocation. Verify the original
+    // plan had no receipt; even a recorded zero is different from SQL null.
+    if(plan.status==='cancelled'){
+      check(plan.received_by===null && plan.received_at===null &&
+        (line.item_id===null || line.item_id===item.id) &&
+        line.received_quantity===null && line.received_cartons===null,mismatch)
+      continue
+    }
+    check(!receipt && plan.status==='received' && uuid(plan.received_by) &&
+      line.item_id===item.id && line.expected_quantity===link.due && line.received_quantity===link.due &&
+      (line.received_cartons===null || quantity(line.received_cartons)),mismatch)
+    receipt=plan
+  }
+  check(receipt,mismatch)
+  return {receipt,plans:rows.rows}
 }
 
 async function snapshot(db:SupabaseClient,item:Version,link?:Allocation){
-  const [data,receipt]=await Promise.all([records(db,item.id),link?allocation(db,item,link):null])
-  if(receipt){
+  const [data,allocationView]=await Promise.all([records(db,item.id),link?allocation(db,item,link):null])
+  if(allocationView){
     // #9 records the receipt and inbound movement in one transaction. No
     // adjustment or additional receipt is attributable to this order here.
+    const {receipt}=allocationView
     const [first,...rest]=data.movements
     const [line]=receipt.inbound_shipment_items
     check(first.tx_type==='inbound' && first.deal_id===item.deal && first.created_by===receipt.received_by &&
+      id(receipt.received_at) &&
       instantNs(first.created_at)===instantNs(receipt.received_at) && first.cartons_delta===line.received_cartons &&
       first.quantity_delta===line.received_quantity && rest.every(m=>m.tx_type==='outbound'),mismatch)
   }
-  return {data,receipt}
+  return {data,plans:allocationView?.plans}
 }
 
 // Holds can change without a new inventory_items version. Compare both
 // full lists and the active assignment again before returning.
-async function verified(db:SupabaseClient,seen:Version,link?:Allocation){
+async function verified(db:SupabaseClient,seen:Version,link?:Allocation,recheckOrder?:()=>Promise<void>){
   check(uuid(seen.id) && uuid(seen.client) && uuid(seen.deal) && id(seen.unit) &&
     quantity(seen.quantity) && (seen.cartons===null || quantity(seen.cartons)),mismatch)
   const scope=await current(db,seen)
@@ -174,6 +191,7 @@ async function verified(db:SupabaseClient,seen:Version,link?:Allocation){
     isInventoryInteger(link.due,1) && link.unit===seen.unit,mismatch)
   const first=await snapshot(db,seen,link)
   const result=reconcile(seen,scope.cartons_verified,first.data)
+  if(recheckOrder)await recheckOrder()
   check(stableSnapshot(first)===stableSnapshot(await snapshot(db,seen,link)) &&
     stableSnapshot(scope)===stableSnapshot(await current(db,seen)),mismatch)
   return result
@@ -186,8 +204,9 @@ export async function readStockSource(db:SupabaseClient,selected:Version){
 
 // Internal evidence for readOrderStock. Its caller pins and rechecks the
 // signed allocation. No API exposes an allocation supplied by the customer.
-export async function readAllocatedStock(db:SupabaseClient,selected:Version,expected:Allocation){
+export async function readAllocatedStock(db:SupabaseClient,selected:Version,expected:Allocation,
+  recheckOrder?:()=>Promise<void>){
   const link={...expected}
-  const {onHand,reserved,available,consumed,counted,cartons,movementCount}=await verified(db,{...selected},link)
+  const {onHand,reserved,available,consumed,counted,cartons,movementCount}=await verified(db,{...selected},link,recheckOrder)
   return {received:link.due,outbound:link.due-onHand,onHand,reserved,available,consumed,counted,cartons,movementCount}
 }
