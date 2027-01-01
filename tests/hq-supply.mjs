@@ -218,6 +218,74 @@ export async function trialComparison(scope,master,issued,open,reenter){
   console.log('PASS HQ usage at checkout / One approved carton, same issuer on fresh login. Price without input and manual entry preserved. Explicit saved revision, changed day rate and withdrawal across logins.')
 }
 
+export function trialStorage(issued,priceRevision,clientId,packing,payloadGrams){
+  // A separate synthetic offer for two full months. No real allocation,
+  // warehouse charge or order is created by a comparison.
+  const ref={basis:'m3',locationId:'trial-location',allocationId:'trial-allocation',revision:'trial-v1'}
+  const plan={planId:'trial-last',planRevision:'trial-delivery',dispatch:'last',months:2,storage:ref}
+  return {addressId:'exercise-initial-bulk',plans:[plan],invoiceTaxPercent:10,
+    deliveryPriceRevision:price.priceRevision,rates:{direct:0,taxPercent:10,inbound:100,perCarton:20,
+      perDispatch:80,cartonMonth:null,perDelivery:500},storage:{
+        ...ref,kind:'issued-customer',clientId,priceRevision,packing,planId:plan.planId,
+        planRevision:plan.planRevision,dispatch:plan.dispatch,
+        firstMonth:new Date(issued+40*86400000).toISOString().slice(0,7),validFromMs:issued,validUntilMs:issued+150*86400000,
+        charging:'month-opening',rounding:'ceil-yen-monthly',minimumScope:'line',unitJpy:2000,minimumJpy:600,freeMonths:0,
+        layout:'fixed-upright-single-pallet',maxLayers:2,lengthMm:1100,widthMm:900,usableHeightMm:1000,
+        payloadGrams,allocatedPositions:[1,1],
+      }}
+}
+
+// Reuse the active buyer and the 20-unit stock adoption. The separate
+// synthetic quote has its own price, factory check, rights and storage
+// terms. The current stock supplies none of those and cannot issue a draft.
+async function stockComparison({client,staff,scope,master,itemId,resolve,declarations}){
+  const {randomUUID}=await import('node:crypto')
+  const {bindCustomerCheckout}=await import('../src/lib/commerce/customer-checkout.ts')
+  const {portalReader}=await import('../src/lib/commerce/portal-checkout.ts')
+  const {actorId,clientId}=scope
+  const {data,error}=await staff.rpc('create_project_v1',{p_request_id:randomUUID(),
+    p_payload:{client_id:clientId,deal_name:'隔離 紙カップの保管比較'}})
+  check(!error&&data?.dealId,'new assigned quote for the same isolated client')
+  const {dealId}=data,assignment={actorId,clientId,dealId}
+  const {product,packing}=structuredClone(master)
+  const {sku,specRevision,catalogId,unit}=product,{packingRevision}=packing
+  const issued=Date.now(),priceRevision=randomUUID(),quoteId=randomUUID(),factoryReviewId=randomUUID()
+  const price={sku,specRevision,priceRevision,unit,clientId,packingRevision,minimumUnits:100,
+    currency:'JPY',factoryReviewId,expiresAt:new Date(issued+3600000).toISOString(),
+    basis:{kind:'approved',reference:'exercise-stock-price'},
+    tiers:[{quoteId,priceRevision,specRevision,unit,quantity:100,unitJpy:30,netJpy:3000,grossJpy:3300}]}
+  const factory=structuredClone({product,packing,price})
+  const design={sku,specRevision,clientId,id:randomUUID(),revision:'V1',rights:'cleared'}
+  const line={...trialStorage(issued,priceRevision,clientId,packing,60000),
+    design,catalogId,packingRevision,priceRevision,quoteIds:[quoteId]}
+  const decision={source:'record',assignment,review:{status:'approved',purpose:'purchase',assignment,
+    revision:'trial-stock-review',designs:[design],lines:[line]}}
+  const reader=portalReader({
+    async purchase(owner,id){return same(owner,scope)&&id===dealId?decision:null},
+    async offer(owner,key){
+      const current=await resolve(owner,itemId)
+      check(!current||current.offer.price===null,'stock is not the selling price publisher')
+      return current&&same(key,{sku,specRevision})&&same(current.offer.product,product)&&
+        same(current.offer.packing,packing)&&!current.invalidated.aborted?{product,packing,price}:null
+    },
+    async readFactoryOffer(id,subject){
+      return id===factoryReviewId&&same(subject,{scope,dealId})?factory:null
+    },
+  })
+  const checkout=bindCustomerCheckout(()=>client,dealId,reader,null,{declarations})
+  const preview=await checkout.inspect()
+  check(preview.state==='approved'&&!preview.canAccept&&same(preview.items[0].quantities,[100]),
+    'separate customer offer on the current stock adoption, no purchase grant')
+  const read=()=>checkout.statement(0,{kind:'read'})
+  const compare=version=>checkout.compare({item:0,months:2,payment:'transfer',planId:'trial-last',
+    usage:version?{savedVersion:version}:null})
+  const base=await compare(null),estimate=base.rows?.[0]
+  check(base.state==='comparison'&&base.demand.required===null&&estimate?.coverage===null&&
+    estimate?.goodsGrossJpy===3300&&estimate?.packing.cartons===5&&estimate?.serviceNetJpy.storage===1200,
+  'five cartons on the new quotation, no automatic selection')
+  return {read,compare,base}
+}
+
 // One stock item, its independently issued all-sites permission and the
 // customer's own declaration. Simulated issuers only. The staff reader
 // receives a publication, never the customer's session or UI input.
@@ -326,6 +394,17 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
     return [p.stockoutOn,p.reorderBy,p.quantity]
   }
   const first=await confirmed(daily,1,10)
+  const compare=live?await stockComparison({client,staff,scope,master,itemId,resolve,declarations}):null
+  async function choose(statement){
+    const own=await compare.read()
+    visible(own,statement.usage)
+    check(own.version!==statement.version,'comparison has to reselect its own declaration version')
+    const estimate=await compare.compare(own.version)
+    check(estimate.state==='comparison'&&estimate.demand.required===600&&estimate.rows[0].coverage.days===10&&
+      estimate.rows[0].totalJpy===compare.base.rows[0].totalJpy,'same reported rate and independently quoted fees')
+    return {version:own.version,estimate}
+  }
+  const prior=compare&&await choose(saved)
   const revised=await buyer({...share('month','300'),version:saved.version})
   visible(revised,{period:'month',text:'300'})
   check(saved.version!==revised.version&&trial.state.expected.revision===2&&trial.writes===2,
@@ -333,18 +412,29 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
   held(await read(daily))
   const monthly=approval(trial.state.current)
   check(first[0]&&same(first,await confirmed(monthly,30,300)),'one rate across two independently approved editions')
+  let chosen
+  if(compare){
+    check((await compare.compare(prior.version)).state==='blocked','old comparison version rejected after stock correction')
+    chosen=await choose(revised)
+    check(same(prior.estimate,chosen.estimate)&&trial.writes===2,'one saved quantity, no write from either comparison')
+  }
   const withdrawn=await buyer({kind:'withdraw',version:revised.version})
   visible(withdrawn,null)
   held(await read(monthly))
   check(trial.state.expected.revision===3&&trial.state.current===null&&trial.writes===3,'no retained customer quantity after withdrawal')
   if(live){
     visible(await buyer({kind:'read'}),null)
+    visible(await compare.read(),null)
+    check((await compare.compare(chosen.version)).state==='blocked'&&same(await compare.compare(null),compare.base)&&
+      trial.writes===3,'withdrawn input held, no declaration needed to view storage')
     const ownItem=await resolve(scope,itemId)
     check(ownItem&&ownItem.offer.price===null,'own stock remains readable without a price after withdrawal')
     const before=trial.consulted
     repacked=true
     held(await buyer({kind:'read'}))
     check(trial.consulted===before,'same inventory ID after repacking cannot read the former declaration')
+    check((await compare.compare(null)).state==='quote','changed adoption also stops the independent selling comparison')
+    console.log('PASS HQ stock comparison / corrected 10 daily to 300 monthly on the same 20-unit carton. 600 over two months. Five cartons on the quote. Withdrawal leaves the estimate without usage. No purchase right.')
     console.log('PASS HQ buyer usage / signed-in inventory, separate company held. Lost reply, revised, withdrawn. Item still readable without price, changed pack held before lookup.')
   }
   console.log(live?'PASS HQ same-day declaration / 40 received, 10 posted, 30 available. 10/day = 300/month, prior close unknown. Review only.':

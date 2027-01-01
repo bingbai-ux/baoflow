@@ -470,20 +470,8 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     const publishers={factory:randomUUID(),delivery:randomUUID(),quotation:sale.issuerId}
     const editions={adoption:'exercise-catalog-A1',pricing:'exercise-price-P1',
       rights:'exercise-licence-G1',delivery:'exercise-shipping-D1',factory:'exercise-answer-F1',quotation:sale.revision}
-    // A separate synthetic offer for two full months. No real allocation,
-    // warehouse charge or order is created by a comparison.
-    const ref={basis:'m3',locationId:'trial-location',allocationId:'trial-allocation',revision:'trial-v1'}
-    const plan={planId:'trial-last',planRevision:'trial-delivery',dispatch:'last',months:2,storage:ref}
-    const delivery={addressId:'exercise-initial-bulk',plans:[plan],invoiceTaxPercent:10,
-      deliveryPriceRevision:price.priceRevision,rates:{direct:0,taxPercent:10,inbound:100,perCarton:20,
-        perDispatch:80,cartonMonth:null,perDelivery:500},storage:{
-          ...ref,kind:'issued-customer',clientId,priceRevision,packing,planId:plan.planId,
-          planRevision:plan.planRevision,dispatch:plan.dispatch,
-          firstMonth:new Date(issued+40*86400000).toISOString().slice(0,7),validFromMs:issued,validUntilMs:issued+150*86400000,
-          charging:'month-opening',rounding:'ceil-yen-monthly',minimumScope:'line',unitJpy:2000,minimumJpy:600,freeMonths:0,
-          layout:'fixed-upright-single-pallet',maxLayers:2,lengthMm:1100,widthMm:900,usableHeightMm:1000,
-          payloadGrams:42000,allocatedPositions:[1,1],
-        }}
+    const {trialComparison,trialStorage}=await import('./hq-supply.mjs')
+    const delivery=trialStorage(issued,priceRevision,clientId,packing,42000)
     const approved=structuredClone(/** @type {const} */({assignment,purpose:'purchase',revision:subject.reviewRevision,status:'approved',
       designs:[design],approval:{adopted:[{product,factory,price}],editions,publishers,inspection},
       lines:[{...delivery,catalogId,design,packingRevision,priceRevision,quoteIds:[quoteId]}]}))
@@ -722,7 +710,6 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
       [approval,...publications].every((p,i)=>editionsRead[i]>0&&p.count()>editionsRead[i]),'fresh initial checkout and grant')
     requireFact(quoteOnly(await approvedPort.prepare([{item:0,quantity:101,planId:null}],'transfer')),
       'unapproved initial quantity is quote-only')
-    const {trialComparison}=await import('./hq-supply.mjs')
     requireFact(!('statement' in port)&&!('statement' in withIssuer(session)),
       'no declaration command without the separate publication owner')
     await trialComparison(buyer,{product,packing},issued,demand=>bind(session,true,undefined,demand),
