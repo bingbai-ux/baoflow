@@ -216,6 +216,8 @@ async function verifyCurrentFinance(staff,client,scope,purchases){
 // CRM assignment or #16 login follows from the synthetic entries below.
 /**
  * @typedef {import('../src/lib/finance/case-cost.ts').CaseCostRecords} CostRecords
+ * @typedef {import('../src/lib/finance/case-cost.ts').PostedCosts} PostedCosts
+ * @typedef {import('../src/lib/finance/case-cost.ts').CostOriginals} CostOriginals
  * @typedef {NonNullable<Awaited<ReturnType<CostRecords['sales']['statement']>>>} Sale
  * @param {Parameters<typeof createCostCheckedAccounting>[0]} staff
  * @param {Parameters<typeof createCostCheckedAccounting>[0]} client
@@ -255,25 +257,55 @@ async function verifyAssignedCosts(staff,client,scope,owners,supplier){
         return {quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy,
           returnedNetJpy:0,bookedJpy:2533,costJpy:quote_id===a.quoteId?1620:1680}
       })}
-  /** @type {import('../src/lib/finance/case-cost.ts').PostedCosts} */
+  /** @type {PostedCosts} */
   const costs={ref,period,directorId:actorId,companyId,officeId:'synthetic-books',
     invoiceRevision:scope.invoiceKey.agreementRevision,saleRevision:3,statementRevision:8,
     kind:'cost-of-sales',currency:'JPY',tax:'excluded',complete:true,invalidated:new AbortController().signal,
     lines:[{...b,journalId:'synthetic-cost-b',status:'posted',revision:2,postedOn:asOf,netJpy:1680},
       {...a,journalId:'synthetic-cost-a',status:'posted',revision:1,postedOn:asOf,netJpy:1620}]}
+  // Independent, retained synthetic issues. The ledger owner first reports
+  // a missing amount for B and later corrects B alone. No #9 cash amount
+  // or caller-supplied target is used to reconstruct the publication.
+  const oldIssue=new AbortController(),oldExtract=new AbortController()
+  /** @type {CostOriginals} */
+  let originals={ref,period,directorId:actorId,companyId,officeId:'synthetic-books',publisherId:'synthetic-cost-office',
+    invoiceRevision:agreement.revision,saleRevision:3,statementRevision:8,kind:'cost-of-sales',currency:'JPY',
+    tax:'excluded',complete:true,invalidated:oldIssue.signal,versions:[
+      {issueId:'a1',replaces:null,status:'issued',line:{...a,journalId:'synthetic-cost-a',status:'posted',
+        revision:1,postedOn:asOf,netJpy:1620}},
+      {issueId:'b1',replaces:null,status:'issued',line:{...b,journalId:'synthetic-cost-b1',status:'posted',
+        revision:1,postedOn:asOf,netJpy:null}},
+    ]}
+  /** @type {PostedCosts} */
+  let extract={...costs,invalidated:oldExtract.signal,lines:[costs.lines[1],
+    {...b,journalId:'synthetic-cost-b1',status:'posted',revision:1,postedOn:asOf,netJpy:null}]}
   /** @type {CostRecords} */
-  const records={supplier,sales:{revision:async()=>8,statement:async()=>sale},costs:async()=>costs}
+  const records={supplier,sales:{revision:async()=>8,statement:async()=>sale},costs:async()=>extract,
+    publisher:{id:'synthetic-cost-office',originals:async()=>originals}}
   const checked=createCostCheckedAccounting(staff,records)
+  const target={ref,invoiceRevision:sale.invoiceRevision,statementRevision:sale.revision,period}
+  const source={db:staff,orderCosts:checked.orderCosts}
+  const pending=await readAssignedCosts(source,args[0],target)
+  const missingB=pending?.lines.find(l=>l.orderId===b.orderId)
+  check(pending?.lines.length===2&&!pending.invalidated.aborted&&missingB?.state==='missing'&&missingB.costJpy===null&&
+    pending.lines.find(l=>l.orderId===a.orderId)?.costJpy===1620&&
+    await connectCostedAccounting(records.sales,source).statement(...args)===null,'one missing publication holds the statement')
+  oldIssue.abort()
+  check(pending?.invalidated.aborted&&!oldExtract.signal.aborted,'withdrawal reaches the existing order projection')
+  oldExtract.abort()
+  originals={...originals,invalidated:new AbortController().signal,versions:[...originals.versions,
+    {issueId:'b2',replaces:'b1',status:'issued',line:{...b,journalId:'synthetic-cost-b',status:'posted',
+      revision:2,postedOn:asOf,netJpy:1680}}]}
+  extract=costs
   const result=await checked.statement(...args)
   check(result&&!result.invalidated.aborted&&same(result.lines,sale.lines)&&
     !('journals' in result)&&!('supplier' in result),'net costs matched privately by order, not bank outlay')
   // This is the admin's own PO-level projection. No impersonation, CRM
   // login or inference that the salesperson has the same access.
-  const target={ref,invoiceRevision:sale.invoiceRevision,statementRevision:sale.revision,period}
-  const source={db:staff,orderCosts:checked.orderCosts}
   const aggregate=await readAssignedCosts(source,args[0],target)
   const front=[a,b].map(row=>aggregate?.lines.find(l=>l.orderId===row.orderId&&l.quoteId===row.quoteId))
-  check(aggregate?.lines.length===2&&same(front.map(l=>[l?.state,l?.costJpy]),
+  check(aggregate?.lines.length===2&&!aggregate.invalidated.aborted&&pending?.invalidated.aborted&&
+    same(front[0],pending.lines.find(l=>l.orderId===a.orderId))&&same(front.map(l=>[l?.state,l?.costJpy]),
     [['confirmed',1620],['confirmed',1680]])&&
     aggregate.lines.every(l=>same(Object.keys(l).sort(),['costJpy','orderId','priceRevision','quoteId','state'])),
     'only the administrator can reconcile both costs through the separate accounting projection')
@@ -295,6 +327,7 @@ async function verifyAssignedCosts(staff,client,scope,owners,supplier){
   const hidden={db:client,orderCosts:async()=>{exposed=true;return null}}
   check(await readAssignedCosts(hidden,args[0],target)===null&&!exposed,'no cost query on behalf of a buyer')
   console.log('PASS HQ cost projection / administrator statement checked against two assigned POs, 1620 and 1680 synthetic JPY. One missing cost holds the statement. No CRM access or ledger disclosure.')
+  console.log('PASS HQ cost correction / old issue revoked, same administrator reopened B at 1680 synthetic JPY. A remained at 1620.')
   /** @param {Partial<CostRecords>} changes @param {string} need */
   const held=async(changes,need)=>{
     const view=await createCostCheckedAccounting(staff,{...records,...changes}).inspect(...args)
@@ -302,6 +335,7 @@ async function verifyAssignedCosts(staff,client,scope,owners,supplier){
   }
   await held({sales:{...records.sales,statement:async()=>null}},'sales')
   await held({costs:async()=>null},'costs')
+  await held({publisher:null},'costs')
   await held({supplier:id=>id===b.orderId?null:supplier(id)},'journals')
   await held({costs:async()=>({...costs,lines:costs.lines.map(row=>({...row,
     settlementId:row.orderId===a.orderId?b.settlementId:a.settlementId}))})},'mismatch')

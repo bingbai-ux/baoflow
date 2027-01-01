@@ -808,19 +808,20 @@ test "$(shasum -a 256 "$out/BAO-Sales-Handoff.html" | cut -d " " -f 1)" = 10f8e3
 
 ### 原稿の再審査
 
-**画面と操作だけ判断待ち**　審査担当が前回の指摘と第2稿を確認。5項目と5つの評価、理由を手入力して最終確認へ進む。足りなければ理由を添えて保留。記録時の応答がない場合は元の記録を照会。許可取消時は本文と評価を隠す。社内採用だけでは掲載・配信・課金できない。
+**画面と操作だけ判断待ち**　[再提示の指令](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8280297157)を反映。前回の指摘と第2稿を確認し、5項目と5評価、理由を入力。最終確認では「内訳」で必須確認と各評価を読める。「審査を見直す」で全入力を保ち、伝わりやすさだけ4から5に訂正して再確認。保留時は未確認・未評価を明記し、許可取消後は本文も内訳も隠す。応答喪失時は元の受付を照会。社内採用だけでは掲載・配信・課金しない。
 
 - [PCの再審査前](hq-creative/review-wide.png)　`81f30f8bcdc561ce94e269a4983ef7170799aeacbdc06404946e99f6a0a5c9fb`
-- [スマホの確認](hq-creative/decision-mobile.png)　`4eae4d32e54b7eed12ea5335c59bdd7753aada5a305ba95dc6b9d48bb5055a9e`
+- [スマホの最終確認](hq-creative/decision-mobile.png)　`b1e426f504e0cda601391746d995cd70d3d5e4ca95c8232de3cce748eede1db7`
+- [スマホで開いた内訳](hq-creative/breakdown-mobile.png)　`625161b3077991c57de8d514b439985fa83360c5b6f0b4fef1f4ef89c0684d5f`
 
 参考にした [HubSpot](https://mobbin.com/screens/cccfa5c3-499f-4a24-8c4e-8e2f5bc9ac0e?utm_source=chatgpt&utm_medium=ai-assistant&utm_source_platform=mcp)・[Navattic](https://mobbin.com/screens/e9e63bbd-b7d6-4aea-88f6-721e008c0c71?utm_source=chatgpt&utm_medium=ai-assistant&utm_source_platform=mcp) の一覧と詳細の分け方、[履歴表示](https://21st.dev/@dhxwhy/components/changelog-timeline)の順序を、既存の案件画面と審査部品で構成。外部コード・新規依存なし。人による使いやすさの確認はこれから。
 
-上の固定版で `set --` と `out` を設定後、同じシェルで次を実行。最後の操作確認はその基本結合版の一時作業場所で行う。
+R100の提示版は #15 `13167d91b029f5826597e5bc2b572f33e12e4bb3` で `set -- $(git rev-parse 2c8672493 d082d7ff7 e84637a05 11c5a5d89 9d8b03655)` と `out=$(mktemp -d)` を設定して再現する。生成元の基本結合版 `f85b0f5b5025f264e2959d79e52e3af5ee8c579c` に移動して最後の確認を行う。旧版では最終確認から内訳を開けず、「審査を見直す」でのみ元の入力を確認できた。審査項目と判定条件は変えていない。
 
 ```sh
-export BAO_HQ_CREATIVE_HTML="$out/BAO-Creative-Review.html"
+export BAO_HQ_CREATIVE_HTML="$out/BAO-Creative-Review-Details.html"
 node scripts/hq-review.mjs --creative "$@" "$BAO_HQ_CREATIVE_HTML"
-test "$(shasum -a 256 "$BAO_HQ_CREATIVE_HTML" | cut -d " " -f 1)" = aa79f3c122befd1ddd71d0a608ca022472b2a6e3b849d2472bb79f7f9e119556
+test "$(shasum -a 256 "$BAO_HQ_CREATIVE_HTML" | cut -d " " -f 1)" = 3f3e5c64bb9f213a7fcbe4e47945a43139c081ed6c39e747e60122ca0686473c
 ```
 
 ```sh
