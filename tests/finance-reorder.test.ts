@@ -54,6 +54,22 @@ async function setup(db:PGlite) {
   return {review,confirm}
 }
 
+test('本人の再確認で注文全件の照合と入荷予定なしを区別。旧提案では欠測や受取遅れを埋めない',()=>{
+  const review=(s:ReorderSource)=>reviewReorder(buyer,itemId,s,projection,clock())
+  const before=structuredClone(source)
+  const expected=review(source)
+  assert.throws(()=>review({...source,ordersVerified:false}),/注文済みの入荷予定/)
+  const incomplete=structuredClone(source)
+  Reflect.deleteProperty(incomplete.plan.leadDays,'production')
+  Reflect.deleteProperty(incomplete.plan,'arrivals')
+  assert.throws(()=>review(incomplete),/所要日数（製造）.*入荷予定/)
+  const late={...source,plan:{...plan,arrivals:[{...arrival,eta:day(-1)}]}}
+  assert.throws(()=>review(late),/受取記録/)
+  assert.throws(()=>reviewReorder({...buyer,actorId:'another'},itemId,late,projection,clock()),/再注文の担当/)
+  assert.deepEqual(review(source),expected)
+  assert.deepEqual(source,before)
+})
+
 test('注文済みの入荷遅延と消費増を判明日から反映し、7日以内の欠品を毎朝予測する',()=>{
   // A single episode. Each day closes AFTER that day's prediction. Unmet demand
   // is recorded separately and can never be fed back as actual consumption.

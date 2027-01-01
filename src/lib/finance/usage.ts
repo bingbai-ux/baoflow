@@ -2,7 +2,7 @@ import type { PackingKey, CatalogOffer } from '../contracts/catalog'
 import type { ClientScope } from '../contracts/work'
 import type { QuantityUnit } from '../process/package-spec'
 import { amount, id, isoDay, stableSnapshot } from './check'
-import { estimateFromRate, forecastReplenishment, matchesStockMaster, type Balance, type Forecast } from './warehouse'
+import { estimateFromRate, forecastReplenishment, matchesStockMaster, sameHolding, type Balance, type Forecast } from './warehouse'
 
 type Subject=PackingKey & Readonly<{clientId:string;unit:QuantityUnit}>
 type Evidence=Subject & Readonly<{
@@ -29,6 +29,37 @@ export type UsageAuthority=Subject & Readonly<{
 const dayMs=86400000
 export const unknownUsage=(reason:string)=>({state:'unknown',source:null,confidence:'unknown',reason,
   action:'review',stockoutOn:null,reorderBy:null,quantity:null} as const)
+
+const stages={approval:'承認',artwork:'入稿',production:'製造',inspection:'検品',
+  freight:'輸送',customs:'通関',local:'国内配送',buffer:'余裕'} satisfies Record<keyof Forecast['leadDays'],string>
+
+// Missing evidence only. The sales register has no customer forecast. Passing
+// this check never replaces the order, consent and stock checks in the forecast.
+export function replenishmentGap(input:{plan:Forecast;balance:Balance;source:UsageSignal['source']}|
+  {plan:null;from:string;through:string}){
+  const {plan}=input
+  const missing:string[]=[]
+  if(plan===null){
+    missing.push('顧客の利用同意と期限、実棚、商品・梱包版、他の発注',
+      '使用量と対象期間（'+input.from+'～'+input.through+'）')
+  }else{
+    if(!amount(input.balance.counted) || input.balance.counted!==input.balance.stock.quantity_on_hand)
+      missing.push('実棚と帳簿の照合結果')
+    if(!Array.isArray(plan.history) || (input.source==='pos' &&
+      (!plan.history.length || plan.history.some(use=>!sameHolding(plan,use) || !amount(use.quantity) ||
+        !isoDay(use.from) || !isoDay(use.through) || use.consentId!==plan.consentId))))
+      missing.push(input.source==='pos'?'前日までの使用量と対象期間':'実消費との重複の有無')
+  }
+  const days=(Object.keys(stages) as (keyof typeof stages)[])
+    .filter(key=>!amount(plan?.leadDays?.[key])).map(key=>stages[key])
+  if(days.length)missing.push('所要日数（'+days.join('・')+'）')
+  if(!plan || !Array.isArray(plan.arrivals) || plan.arrivals.some(entry=>!sameHolding(plan,entry) ||
+    !id(entry.orderId) || !amount(entry.quantity,1) || !isoDay(entry.eta) ||
+    (entry.confidence!=='confirmed' && entry.confidence!=='tentative')))
+    missing.push('入荷予定（対象の発注・数量・到着日・確度、予定なしの場合はその確認）')
+  else if(plan.arrivals.some(entry=>entry.eta<plan.asOf))missing.push('入荷予定日を過ぎた発注の受取記録または新しい到着日')
+  return missing.length?'補充前に'+missing.join('、')+'を確認してください。':null
+}
 // Count posted dispatches for exactly the same inclusive dates in both the
 // sales check and the separately authorised customer estimate.
 export function dispatchPeriod<T extends {occurred_on:string;quantity_delta:number}>(
@@ -52,7 +83,7 @@ export function estimateUsage(buyer:ClientScope,offer:CatalogOffer,balance:Balan
   signal:UsageSignal|null,authority:UsageAuthority|null,nowMs:number){
   const a=authority,cutoff=Date.parse(plan.asOf)
   if(!signal)return unknownUsage('使用量が未入力か、利用の同意が撤回されています。')
-  if(!exactFields(signal) || !matchesStockMaster(balance.master,offer))
+  if(!exactFields(signal) || !matchesStockMaster(balance.master,offer) || !sameHolding(plan,balance.holding))
     return unknownUsage('使用量の対象と商品・梱包の原本を確認してください。')
   const recorded=Date.parse(signal.recordedAt)
   if(a?.active!==true || a.purpose!=='replenishment' || !plan.consentActive ||
@@ -68,6 +99,8 @@ export function estimateUsage(buyer:ClientScope,offer:CatalogOffer,balance:Balan
   if(!id(signal.evidenceId) || a.evidenceId!==signal.evidenceId || !amount(signal.revision,1) ||
     !a.record || !exactFields(a.record) || stableSnapshot(a.record)!==stableSnapshot(signal))
     return unknownUsage('使用量の根拠と最新版が一致しません。')
+  const gap=replenishmentGap({plan,balance,source:signal.source})
+  if(gap)return unknownUsage(gap)
   const {consentId,consentRevision,evidenceId,revision}=signal
   const version={consentId,consentRevision,evidenceId,revision}
   const ready=(projection:ReturnType<typeof forecastReplenishment>,confidence:'observed'|'reported'|'proxy')=>{

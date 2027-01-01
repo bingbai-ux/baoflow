@@ -4,6 +4,7 @@ import { reviewTier, sameProduct, type CatalogOffer } from '../contracts/catalog
 import { requireAgreement, type ApprovedOrder, type CheckoutIntent, type LineSelection, type OrderRef } from '../contracts/operations'
 import type { ClientScope } from '../contracts/work'
 import { amount, check, id, stableSnapshot } from './check'
+import { replenishmentGap } from './usage'
 import { forecastReplenishment, type Balance, type Forecast } from './warehouse'
 
 // A synthetic server-side snapshot. The client selects an item and returns a
@@ -50,6 +51,8 @@ export function reviewReorder(actor:ClientScope,itemId:string,source:ReorderSour
       sameProduct(design,offer.product) && id(design.id) && id(design.revision))),
   '納品先とデザインの利用権を確認してください')
   check(source.ordersVerified===true,'注文済みの入荷予定を確認してください')
+  const gap=replenishmentGap({plan,balance,source:'pos'})
+  if(gap)throw new Error(gap)
   const current=forecastReplenishment(actor,offer,balance,plan)
   check(isDeepStrictEqual(current,published) && current.action==='propose' && current.reorderBy &&
     current.tentative===0 && amount(current.quantity,1),'利用できる最新の補充提案と入荷予定を確認してください')

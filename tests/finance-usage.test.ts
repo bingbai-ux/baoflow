@@ -37,6 +37,39 @@ test('販売記録、申告、出庫推定を分離し、同じ出庫を実消�
     {...plan,history:[{...plan.history[0],source:'declared'}]}),/消費実績/)
 })
 
+test('補充に足りない記録を区別。使用実績ゼロ・工程ゼロ日・入荷予定なしは欠測にしない',()=>{
+  const read=(p:typeof plan,b=balance)=>estimateUsage(buyer,cupOffer,b,p,observed,sampleAuthority(observed,observed),now)
+  const held=(result:ReturnType<typeof read>,reason:RegExp)=>{
+    unknown(result)
+    assert.equal(result.state,'unknown')
+    assert.match(result.reason,reason)
+    return result.reason
+  }
+  for(const [key,label] of [['history',/使用量/],['leadDays',/所要日数/],['arrivals',/入荷予定/]] as const){
+    const incomplete=structuredClone(plan)
+    Reflect.deleteProperty(incomplete,key)
+    held(read(incomplete),label)
+  }
+  const incomplete=structuredClone(plan)
+  Reflect.deleteProperty(incomplete.leadDays,'freight')
+  const missing=held(read({...incomplete,history:[],arrivals:[{...arrival,eta:'2027-01-04'}]}),
+    /使用量.*所要日数（輸送）.*受取記録.*新しい到着日/)
+  assert.doesNotMatch(missing,/承認|入稿|製造|実棚/)
+  const noCount=structuredClone(balance)
+  Reflect.deleteProperty(noCount,'counted')
+  held(read(plan,noCount),/実棚/)
+  for(const change of [{clientId:'foreign'},{specRevision:'old'},{eta:'2027-02-30'},{quantity:0}]){
+    const reason=held(read({...plan,arrivals:[{...arrival,...change}]}),/入荷予定/)
+    assert.doesNotMatch(reason,/foreign|incoming|old|所要日数/)
+  }
+  const zero={...observed,quantity:0}
+  const result=estimateUsage(buyer,cupOffer,balance,{...plan,history:[{...plan.history[0],quantity:0}]},
+    zero,sampleAuthority(zero,observed),now)
+  assert.equal(result.state,'forecast')
+  assert.deepEqual([result.projection.total,result.projection.lead,result.quantity,result.action],[0,7,0,'watch'])
+  assert.equal(read(plan).action,'propose')
+})
+
 test('未入力、撤回、別会社・別拠点、旧版、根拠変更や期限切れでは保存した予測値を返さない',()=>{
   unknown(sampleForecast(null))
   const review=(a:typeof permit,time=now)=>estimateUsage(buyer,cupOffer,balance,declaredPlan,declaration,a,time)

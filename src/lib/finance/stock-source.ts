@@ -5,7 +5,7 @@ import { readPages } from '../supabase/read-pages'
 import { isInventoryInteger } from '../utils/inventory-validation'
 import { stockId, type stockVersion } from '../warehouse/stock-ledger'
 import { check, id, instantNs, isoDay, stableSnapshot } from './check'
-import { dispatchPeriod, unknownUsage } from './usage'
+import { dispatchPeriod, replenishmentGap, unknownUsage } from './usage'
 
 type Version = ReturnType<typeof stockVersion>
 type Item = Version & {cartons_verified:boolean|null}
@@ -256,8 +256,8 @@ function reviewDispatches({from,asOf}:Period,item:Version,verifiedStock:Awaited<
     outbound>0?'期間内の出庫は実消費と区別し、移動や返品の有無と使用実績を確認してください。':
     reserved>0?'確保中の数量は出庫に含めず、出荷状況と使用実績を確認してください。':
     '期間内に出庫がなくても消費ゼロとは限りません。使用実績を確認してください。'
-  return {from,through,outbound,pending,usage:unknownUsage(gap+reason+
-    '補充には顧客の利用同意と期限、実棚、商品・梱包版、他の発注と入荷予定の照合が必要です。')}
+  const checks=replenishmentGap({plan:null,from,through})
+  return {from,through,outbound,pending,usage:unknownUsage(gap+reason+checks)}
 }
 
 // Internal evidence for readOrderStock. Its caller pins and rechecks the

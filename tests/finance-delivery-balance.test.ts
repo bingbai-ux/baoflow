@@ -204,6 +204,8 @@ test('案件・発注からの期間照会でも当日の更新は不明、前�
     const review=view.stock.dispatchReview
     assert.ok(review)
     assert.deepEqual([review.outbound,review.usage.quantity,view.stock.consumed,view.stock.counted],[expected,null,null,null])
+    assert.match(review.usage.reason,/使用量と対象期間.*所要日数.*製造.*通関.*入荷予定.*数量・到着日・確度/)
+    assert.ok(review.usage.reason.includes(from+'～'+review.through))
   }
   assert.deepEqual(await readOrderStockByPurchase(db,deal_id,id,today,today),{state:'held'})
   assert.deepEqual(await readOrderStockByPurchase(db,deal_id,id,'2027-02-29'),{state:'held'})
@@ -241,6 +243,7 @@ test('分納の未確保31個に対し帳簿上26個。確保・出庫・取消�
   const first=await read()
   assert.deepEqual(first.amounts,[30,4,26,10])
   assert.deepEqual(first.pending,{asOf:today,requestCount:2,requested:31,bookShortfall:5})
+  assert.match(first.usage.reason,/帳簿上.*使用量と対象期間.*所要日数.*入荷予定/)
   assert.match(first.usage.reason,/不足/)
   const newer=await read('2027-01-08',today)
   assert.equal(newer.outbound,0)
