@@ -19,6 +19,16 @@ function guidance(state:State,next:'client'|'factory'|null=null){
 const id=(value:unknown):value is string=>typeof value==='string'&&artworkId.test(value)
 const text=(value:unknown):value is string=>typeof value==='string'&&!!value.trim()
 
+// #9 trims the multipart field before comparing the stored label. A lone
+// surrogate or a non-CRLF line break would arrive as a different string.
+function versionLabel(value:unknown){
+  if(!text(value))return null
+  const label=value.trim()
+  if(label.length>80 || /:\/\/|[<>]/.test(label) || !label.isWellFormed() ||
+    label.includes('\0') || label.replace(/\r\n?|\n/g,'\r\n')!==label)return null
+  return label
+}
+
 // Preserve PostgreSQL microseconds when comparing the replies and their replacement.
 function instant(value:string){
   const parts=typeof value==='string' && /^(\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d{1,6}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value)
@@ -32,7 +42,8 @@ function checkHistory(history:Proof['history']):'missing'|'duplicate'|'changed'|
   const ids=new Set<string>(),versions=new Set<string>()
   let next=Infinity
   for(const file of history){
-    if(!id(file?.id)||!text(file.version)||!artworkDigest.test(file.digest)||!Array.isArray(file.decisions))return 'missing'
+    if(!id(file?.id)||!text(file.version)||versionLabel(file.version)!==file.version||
+      typeof file.digest!=='string'||!artworkDigest.test(file.digest)||!Array.isArray(file.decisions))return 'missing'
     if(ids.has(file.id)||versions.has(file.version))return 'duplicate'
     const at=instant(file.at)
     if(!Number.isFinite(at))return 'missing'
@@ -161,8 +172,8 @@ function finding(state:Finding){
 }
 
 async function compareFile(proof:Proof,{version,file}:Selection):Promise<Finding>{
-  const label=typeof version==='string' && version.trim()
-  if(!label || label.length>80 || /:\/\/|[<>]/.test(label))return 'invalidVersion'
+  const label=versionLabel(version)
+  if(!label)return 'invalidVersion'
   if(proof.history.some(row=>row.version===label))return 'duplicateVersion'
   if(!(file instanceof File) || file.size>MAX_ARTWORK_BYTES)return 'invalidFile'
   const bytes=new Uint8Array(await file.arrayBuffer())

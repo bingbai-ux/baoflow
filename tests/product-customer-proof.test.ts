@@ -283,7 +283,7 @@ test('初稿の選択でファイルの形式だけを照合。図面・利用�
   const signature=new Uint8Array([137,80,78,71,13,10,26,10,73,69,78,68,174,66,96,130])
   const image=new File([signature],'test.png',{type:'image/png'})
   assert.deepEqual(await check(db,pin,{version:'V1',file:image}),selection('initial'))
-  for(const label of ['  ','<仮>', 'a'.repeat(81),'https://example.invalid']){
+  for(const label of ['  ','<仮>','V\0X','a'.repeat(81),'https://example.invalid']){
     assert.deepEqual(await check(db,pin,choose(label)),selection('invalidVersion'))
   }
   for(const file of [
@@ -370,4 +370,40 @@ test('画面を開く途中に表示版が変わったら、元の案内もフ�
   const {guidance,check}=await openCustomerProofSelection(db,target)
   assert.deepEqual(guidance,{...answer('changed'),rights:'unknown'})
   assert.deepEqual(await check(db,key,choose()),selection('held'))
+})
+
+test('事前検査。送信フォームで版名が変わる場合は同版を新しい差替えと案内しない',async()=>{
+  // Same multipart encoding and parsing as #9, entirely in memory.
+  for(const version of ['V\ud800','V\n2','V\r2']){
+    const form=new FormData()
+    form.set('version',version)
+    const stored=(await new Response(form).formData()).get('version')
+    assert.equal(typeof stored,'string')
+    assert.notEqual(stored,version)
+    const s=returned()
+    s.latest.version=String(stored)
+    const target={id:orderId},{db}=source(s)
+    const {guidance,check}=await openCustomerProofSelection(db,target)
+    assert.equal(guidance.state,'returned')
+    const file=choose(version)
+    let reads=0
+    const bytes=file.file.arrayBuffer.bind(file.file)
+    file.file.arrayBuffer=async()=>{reads++;return bytes()}
+    assert.deepEqual(await check(db,target,file),selection('invalidVersion'))
+    assert.equal(reads,0)
+    assert.deepEqual(await check(db,target,choose(s.latest.version)),selection('duplicateVersion'))
+    assert.deepEqual(await check(db,target,choose(' 校正🚀3 ')),selection('replacement'))
+  }
+})
+
+test('事前検査。既存ファイルの版名や内容識別子が記録形式と異なる場合も再利用できない',async()=>{
+  const target={id:orderId}
+  for(const patch of [{digest:[returned().prior.digest]},{version:' V1 '},{version:'V\0X'}]){
+    const s=returned()
+    Object.assign(s.prior,patch)
+    const {db}=source(s)
+    const {guidance,check}=await openCustomerProofSelection(db,target)
+    assert.deepEqual(guidance,{...answer('missing'),rights:'unknown'})
+    assert.deepEqual(await check(db,target,choose('V3','one')),selection('held'))
+  }
 })
