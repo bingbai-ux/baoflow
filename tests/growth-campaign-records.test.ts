@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { readCampaignOutcome, type CampaignOutcomeSource } from '../src/lib/growth/campaign-outcome'
 import { director, id, reviewer } from './fixtures/growth'
 import { sales } from './fixtures/standard-cup'
 import { scenario, correctExpenses } from './fixtures/growth-campaign-records'
@@ -154,14 +155,15 @@ test('K05 | 当時の任命原本が費用照会中に失効したら掲載照�
 })
 
 
-test('G03/G05/G07/K08 | 同じ成約の発行原価・初稿と改稿・媒体費・独立確認済の紹介料を一度だけ控除',async()=>{
+test('G03/G05/G07/K05/K08 | 同じ成約の発行原価・初稿と改稿・媒体費・独立確認済の紹介料を一度だけ控除',async()=>{
   for(const basis of ['additional','inGross'] as const){
     const s=await scenario(true,basis)
     assert.ok(s.referral)
     const referral=s.referral
-    const {read,issue}=s.placement()
+    const {store,approvalReader,assets,identify,issue}=s.placement()
     issue()
     const {accounting}=s.records
+    assert.ok('ownerDb' in accounting)
     const {ref,wonOn}=s.conversion
     const companyId=id(971),invoiceRevision=s.bill.revision
     const period={from:wonOn,through:wonOn},[line]=s.bill.lines
@@ -174,26 +176,48 @@ test('G03/G05/G07/K08 | 同じ成約の発行原価・初稿と改稿・媒体�
         return {id,basis,jpy}
       })}
     Object.assign(s.signed,{costIssue:structuredClone(costIssue)})
-    const statement=accounting.statement
-    accounting.statement=async(...args)=>{
-      const row=await statement(...args)
-      return row&&{...row,costIssue}
-    }
+    const scope={companyId,ref:original,period,invoiceRevision,statementRevision:1}
     let costs=0
-    accounting.issuedCosts=async(actor,target)=>{
-      assert.deepEqual([actor,target],[director,{ref:original,period,invoiceRevision,statementRevision:1,companyId}])
-      costs++
-      return {directorId:director.actorId,ownerId:sales.actorId,companyId,ref:original,period,invoiceRevision,
-        statementRevision:1,saleRevision:5,evidenceId:id(974),revision:1,currency:'JPY',tax:'excluded',
-        invalidated:new AbortController().signal,lines:[{orderId:id(975),quoteId:line.quote_id,
-          priceRevision:line.price_revision,costJpy:1800,state:'confirmed'}]}
+    const outcome:CampaignOutcomeSource['outcome']={
+      writer:identify(sales),ownerDb:accounting.ownerDb,partner:referral.records,
+      async history(actor,owner,key){
+        assert.deepEqual([actor,owner,key],[director,sales,s.signed.conversion.target])
+        const history=await accounting.history(owner,key)
+        return history&&{...history,cases:history.cases.map(row=>({...row,edition:{invoiceRevision,saleRevision:5}}))}
+      },
+      accounting:{revision:accounting.revision,async statement(...args){
+        const row=await accounting.statement(...args)
+        return row&&{...row,costIssue,saleRevision:5}
+      }},
+      attribution:accounting.signedConversion,
+      async issuedCosts(actor,target){
+        assert.deepEqual([actor,target],[director,scope])
+        costs++
+        return {directorId:director.actorId,ownerId:sales.actorId,companyId,ref:original,period,invoiceRevision,
+          statementRevision:1,saleRevision:5,evidenceId:id(974),revision:1,currency:'JPY',tax:'excluded',
+          invalidated:new AbortController().signal,lines:[{orderId:id(975),quoteId:line.quote_id,
+            priceRevision:line.price_revision,costJpy:1800,state:'confirmed'}]}
+      },
     }
-    const denied=async(actor?:Parameters<typeof read>[0])=>{
-      const view=await read(actor)
+    const read=(actor?:Parameters<typeof identify>[0],selected=scope)=>readCampaignOutcome(ref.dealId,
+      {store,approval:approvalReader,assets,records:s.records,outcome,scope:selected},identify(actor))
+    const denied=async(...args:Parameters<typeof read>)=>{
+      const view=await read(...args)
       assert.deepEqual([view.state,view.observation,view.costs],['hold',null,null])
     }
     await denied(sales)
     await denied(reviewer)
+    await denied({role:'admin',actorId:id(989)})
+    assert.equal(s.reads.media,0)
+    await denied(director,{...scope,period:{from:'2027-01-01',through:wonOn}})
+    await denied(director,{...scope,ref:{...ref,agreementId:id(990)}})
+    assert.equal(s.reads.charges,0)
+    await denied(director,{...scope,companyId:id(991)})
+    await denied(director,{...scope,statementRevision:2})
+    const published=outcome.issuedCosts
+    outcome.issuedCosts=null
+    await denied()
+    outcome.issuedCosts=published
     assert.deepEqual([costs,referral.reads.review,referral.reads.payment],[0,0,0])
     const projected=async()=>{
       const result=await read()
@@ -206,6 +230,9 @@ test('G03/G05/G07/K08 | 同じ成約の発行原価・初稿と改稿・媒体�
     }
     await projected()
     assert.deepEqual([costs,referral.reads.review,referral.reads.payment],[1,2,2])
+    referral.review.returnedNetJpy=100
+    await denied()
+    referral.review.returnedNetJpy=0
     const [contract]=referral.contracts
     contract.active=false
     await denied()

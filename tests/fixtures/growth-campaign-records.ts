@@ -75,6 +75,14 @@ export async function scenario(revised=false,referralBasis?:Basis){
   let clock=at
   const ownerDb={async query<T>(sql:string,args:unknown[]=[]){
     if(sql.includes('clock_timestamp()'))return {rows:[{at:clock===at?at:clock++} as T]}
+    if(sql.includes('public.price_offers')){
+      assert.ok(sql.includes('auth.uid()'))
+      assert.deepEqual(args,[dealId,ownerId,lead.leadId,lead.version,lead.clientId,lead.contactId,
+        target.requestId,target.evidenceVersion])
+      return {rows:[structuredClone({...ref,offerId:order.offerId,round:order.round,invoice:order.invoice,
+        invoiceRevision:bill.revision,offerRevision:bill.revision,choices:[line.quote_id],
+        lines:bill.lines,selected:[bill.lines]}) as T]}
+    }
     if(sql.includes('d.brand_id is not distinct')){
       assert.deepEqual(args,[dealId,ownerId,lead.leadId,lead.version,lead.clientId,lead.contactId,'unbranded',1])
       return {rows:[{} as T]}
@@ -133,14 +141,16 @@ export async function scenario(revised=false,referralBasis?:Basis){
   const ledger={revision:2,day,firstDay:day,legacy:false,complete:true,readOnly:false,costs,minutes:30,
     history:[{id:id(919),day,revision:2,kind:'reconcile',fields:costs},
       {id:id(920),day,revision:1,kind:'work',fields:{kind:'work'},minutes:30,prior:null,replaced:null}]}
-  const desk=(actor:StaffScope,records?:CampaignRecords,approval?:CreativeApprovalReader,assets?:CreativeAssetReader)=>{
+  const identify=(actor:StaffScope=director)=>{
     const profile={select(){return this},eq(){return this},async single(){return {data:{role:actor.role},error:null}}}
     const invoice={select(){return this},eq(){return this},gte(){return this},lte(){return this},
       async maybeSingle(){return {data:bill,error:null}}}
     const login=async()=>({actor:actor.actorId,db:{from:(table:string)=>table==='profiles'?profile:invoice,
       rpc:async(name:string)=>({error:null,data:name==='phase1_operation_case'?ledger:null})}})
-    return createCaseCreativeHandoff(store,login as unknown as Parameters<typeof createCaseCreativeHandoff>[1],records,assets,approval)
+    return login as unknown as NonNullable<Parameters<typeof createCaseCreativeHandoff>[1]>
   }
+  const desk=(actor:StaffScope,records?:CampaignRecords,approval?:CreativeApprovalReader,assets?:CreativeAssetReader)=>
+    createCaseCreativeHandoff(store,identify(actor),records,assets,approval)
   async function save(actor:StaffScope,command:Parameters<ReturnType<typeof desk>['save']>[2]){
     const current=await desk(actor).open(dealId)
     assert.ok('version' in current&&current.version)
@@ -287,7 +297,8 @@ export async function scenario(revised=false,referralBasis?:Basis){
       for(const row of [channel.execution,conversion.execution,execution])Object.assign(row,{placement:{...stamp}})
       Object.assign(signed.conversion.media,{placement:signedStamp})
     }
-    return {read:(actor:StaffScope=director)=>desk(actor,records,reader,assets).reconcile(dealId),
+    return {store,identify,approvalReader:reader,assets,
+      read:(actor:StaffScope=director)=>desk(actor,records,reader,assets).reconcile(dealId),
       count:()=>lookups,issue,approval,signedStamp,livePermission,liveAppointment,historical}
   }
   return {bill,order,referral,accountingExpenses,placement,usage:(actor:StaffScope=director)=>desk(actor,records).usage(dealId),
