@@ -76,5 +76,18 @@ export async function checkFactorySuspension(input){
     check(same(await readCupFactoryFit(staff,selection,read),{state:'matched',quoteId,priceRevision,quantity,
       unit:'個',priceComparison:true,...restricted})&&calls===2,'assigned quote and synthetic technical review')
     console.log('PASS HQ factory fit / Site hold, then reviewed cup before purchase. Missing or open evidence held. Synthetic documents only, comparison only. No customer access.')
+    // Carry the exact synthetic dossier in this test invocation, across the
+    // two loaders. No shared cache, PO field or read from another session.
+    return async function retainedFactory(){
+      const login=await staff.auth.getUser()
+      check(!login.error&&login.data.user?.id===actorId,'same assigned sales login')
+      const marks=await staff.rpc('phase1_factory_choices',{}, {count:'exact'})
+        .select('id,marks').eq('id',factoryId)
+      const row=marks.data?.[0]
+      check(!marks.error&&marks.count===1&&row?.id===factoryId&&row.marks?.cup?.revision===target.factoryReview&&
+        row.marks.all?.decision==='hold'&&row.marks.all.revision===6&&target.siteReview===4,
+        'existing site suspension after placement')
+      return {actorId,selected:structuredClone(fixture),current:read}
+    }
   }
 }

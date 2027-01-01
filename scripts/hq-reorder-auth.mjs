@@ -249,7 +249,7 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
   const workdir=process.cwd()
   try{
     process.chdir(resolve(testInfo.file,'../../..'))
-    await verifyReorder({staff,colleague,company,dealId,leadId,contactId,foreign,loginAgain,showPortal,purchaseRecovery:${purchaseRecovery},proofId:finalProof.id,original:${original},business:${business},approved:${approved},
+    await verifyReorder({${printing?'retainedFactory,':''}staff,colleague,company,dealId,leadId,contactId,foreign,loginAgain,showPortal,purchaseRecovery:${purchaseRecovery},proofId:finalProof.id,original:${original},business:${business},approved:${approved},
       asOf:date(),factoryDate:days.start,
       agreementId:contract.id,offerId:offer.id,orderId,quoteId:quote.id})
   }finally{process.chdir(workdir)}`)
@@ -265,7 +265,7 @@ if(printing){
     confirmationId:(await state()).latestId,agreement:contract.snapshot})`)
   const assessed="  await image('factory-review')"
   replaceOnce(assessed,`${assessed}
-  await verifyFactoryFit(await ok(inspector(staff)))`)
+  const retainedFactory=await verifyFactoryFit(await ok(inspector(staff)))`)
   const issued="  const inv={packet_id:invoice.id}"
   replaceOnce(issued,`${issued}
   const {verifyInstalments}=await import('../hq-instalments.mjs')

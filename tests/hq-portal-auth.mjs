@@ -246,7 +246,8 @@ async function checkAccount(db,key,owned){
   verify(same(delivered,owned?expected:{state:'held'}),owned?'customer delivery and accepted price':'cross-company delivery')
 }
 
-async function checkQuality({staff,foreign,colleague,dealId,orderId},{a,q,f,v}){
+async function checkQuality(ctx,{a,q,f,v}){
+  const {staff,foreign,colleague,dealId,orderId}=ctx
   const key={id:dealId,order:orderId}
   const held=r=>r.state==='held'&&!r.ship&&!r.manufacture&&!r.purchase&&!r.shipments&&!r.corrections
   let exposed=false
@@ -313,6 +314,47 @@ async function checkQuality({staff,foreign,colleague,dealId,orderId},{a,q,f,v}){
     same(full.inspection,actual.inspection)&&same(full.shipments,linked.shipments.map((s,i)=>i===0?
       {...s,factoryReinspection:'linked',prevention:'linked'}:s))&&!full.ship&&!full.manufacture&&!full.purchase,
     'three synthetic factory records match only the defective consignment and grant no approval')
+  if(Object.hasOwn(ctx,'retainedFactory')){
+    verify(typeof ctx.retainedFactory==='function','retained pre-order assessment')
+    const {actorId,selected,current}=await ctx.retainedFactory()
+    const scope={actorId,dealId,orderId}
+    verify(same(selected.target.key,{dealId,companyId:ctx.company,factoryId:f.factory_id,productId:v.product_id,
+      variantId:v.id,specRevision:q.spec_revision,quoteId:q.id,priceRevision:q.price_revision,quantity:q.quantity})&&
+      selected.target.confirmationRevision===a.snapshot.revision&&selected.target.invitationId===q.factory_response.invitation_id,
+      'same confirmed quote, factory and invitation')
+    // #9 shows an aggregate order count, not this PO's private review ID.
+    // With no independent allocation, nothing in this run can certify it.
+    let reads=0
+    const source=record=>({current,async allocated(request){
+      reads++
+      verify(same(request,scope),'assigned order scope')
+      return record?[structuredClone(record)]:null
+    }})
+    const unconfirmed=await readPurchaseQuality(staff,key,null,source(null))
+    verify(reads===2&&unconfirmed.state==='read'&&unconfirmed.factoryTrace?.state==='unknown'&&
+      unconfirmed.factoryTrace.selection==='unknown'&&unconfirmed.factory.equipmentOriginal==='unknown'&&
+      same(unconfirmed.shipments,actual.shipments),'no allocation inferred from history or current rating')
+    const allocation={orderId,reviewId:randomUUID(),factoryId:f.factory_id,revision:selected.target.factoryReview,
+      kind:'cup',unit:'個',decision:'approved',selected}
+    const e=selected.equipment
+    const equipment={target,kind:'equipment',...edition(e),auditId:selected.audit.id,equipmentId:e.equipmentId,
+      status:e.status,issuedOn:e.issuedOn,validThrough:e.validThrough}
+    const supplied=async()=>[equipment,synthetic,retest,prevention]
+    const simulated=source(allocation)
+    verify(held(await readPurchaseQuality(staff,{id:randomUUID(),order:orderId},supplied,simulated))&&reads===2,
+      'wrong case cannot read the retained assessment')
+    // The actual exercise recorded a site hold AFTER this PO. Even complete
+    // synthetic corrective evidence cannot restore the former approval.
+    const stopped=await readPurchaseQuality(staff,key,supplied,simulated)
+    const trace=stopped.factoryTrace
+    verify(reads===4&&stopped.state==='read'&&trace?.selection==='reapproval_required'&&
+      trace.state==='reapproval_required'&&stopped.factory.equipmentOriginal==='matched'&&
+      same(trace.lots,[{lotId:target.lot.id,state:'reapproval_required'}])&&
+      same(trace.shipments,order.plans.map(p=>({planId:p.id,lotId:p.lot_id,state:'reapproval_required'})))&&
+      same(stopped.shipments,full.shipments)&&same(stopped.received,actual.received)&&
+      !stopped.ship&&!stopped.manufacture&&!stopped.purchase,'site suspension blocks reuse across all three consignments')
+    console.log('PASS HQ factory trace / Private allocation unknown. Synthetic allocation and equipment only. Site hold after quote requires reapproval on all 3 plans, accepted quantities unchanged.')
+  }
   verify(same(await readPurchaseQuality(staff,key),actual),'no synthetic evidence retained in the ordinary lookup')
   console.log('PASS HQ quality / assigned PO, 20+20+60 accepted. One customer recheck leaves factory evidence unknown. Synthetic correction, retest and prevention linked to that incident only. Other sales and company held.')
 }
