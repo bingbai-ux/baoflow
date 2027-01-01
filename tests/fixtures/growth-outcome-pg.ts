@@ -20,7 +20,60 @@ import { order100, sales } from './standard-cup'
 type Login=OutcomeRecords['writer']
 type Execution=NonNullable<Awaited<ReturnType<CampaignRecords['media']>>>['execution']
 type Draft=NonNullable<SalesQuota['expense']>&{amountJpy:number}
-type Production={drafts:readonly [Draft,Draft];invalidated:AbortSignal}
+type StaffDb=NonNullable<Awaited<ReturnType<Login>>>['db']
+type Issued=NonNullable<OutcomeRecords['issuedCosts']>
+type Production={
+  drafts:readonly [Draft,Draft];invalidated:AbortSignal
+  issued?:(db:StaffDb,example:NonNullable<Awaited<ReturnType<Issued>>>)=>Issued
+}
+
+async function localDirector(db:ExerciseDB,manager:Login){
+  const staff=await manager()
+  assert.equal(staff?.actor,director.actorId)
+  assert.ok(staff)
+  const asDirector=async<T>(read:()=>Promise<T>)=>{
+    await db.exec('savepoint director_read')
+    try{
+      await db.query("select set_config('request.jwt.claim.sub',$1,true)",[staff.actor])
+      return await read()
+    }finally{await db.exec('rollback to savepoint director_read; release savepoint director_read')}
+  }
+  return {staff,asDirector}
+}
+
+// The publisher authenticates the manager, profile and deal twice on the
+// ordinary client. Only the uncommitted agreement needs the local projection.
+async function publicationClient(db:ExerciseDB,manager:Login,dealId:string,matched:()=>void){
+  const {staff,asDirector}=await localDirector(db,manager)
+  const service={
+    auth:staff.db.auth,
+    from(table:string){
+      if(table==='profiles'||table==='deals')return staff.db.from(table)
+      assert.equal(table,'order_agreements')
+      return {select(columns:string){
+        assert.equal(columns,'id,deal_id,seq,status,issuer:snapshot->issuer->>id,revision:snapshot->>revision,lines:snapshot->lines')
+        const filters:[string,string][]=[]
+        return {
+          eq(key:string,value:string){filters.push([key,value]);return this},
+          async single(){
+            assert.deepEqual(filters,[['deal_id',dealId],['status','agreed']])
+            return asDirector(async()=>{
+              const {rows}=await db.query(`select a.id,a.deal_id,a.seq,a.status,
+                a.snapshot->'issuer'->>'id' as issuer,a.snapshot->>'revision' as revision,a.snapshot->'lines' as lines
+                from public.order_agreements a join public.profiles p on p.id=auth.uid() and p.role='admin'
+                where current_user='authenticated' and p.id=$1 and a.deal_id=$2 and a.status='agreed'
+                limit 2`,[staff.actor,dealId])
+              assert.equal(rows.length,1)
+              matched()
+              return {data:rows[0],error:null}
+            })
+          },
+        }
+      }}
+    },
+  }
+  return service as unknown as StaffDb
+}
 
 // PostgREST cannot see uncommitted rows. Keep the original signed-in
 // profile and operation reads except for this transaction's exact invoice
@@ -28,17 +81,8 @@ type Production={drafts:readonly [Draft,Draft];invalidated:AbortSignal}
 function localStatement(db:ExerciseDB,manager:Login,dealId:string,
   range?:Pick<Execution,'executedAt'|'observedAt'>&{matched():void;work?(ledger:Ledger):void}):Login{
   return async()=>{
-    const staff=await manager()
-    assert.equal(staff?.actor,director.actorId)
-    assert.ok(staff)
+    const {staff,asDirector}=await localDirector(db,manager)
     const work=range?.work
-    const asDirector=async<T>(read:()=>Promise<T>)=>{
-      await db.exec('savepoint director_read')
-      try{
-        await db.query("select set_config('request.jwt.claim.sub',$1,true)",[staff.actor])
-        return await read()
-      }finally{await db.exec('rollback to savepoint director_read; release savepoint director_read')}
-    }
     let from:string|null=null,through:string|null=null
     const invoice={
       select(columns:string){
@@ -110,6 +154,8 @@ async function withRecordedWork(db:ExerciseDB,writer:Login,dealId:string,day:str
   const profile=await owner.db.from('profiles').select('role').eq('id',owner.actor).single()
   assert.ok(!profile.error&&profile.data?.role==='sales')
   const work:Work={kind:'work',category:'regular',day,minutes:'18',evidence:'SYNTH-CREATIVE-WORK'}
+  // Sales closes the whole case in #9. At receipt, operations compares
+  // landed cost with its estimate. Additional and storage are included.
   const close:Reconcile={kind:'reconcile',standard:'yes',complete:'yes',estimated:'1700',
     actual:'1765',additional:'65',storage:'15',evidence:'SYNTH-CREATIVE-CLOSE'}
   const assigned=`from public.deals d join public.profiles p on p.id=d.sales_user_id and p.role='sales'
@@ -262,14 +308,15 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
         [campaignId,rootId,firstJob,requestId,lastJob])
       assert.ok(!production.invalidated.aborted&&execution.placement)
       const issue=new AbortController(),costId=randomUUID()
-      const expenses=[
-        {id:801,basis:'additional' as const,jpy:63},
-        {id:802,basis:'additional' as const,jpy:42},
-        {id:803,basis:'additional' as const,jpy:120},
-      ]
-      const creative={media:[{expenseId:803,basis:'additional' as const}],
+      // 801–803 identify synthetic ledger lines only. Read each settled
+      // charge once. The revised reservation's running total includes the first.
+      const draftExpenses=production.drafts.map(({amountJpy},index)=>({
+        id:801+index,basis:'additional' as const,jpy:amountJpy}))
+      const ad={id:803,basis:'additional' as const,jpy:120}
+      const expenses=[...draftExpenses,ad]
+      const creative={media:[{expenseId:ad.id,basis:ad.basis}],
         drafts:production.drafts.map(({requestId,evidenceId,revision},index)=>({
-          requestId,evidenceId,revision,expenseId:expenses[index].id,basis:expenses[index].basis}))}
+          requestId,evidenceId,revision,expenseId:draftExpenses[index].id,basis:draftExpenses[index].basis}))}
       const costIssue={companyId,evidenceId:costId,revision:1,saleRevision:2,mediaEvidenceId:evidenceId,
         costRevision:2,wonOn,expenses:structuredClone(expenses)}
       const selection={...conversion,media:{...conversion.media,costRevision:2,
@@ -277,6 +324,8 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
       const signed={signature:'verified' as const,conversion:structuredClone(selection),statementRevision:2,
         invoiceRevision,operationRevision:2,creative:structuredClone(creative),costIssue:structuredClone(costIssue),
         invalidated:production.invalidated}
+      // For gross profit the director checks #19's posted, tax-exclusive
+      // cost of sales for this order and period. Never fill it from #9 actual.
       const sale={...outcome,costJpy:1800}
       const posted={...history,cases:[{...history.cases[0],outcome:sale,expenses,edition:{invoiceRevision,saleRevision:2}}]}
       const report={...statement,revision:2,saleRevision:2,operationRevision:2,creative,costIssue,
@@ -285,7 +334,9 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
         evidenceId:costId,revision:1,statementRevision:2,saleRevision:2,invoiceRevision,currency:'JPY',tax:'excluded',
         invalidated:issue.signal,lines:[{orderId:randomUUID(),quoteId:quote,priceRevision:price_revision,
           costJpy:1800,state:'confirmed'}]} as const
-      let bills=0,ledgers=0,issues=0,usage=0
+      const publisher=production.issued
+      let published:Issued|undefined
+      let bills=0,ledgers=0,issues=0,usage=0,publicationBills=0
       const reader=connectOutcomeRecords({
         writer,ownerDb:partner.ownerDb,
         async history(actor,owner,key){
@@ -303,7 +354,9 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
         async issuedCosts(actor,key){
           assert.deepEqual([actor,key],[director,{ref,period,invoiceRevision,statementRevision:2,companyId}])
           issues++
-          return issue.signal.aborted?null:issued
+          if(publisher===undefined)return issue.signal.aborted?null:issued
+          published??=publisher(await publicationClient(db,manager,dealId,()=>{publicationBills++}),issued)
+          return published(actor,key)
         },
       })
       const login=localStatement(db,manager,dealId,{executedAt,observedAt,matched(){bills++},
@@ -315,12 +368,17 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
       })
       await assert.rejects(read(writer))
       assert.deepEqual([bills,ledgers,issues,usage],[0,0,0,0])
+      assert.equal(publicationBills,0)
       const posting=await read(login)
       assert.deepEqual([bills,ledgers,issues,usage],[2,2,1,1])
+      assert.equal(publicationBills,publisher===undefined?0:2)
       assert.deepEqual(posting.values,{bookedJpy:2533,returnedNetJpy:0,costJpy:1800,caseMinutes:18,humanSeconds:null})
       const costs=posting.usageCosts
       assert.ok(costs&&!posting.partner)
-      assert.deepEqual([costs.model,costs.media],[{total:105,additional:105},{total:120,additional:120}])
+      assert.deepEqual(costs.evidence(),[evidenceId,initial.evidenceId,revised.evidenceId])
+      const productionJpy=initial.amountJpy+revised.amountJpy
+      assert.deepEqual(costs.model,{total:productionJpy,additional:productionJpy})
+      assert.deepEqual(costs.media,{total:ad.jpy,additional:ad.jpy})
       // A web acquisition does not certify a zero referral fee.
       const result=adviseGrowth(director,lead,sale,{directorId,agreementId,version:'2',basis:'SYNTH-CREATIVE',
         paidMediaJpy:costs.media.additional,modelJpy:costs.model.additional,availableBudgetJpy:null,
