@@ -33,6 +33,9 @@ type Workspace = Pick<WorkspaceData, 'actorId' | 'companyId' | 'deals'> & Partia
 // may lack this field. Never infer the issuer from the amount or request ID.
 type Issue = Readonly<{historyReview:string}>
 export interface HistoryTransaction extends Omit<DraftTransaction,'byRequest'|'save'>, Pick<OperationsPort,'agreement'>, SupplyReader {
+  // Authenticated sessions also bind the approved customer documents to
+  // the receipt. Older isolated readers keep their existing proof format.
+  readonly deliveryEdition?:string
   byRequest(requestId:string): Promise<(ReceiptRef & Partial<Issue>) | null>
   save(draft:CheckedDraft & Issue): Promise<void>
   workspace(): Promise<Workspace | null>
@@ -56,10 +59,10 @@ type Portal = {
 
 // A device-local duplicate hint only. Never expose agreement identifiers,
 // nor rely on this comparison in place of the assigned, signed order.
-function agreementTag(owner:ClientScope,ref:OrderRef & OfferRef){
+function agreementTag(owner:ClientScope,ref:OrderRef & OfferRef,edition?:string){
   const {clientId,dealId,agreementId,seq,offerId,round}=ref
   return reviewFingerprint({stamp:stableStamp(['reorder-agreement-v2',owner.actorId,
-    clientId,dealId,agreementId,seq,offerId,round])})
+    clientId,dealId,agreementId,seq,offerId,round,...(edition===undefined?[]:[edition])])})
 }
 async function visibleSource(tx:HistoryTransaction,scope:ClientScope,sourceId:string,mode:'review'|'reorder'|'receipt'){
   const visible=await tx.workspace()
@@ -112,7 +115,8 @@ async function resolveHistory(tx:HistoryTransaction, sourceId:string, owner?:Cli
     tiers[0].netJpy!==order.invoice.subtotal_jpy ||
     tiers[0].grossJpy!==order.invoice.total_jpy) return changed
   const selected=reselect(active.shop,line,active.choices)
-  const origin=stableStamp([scope,ctx.deal.id,order,basis,signed.price])
+  const edition=tx.deliveryEdition
+  const origin=stableStamp([scope,ctx.deal.id,order,basis,signed.price,...(edition===undefined?[]:[edition])])
   // Only the deadline may differ. Do not reprice at a fictitious earlier time.
   if(selected.state==='quote'){
     if(Date.parse(current.price.expiresAt)>nowMs || selected.reason!=='有効な価格を再確認してください') return changed
@@ -125,12 +129,12 @@ async function resolveHistory(tx:HistoryTransaction, sourceId:string, owner?:Cli
   if(summary.state!=='summary' || summary.reason || !summary.comparison ||
     summary.comparison.subtotal!==order.invoice.subtotal_jpy || summary.goodsTax!==order.invoice.tax_jpy ||
     summary.comparison.rate!==order.invoice.tax_rate || summary.total!==order.invoice.total_jpy) return changed
-  if(inspect && !inspect(shop,line,origin,false,await agreementTag(scope,ref))) return changed
+  if(inspect && !inspect(shop,line,origin,false,await agreementTag(scope,ref,edition))) return changed
   return {state:'ready' as const,ctx:{...ctx,choices:fresh},summary,original:ref,
     binding:stableStamp([origin,summary.stamp])}
 }
 
-class HistoryChanged extends Error {
+export class HistoryChanged extends Error {
   constructor(readonly result: DraftBlock) { super(result.reason) }
 }
 
@@ -183,7 +187,7 @@ export async function recoverHistory(transact:HistoryTransact,owner:ClientScope,
       await comparison(row.historyReview,viewed.binding,requestId,fingerprint)!==pending.proof)return null
     // Recompute the version from the signed source. Old pending confirmations
     // also require a valid proof binding that exact agreement and issuer.
-    const tag=await agreementTag(owner,viewed.original)
+    const tag=await agreementTag(owner,viewed.original,tx.deliveryEdition)
     if(await repeatSelection(sourceId,row.lines,tag)!==pending.selection &&
       await repeatSelection(sourceId,row.lines)!==pending.selection)return null
     // The assignment, receipt and clock must also hold at the end of the read.

@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createClient } from '@supabase/supabase-js'
+import { repeatSelection } from '../src/lib/commerce/cart-store'
+import { confirmCheckout, reviewCart, selectLine } from '../src/lib/commerce/checkout'
+import { bindCustomerReorder, type CustomerReorderTransact } from '../src/lib/commerce/customer-reorder'
 import { readDeliveredSource } from '../src/lib/commerce/delivered-source'
+import { reviewFingerprint, type CheckedDraft } from '../src/lib/commerce/draft'
+import type { ReorderPort } from '../src/lib/commerce/reorder'
+import { sampleShop } from './fixtures/commerce'
+import { buyer, carton, factoryPacking, order100, paperCup, priceBook } from './fixtures/standard-cup'
 
 const id=(n:number)=>'10000000-0000-4000-8000-'+String(n).padStart(12,'0')
 const actor=id(1),company=id(2),deal=id(3),order=id(4),quote=id(5),invoice=id(6)
@@ -87,7 +94,7 @@ function local(x:Input,visit?:Visit,missingCount?:string){
       touch('user')
       return {data:{user:x.login?{id:x.login}:null},error:null}
     }}} as unknown as Parameters<typeof readDeliveredSource>[0]
-  return {calls,read:(sourceId=deal)=>readDeliveredSource(db,sourceId)}
+  return {db,calls,read:(sourceId=deal)=>readDeliveredSource(db,sourceId)}
 }
 
 test('本人が全3便を検収。承認済みの1明細の前回金額だけを返し、購入・保存を許可しない',async()=>{
@@ -172,4 +179,244 @@ test('同じ金額のまま両書類の版が変わった場合、再認証・�
     const failure=local(example(),(_,name,n)=>{if(table===name && n===2)throw Error('private')})
     assert.deepEqual(await failure.read(),{state:'held'},table)
   }
+})
+
+// The signed records and assigned catalog are independent of the two customer
+// packets. No purchase, payment, database or browser storage is used.
+function customer(){
+  const x=example(),target=id(100),revision=id(8),variantId=id(11),quoteId=id(10)
+  const {offerId,seq,round,invoice:amounts}=order100
+  const ref={clientId:company,dealId:deal,agreementId:id(7),seq,offerId,round}
+  const product={...structuredClone(paperCup),catalogId:id(77)}
+  product.specification.fields.packing='20個箱入り'
+  const packing={...carton,packingRevision:order,unitsPerCarton:20}
+  const factory={...factoryPacking,packing,factoryId:id(21)}
+  const tier={...priceBook.tiers[0],quoteId}
+  const price={...priceBook,packingRevision:order,tiers:[tier]}
+  const shop=structuredClone({...sampleShop,offer:{product,packing,price},financing:null})
+  const selected=selectLine(shop,100,null)
+  assert.equal(selected.state,'line')
+  const basis=structuredClone({ref,line:selected.selection,factory,currentFactoryId:factory.factoryId,product,rates:shop.rates})
+  const signed=structuredClone({ref,line:selected.selection,factory,product,rates:shop.rates,price})
+  const termsLine={quote_id:quoteId,quantity:100,quantity_unit:'個',unit_jpy:25.33,
+    net_jpy:2533,price_revision:price.priceRevision,spec_revision:product.specRevision}
+  const records=structuredClone({
+    deal:{id:deal,client_id:company,simple_status:'delivered',archived_at:null},
+    agreement:{id:ref.agreementId,deal_id:deal,seq,status:'agreed',expires_at:'2027-02-01T00:00:00Z',
+      snapshot:{...amounts,revision,issuer:{id:id(9)},settlement:'portal',lines:[termsLine]}},
+    offer:{id:offerId,deal_id:deal,round,status:'approved',expires_at:price.expiresAt,choices:[quoteId],
+      snapshot:{revision,round,tax_rate:10,items:[{product_id:product.catalogId,options:[{...termsLine,tax_jpy:2787}]}]}},
+    quote:{id:quoteId,deal_id:deal,status:'approved',factory_id:factory.factoryId,variant_id:variantId,
+      spec_revision:product.specRevision,price_revision:price.priceRevision,quantity:100,quantity_unit:'個',
+      selling_price_jpy:25.33,total_billing_jpy:2533,total_billing_tax_jpy:2787,internal:'staff only'},
+    variant:{id:variantId,product_id:product.catalogId,spec_revision:product.specRevision,quantity_unit:'個',
+      specification:product.specification},
+    purchase:{id:order,deal_id:deal,status:'ordered',source_quote_id:quoteId,factory_id:factory.factoryId,
+      quantity:100,snapshot:{quantity:100,quantity_unit:'個',spec_revision:product.specRevision,
+        variant_id:variantId,agreement_revision:revision,pcs_per_carton:20}},
+  })
+  const rows:(CheckedDraft & {historyReview:string})[]=[]
+  const state={connected:local(x),scope:{...buyer},assigned:target,now:shop.nowMs,privateReads:0,
+    owners:[] as unknown[],
+    issued:0,saves:0,signable:true,loseReply:false,afterSave:()=>{},source:'synthetic' as const}
+  const transact:CustomerReorderTransact=async(owner,sourceId,run)=>{
+    state.privateReads++
+    state.owners.push([owner,sourceId])
+    const staged:typeof rows=[]
+    const result=await run({
+      source:state.source,records,
+      current:async()=>({scope:state.scope,choices:[structuredClone(shop)],
+        assignment:{actorId:actor,clientId:company,dealId:state.assigned},
+        deal:{id:target,client_id:company,simple_status:'quoting',archived_at:null}}),
+      basis:async()=>structuredClone(basis),
+      agreedLine:async()=>state.signable?structuredClone(signed):null,
+      offer:async()=>structuredClone(shop.offer),
+      factoryNow:()=>state.now,
+      byRequest:async n=>rows.find(r=>r.requestId===n)??null,
+      bySelection:async(d,k)=>rows.find(r=>r.dealId===d && r.selectionKey===k)??null,
+      save:async draft=>{state.saves++;staged.push(structuredClone(draft));state.afterSave()},
+    })
+    rows.push(...staged)
+    state.issued+=staged.length
+    if(staged.length && state.loseReply)throw Error('staff only')
+    return result
+  }
+  const open=(source=deal)=>bindCustomerReorder(()=>state.connected.db,source,transact)
+  return {x,rows,open,state,shop,records,basis,signed,target}
+}
+
+async function prepare(port:ReorderPort){
+  const snapshot=await port.inspect()
+  assert.equal(snapshot.state,'ready')
+  const {shop,line,agreementTag}=snapshot
+  assert.deepEqual(await port.verify(100),{state:'ready',line,totalJpy:2787})
+  const entry=selectLine(shop,100,null)
+  assert.equal(entry.state,'line')
+  const summary=reviewCart(shop,[entry],'transfer')
+  assert.equal(summary.state,'summary')
+  const requestId=crypto.randomUUID()
+  const checkout=confirmCheckout(shop,[entry],'transfer',summary.stamp,requestId)
+  assert.equal(checkout.state,'review')
+  const fingerprint=await reviewFingerprint(summary)
+  const proof=await port.prepareRecovery(requestId,fingerprint)
+  assert.ok(proof)
+  const selection=await repeatSelection(deal,checkout.intent.lines,agreementTag)
+  return {snapshot,intent:checkout.intent,confirmation:{payment:summary.payment,fingerprint},
+    pending:{requestId,selection,fingerprint,proof}}
+}
+
+test('本人・法人を顧客の検収から導出し、承認した100個と工場発注の20個入を再注文。応答消失後は再ログインして照会だけ',async()=>{
+  const {x,open,state,records,basis,signed,shop,rows,target}=customer()
+  const prior=structuredClone([x,records,basis,signed,shop])
+  const port=open()
+  const {snapshot,intent,confirmation,pending}=await prepare(port)
+  assert.equal(snapshot.shop.offer.packing?.unitsPerCarton,20)
+  for(const privateValue of [id(21),id(7),'staff only','banks','historyReview','approval_packet_id'])
+    assert.ok(!JSON.stringify(snapshot).includes(privateValue))
+  assert.deepEqual([state.privateReads,state.connected.calls.length],[2,20])
+  const cart=structuredClone(intent)
+  state.loseReply=true
+  await assert.rejects(port.accept(intent,confirmation),/再送せず/)
+  assert.equal((await port.accept(intent,confirmation)).state,'blocked')
+  const receipt={state:'review',requestId:pending.requestId,dealId:target,fingerprint:pending.fingerprint}
+  assert.deepEqual(await port.status(pending.requestId),receipt)
+  const saved=structuredClone(rows)
+  x.login=null
+  assert.equal(await port.status(pending.requestId),null)
+  state.connected=local(example())
+  x.login=actor
+  const fresh=open()
+  assert.equal(await fresh.status(pending.requestId),null)
+  assert.deepEqual(await fresh.recover(pending),receipt)
+  assert.deepEqual(await fresh.inspect(),{state:'checked'})
+  assert.equal((await fresh.accept(intent,confirmation)).state,'blocked')
+  assert.deepEqual([state.saves,state.issued,rows.length],[1,1,1])
+  assert.deepEqual(state.owners,Array.from({length:state.privateReads},()=>[buyer,deal]))
+  assert.deepEqual(rows,saved)
+  assert.deepEqual(intent,cart)
+  assert.deepEqual([x,records,basis,signed,shop],prior)
+})
+
+test('未認証、別法人、検収待ち、別案件は担当側を呼ばない。独立した明細、権利、担当の不足も止める',async()=>{
+  for(const change of [x=>x.login=null,x=>x.account.company_id=id(99),
+    x=>x.account.payload.role='admin',x=>x.case.payload.simple_status='shipped',
+    x=>x.account.payload.dates[deal].receivedCount=2] as Change[]){
+    const {open,state,x}=customer()
+    change(x)
+    assert.equal((await open().inspect()).state,'blocked')
+    assert.equal((await open(id(99)).inspect()).state,'blocked')
+    assert.equal(state.privateReads,0)
+  }
+  type Data=ReturnType<typeof customer>
+  const edits:((d:Data)=>void)[]=[
+    d=>d.state.signable=false,d=>d.state.assigned=id(99),d=>Object.assign(d.state.scope,{actorId:id(99)}),
+    d=>Object.assign(d.state,{source:'record'}),d=>Object.assign(d.shop.design!,{rights:'pending'}),
+    d=>d.records.deal.client_id=id(99),d=>d.records.agreement.snapshot.issuer.id=id(99),
+    d=>d.records.agreement.snapshot.settlement='legacy',d=>d.records.purchase.id=id(99),
+    d=>d.records.variant.specification.fields.packing='100個箱入り',d=>d.records.purchase.snapshot.pcs_per_carton=100,
+    d=>d.records.quote.quantity=99,d=>d.records.quote.quantity_unit='巻',
+    d=>d.x.packets.forEach(p=>p.snapshot.agreement_id=id(99)),
+    d=>d.x.packets.forEach(p=>p.snapshot.revision=id(99)),
+    d=>d.x.packets.forEach(p=>p.snapshot.company.id=id(99)),
+    d=>d.x.packets.forEach(p=>p.snapshot.lines[0].quote_id=id(99)),
+    d=>d.x.packets.forEach(p=>p.snapshot.lines[0].variant_id=id(99)),
+    d=>d.x.packets.forEach(p=>Object.assign(p.snapshot.payment_conditions,
+      {mode:'full_prepaid',balance_due:'before_shipment',upfront_jpy:'2787',shipment_required_jpy:'2787'})),
+    d=>d.signed.price.tiers[0].quoteId=id(99),
+  ]
+  for(const [index,change] of edits.entries()){
+    const d=customer()
+    change(d)
+    const result=await d.open().inspect()
+    assert.ok(result.state==='blocked' || result.state==='quote','case '+index)
+    assert.deepEqual(Object.keys(result).sort(),['reason','state'])
+    assert.equal(d.state.saves,0)
+  }
+})
+
+test('同じ番号・金額で双方の合意版が変わっても、旧画面と旧受付を新しい版に使えない',async()=>{
+  const {open,state,x,records,rows}=customer()
+  const port=open(),other=open()
+  const {snapshot,intent,confirmation,pending}=await prepare(port)
+  assert.equal((await other.inspect()).state,'ready')
+  assert.equal((await port.accept(intent,confirmation)).state,'review')
+  const saved=structuredClone(rows)
+  for(const p of x.packets)p.snapshot.revision=id(99)
+  records.agreement.snapshot.revision=records.offer.snapshot.revision=records.purchase.snapshot.agreement_revision=id(99)
+  assert.equal((await other.verify(100)).state,'blocked')
+  const next=await open().inspect()
+  assert.equal(next.state,'ready')
+  assert.notEqual(next.agreementTag,snapshot.agreementTag)
+  assert.equal(await open().recover(pending),null)
+  assert.equal(await port.status(pending.requestId),null)
+  assert.deepEqual(rows,saved)
+  assert.equal(state.saves,1)
+})
+
+test('同じ法人・検収・承認書類を閲覧できる別の顧客本人に受付を渡さない',async()=>{
+  const {open,state,rows}=customer()
+  const port=open(),{intent,confirmation,pending}=await prepare(port)
+  assert.equal((await port.accept(intent,confirmation)).state,'review')
+  const before=structuredClone(rows)
+  const other=example()
+  other.login=other.account.payload.id=other.account.payload.profileId=id(99)
+  state.connected=local(other)
+  assert.deepEqual(await state.connected.read(),expected)
+  assert.equal(await port.status(pending.requestId),null)
+  assert.equal(await open().recover(pending),null)
+  assert.deepEqual(state.owners.at(-1),[{...buyer,actorId:id(99)},deal])
+  state.connected=local(example())
+  assert.equal((await open().recover(pending))?.requestId,pending.requestId)
+  assert.deepEqual(rows,before)
+})
+
+test('顧客の見積・精算書だけで全て整合しても、営業の合意金額と違えば停止する',async()=>{
+  const {x,state,open}=customer()
+  for(const p of x.packets){
+    Object.assign(p.snapshot,{subtotal:'2500',total:'2750',tax:'250'})
+    Object.assign(p.snapshot.payment_conditions,{upfront_jpy:'1375',shipment_required_jpy:'1375',total_jpy:'2750'})
+    Object.assign(p.snapshot.lines[0],{unit_jpy:'25',net:'2500',gross:'2750'})
+  }
+  for(const d of x.documents)d.total='2750'
+  assert.deepEqual(await state.connected.read(),{...expected,previousTotalJpy:2750})
+  assert.equal((await open().inspect()).state,'blocked')
+  assert.deepEqual([state.privateReads,state.saves],[1,0])
+})
+
+test('仮保存中の担当・版・権利・検収の変更、読取不能と失効を確定前に止める',async()=>{
+  const changes:((d:ReturnType<typeof customer>)=>void)[]=[
+    d=>d.state.assigned=id(61),d=>d.x.login=null,d=>d.state.signable=false,
+    d=>d.records.purchase.snapshot.agreement_revision=id(60),
+    d=>d.x.account.payload.dates[deal].partial=true,d=>d.x.packets.forEach(p=>p.snapshot.revision=id(66)),
+    d=>d.state.connected=local(d.x,()=>{throw Error('読み直し失敗')}),
+    d=>d.state.now=Date.parse(d.records.agreement.expires_at),
+  ]
+  for(const [index,change] of changes.entries()){
+    const d=customer(),port=d.open()
+    const {intent,confirmation,pending}=await prepare(port)
+    d.state.afterSave=()=>change(d)
+    const reply=await port.accept(intent,confirmation)
+    assert.ok(reply.state==='blocked' || reply.state==='quote','case '+index)
+    assert.deepEqual([d.state.saves,d.state.issued,d.rows.length],[1,0,0])
+    assert.equal(await port.status(pending.requestId),null)
+  }
+})
+
+test('期限切れの価格と再照会失敗を新規受付に転用しない。未送信の内容を変更しない',async()=>{
+  const d=customer(),port=d.open()
+  const {intent,confirmation,pending}=await prepare(port)
+  const cart=structuredClone(intent)
+  d.state.now=Date.parse(d.records.offer.expires_at)
+  const expired=await port.inspect()
+  assert.equal(expired.state,'expired')
+  assert.equal(expired.shop.offer.price,null)
+  assert.equal((await port.accept(intent,confirmation)).state,'blocked')
+  const retry=d.open()
+  d.x.login=null
+  assert.equal(await retry.recover(pending),null)
+  d.x.login=actor
+  assert.equal((await retry.inspect()).state,'blocked')
+  assert.equal((await retry.accept(intent,confirmation)).state,'blocked')
+  assert.deepEqual(intent,cart)
+  assert.equal(d.state.saves,0)
 })

@@ -111,8 +111,26 @@ async function delivered(db:Database,actor:string,sourceId:string){
     order.plans.every(plan=>plan.delivered && plan.held===0 && plan.accepted===plan.quantity) &&
     order.plans.reduce((sum,p)=>sum+p.quantity,0)===quantity &&
     stableStamp([customerShipments([sourceId],orders).get(sourceId)])===stableStamp([deal.jobs]))
-  return {stamp:stableStamp([actor,company,sourceId,deal.jobs,ws.dates.rows[sourceId],bill,order.plans]),
-    quantity,unit,previousTotalJpy:bill.line.total,receivedCount:order.plans.length}
+  return {
+    owner:{role:'client' as const,actorId:actor,clientId:company},
+    workspace:{actorId:actor,companyId:company,deals:[deal],dates:{error:null,rows:{[sourceId]:ws.dates.rows[sourceId]}}},
+    orderId,line:bill.line,edition:stableStamp([orderId,bill]),receivedCount:order.plans.length,
+    stamp:stableStamp([actor,company,sourceId,orderId,deal.jobs,ws.dates.rows[sourceId],bill,order.plans]),
+  }
+}
+
+// Internal server read. The callback's second read must complete before the
+// assigned transaction commits. Do not serialize this object to the customer.
+export async function beginDelivery(db:Database,sourceId:string){
+  requireFact(uuid(sourceId))
+  const start=await db.auth.getUser(),actor=start.data.user?.id
+  requireFact(!start.error && uuid(actor))
+  const first=await delivered(db,actor,sourceId)
+  return {...first,async confirm(current:()=>Database){
+    const again=await delivered(current(),actor,sourceId)
+    const end=await current().auth.getUser()
+    requireFact(!end.error && end.data.user?.id===actor && first.stamp===again.stamp)
+  }}
 }
 
 // Server-only history read for one delivered line, with the customer's existing
@@ -120,14 +138,9 @@ async function delivered(db:Database,actor:string,sourceId:string){
 // Re-reading detects observed changes, not a transaction or a lock for writes.
 export async function readDeliveredSource(db:Database,sourceId:string):Promise<DeliveredSource>{
   try{
-    requireFact(uuid(sourceId))
-    const start=await db.auth.getUser(),actor=start.data.user?.id
-    requireFact(!start.error && uuid(actor))
-    const first=await delivered(db,actor,sourceId)
-    const again=await delivered(db,actor,sourceId)
-    const end=await db.auth.getUser()
-    requireFact(!end.error && end.data.user?.id===actor && first.stamp===again.stamp)
-    const {quantity,unit,previousTotalJpy,receivedCount}=again
-    return {state:'read',quantity,unit,previousTotalJpy,receivedCount,canReorder:false}
+    const session=await beginDelivery(db,sourceId)
+    await session.confirm(()=>db)
+    const {quantity,unit,total}=session.line
+    return {state:'read',quantity,unit,previousTotalJpy:total,receivedCount:session.receivedCount,canReorder:false}
   }catch{return {state:'held'}}
 }

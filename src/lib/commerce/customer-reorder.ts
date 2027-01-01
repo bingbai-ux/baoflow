@@ -1,0 +1,150 @@
+import type { ClientScope } from '../contracts/work'
+import { conditions } from '../process/contract-terms'
+import type { PackageSpec } from '../process/package-spec'
+import { sameBuyer, stableStamp } from './checkout'
+import { confirmedReorderLine, type ReorderRecords } from './confirmed-line'
+import { beginDelivery } from './delivered-source'
+import { HistoryChanged, type HistoryTransaction, type HistoryTransact } from './history'
+import { bindReorder, type ReorderPort } from './reorder'
+
+type Database=Parameters<typeof beginDelivery>[0]
+type Delivery=Awaited<ReturnType<typeof beginDelivery>>
+type Originals=ReorderRecords & {
+  agreement:{snapshot:{issuer:{id:string};settlement:string}}
+  variant:{specification:PackageSpec}
+  purchase:{snapshot:{pcs_per_carton:number}}
+}
+type CustomerTransaction=Omit<HistoryTransaction,'workspace'|'agreement'|'deliveryEdition'> & {
+  source:'synthetic'
+  records:Originals
+}
+
+// A server dependency, not a customer action. Load only the assigned originals
+// for this owner and case. Hold them through commit and roll back on rejection.
+export type CustomerReorderTransact=<T>(owner:ClientScope,sourceId:string,
+  run:(tx:CustomerTransaction)=>Promise<T>)=>Promise<T>
+
+const blocked={state:'blocked',reason:'納品済みの注文と承認済みの明細を再確認してください'} as const
+const same=(a:unknown,b:unknown)=>stableStamp([a])===stableStamp([b])
+function requireMatch(ok:unknown):asserts ok {
+  if(!ok)throw new HistoryChanged(blocked)
+}
+
+// #9 does not publish manufacturing or reuse permissions in the customer
+// documents. Compare the selected private variant and actual purchase with
+// the public records; the existing history reader still checks rights and price.
+function match(tx:CustomerTransaction,visible:Delivery,sourceId:string){
+  const {records,source}=tx
+  const {owner,line,orderId}=visible
+  requireMatch(source==='synthetic' && records)
+  const {agreement,offer,variant,purchase}=records
+  const ref={clientId:owner.clientId,dealId:sourceId,agreementId:line.agreement,
+    seq:agreement.seq,offerId:offer.id,round:offer.round}
+  const signed=confirmedReorderLine(owner,ref,source,records)
+  const {order,tier}=signed
+  const {invoice}=order
+  const terms=conditions[line.choice]
+  requireMatch(signed.purchaseId===orderId && signed.revision===line.revision && signed.variantId===line.variant &&
+    agreement.snapshot.issuer?.id===line.issuer && agreement.snapshot.settlement==='portal' &&
+    tier.quoteId===line.quote && tier.quantity===line.quantity && tier.unit===line.unit &&
+    tier.unitJpy===line.unitJpy && tier.netJpy===line.net && tier.grossJpy===line.total &&
+    invoice.tax_jpy===line.tax && invoice.payment_conditions.mode===terms.mode &&
+    invoice.payment_conditions.balance_due===terms.balance)
+  const {offeredUntil,agreementUntil}=signed
+  const deliveryEdition=stableStamp([visible.edition,offeredUntil,agreementUntil])
+  const txHistory:HistoryTransaction={
+    ...tx,deliveryEdition,workspace:async()=>visible.workspace,
+    agreement:async(scope,key)=>scope.role==='client' && sameBuyer(scope,owner) && key.clientId===ref.clientId &&
+      key.dealId===sourceId && key.agreementId===line.agreement && key.seq===ref.seq?order:null,
+    basis:async(scope,id)=>{
+      if(!sameBuyer(scope,owner) || id!==sourceId)return null
+      const basis=await tx.basis(scope,id)
+      if(!basis || !same(basis.ref,ref) || basis.factory.factoryId!==signed.factoryId ||
+        basis.product.catalogId!==signed.productId || !same(basis.product.specification,variant.specification) ||
+        basis.factory.packing.unitsPerCarton!==purchase.snapshot.pcs_per_carton ||
+        basis.line.quantity!==tier.quantity || basis.line.unit!==tier.unit ||
+        basis.line.priceRevision!==tier.priceRevision || basis.line.specRevision!==tier.specRevision)return null
+      return basis
+    },
+    agreedLine:async(scope,key)=>{
+      if(!sameBuyer(scope,owner) || !same(key,ref))return null
+      const prior=await tx.agreedLine(scope,key)
+      if(!prior || prior.price.expiresAt!==offeredUntil ||
+        !same(prior.price.tiers.filter(t=>t.quantity===tier.quantity),[tier]))return null
+      return prior
+    },
+  }
+  return {txHistory,offeredUntil:Date.parse(offeredUntil),agreementUntil:Date.parse(agreementUntil),
+    originals:stableStamp([signed,variant.specification,purchase.snapshot.pcs_per_carton])}
+}
+
+function assignedSession(client:()=>Database,sourceId:string,transact:CustomerReorderTransact,first:Delivery){
+  const {owner,stamp}=first
+  // The initial batch that identified the viewer also supplies inspect (or
+  // recover). Never cache a successful read across actions.
+  let opening:Delivery|undefined=first
+  const guarded:HistoryTransact=async run=>{
+    let visible:Delivery
+    try{
+      visible=opening??await beginDelivery(client(),sourceId)
+      opening=undefined
+      requireMatch(stamp===visible.stamp && sameBuyer(owner,visible.owner))
+    }catch{throw new HistoryChanged(blocked)}
+    return transact({...owner},sourceId,async tx=>{
+      let linked:ReturnType<typeof match>
+      try{linked=match(tx,visible,sourceId)}catch{throw new HistoryChanged(blocked)}
+      const {txHistory,agreementUntil,offeredUntil}=linked
+      const before=tx.factoryNow?.()
+      requireMatch(before!==undefined && Number.isSafeInteger(before) && before<agreementUntil)
+      // Do not map an unknown save outcome to a refusal. The issuer must
+      // remain available for receipt lookup if the response is lost.
+      const result=await run(txHistory)
+      try{
+        await visible.confirm(client)
+        requireMatch(match(tx,visible,sourceId).originals===linked.originals)
+        const now=tx.factoryNow?.()
+        requireMatch(now!==undefined && Number.isSafeInteger(now) && now>=before && now<agreementUntil &&
+          (before>=offeredUntil || now<offeredUntil))
+      }catch{throw new HistoryChanged(blocked)}
+      return result
+    })
+  }
+  return bindReorder(guarded,owner,sourceId)
+}
+
+// The only browser inputs are those of the existing ReorderPort. Identity,
+// staff originals, draft storage and authority remain on the server.
+export function bindCustomerReorder(client:()=>Database,sourceId:string,transact:CustomerReorderTransact):ReorderPort {
+  let port:ReorderPort|undefined
+  let loading=false,lookupOnly=false
+  async function open(){
+    if(port)return port
+    if(loading)return null
+    loading=true
+    try{
+      port=assignedSession(client,sourceId,transact,await beginDelivery(client(),sourceId))
+      return port
+    }finally{loading=false}
+  }
+  return {
+    get sourceId(){return sourceId},
+    async inspect(){
+      if(lookupOnly && !port)return blocked
+      try{return await (await open())?.inspect()??blocked}catch{return blocked}
+    },
+    async verify(quantity){return port && !lookupOnly?port.verify(quantity):blocked},
+    async prepareRecovery(requestId,fingerprint){return port && !lookupOnly?port.prepareRecovery(requestId,fingerprint):null},
+    async accept(intent,confirmation){
+      if(!port || lookupOnly)return blocked
+      try{return await port.accept(intent,confirmation)}
+      catch{throw new Error('受付結果を確認できません。再送せず控えを確認してください')}
+    },
+    async status(requestId){
+      try{return await port?.status(requestId)??null}catch{return null}
+    },
+    async recover(pending){
+      lookupOnly=true
+      try{return await (await open())?.recover(pending)??null}catch{return null}
+    },
+  }
+}

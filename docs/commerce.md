@@ -13,7 +13,7 @@
 
 ### 顧客画面と履歴をつなぐ範囲
 
-[再注文の画面設計](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8265785935) の承認範囲で、[CustomerOrders](../src/components/commerce/reorder.tsx) が既存の案件一覧と、承認時の[表示部品](../src/components/commerce/order-history.tsx) をつなぐ。#15 の `--reorder-candidate` だけで一覧側に入口を差し込む。#9 の原本と通常の画面経路は変えていない。実際のログインから割当と確定明細を読み、[受付](../src/lib/commerce/reorder.ts) につなぐ実装は残る。
+[再注文の画面設計](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8265785935) の承認範囲で、[CustomerOrders](../src/components/commerce/reorder.tsx) が既存の案件一覧と、承認時の[表示部品](../src/components/commerce/order-history.tsx) をつなぐ。#15 の `--reorder-candidate` だけで一覧側に入口を差し込む。#9 の原本と通常の画面経路は変えていない。
 
 - [再注文の条件](../src/lib/commerce/reorder-eligibility.ts) は画面と受付で共通。顧客が全便を検収し、日付と便数が一致する納品済みの案件が対象。運送側の配達済みだけ、部分受領、検収保留、提案中の日付、未決の書類、確認できる便がない場合は進めない。
 - 価格が有効なら同じ仕様で数量だけ変更できる。期限切れだけなら価格と費用を表示用の情報から外し、同仕様の再見積の下書きへ。受付先に残るのは購入確認の下書きだけで、見積依頼の送信・保存はしない。
@@ -26,6 +26,10 @@
 [confirmedReorderLine](../src/lib/commerce/confirmed-line.ts) は担当範囲を確認したサーバーで使う。顧客が閲覧できる納品済み案件から、旧注文の合意版・見積回・選択した見積行・仕様版・発注先を照合する。採用した見積原本の数量×税抜単価は小数のまま税抜小計と照合する。価格表の表示単価は丸めがあるので、確定小計を数量で割った値を表示桁で照合し、合計や税を表示単価から再計算しない。選択した行・見積・合意の全てに同じ誤りがあっても、不明な値引きや丸めを足さず見積確認に戻す。金額が同じ別候補を選ばず、見積の税込額と請求の税額を区別する。旧注文の価格期限と合意の回答期限は別々に返す。期限切れを現在の価格と扱わない。
 
 読取元で対象が1件に定まり、同時点の記録であることが前提。履歴を読めても、現在の購入条件、印刷の再利用権、担当割当、連絡や送金の許可は生まれない。記録由来の結果を合成データ専用の受付へ流さない。照合できない場合は履歴からの購入を止める。
+
+[顧客と受付の接続](../src/lib/commerce/customer-reorder.ts) はサーバー内の `bindCustomerReorder(() => active, sourceId, transact)` で行う。本人はログイン、所属法人と全便の検収は [顧客側の読取](../src/lib/commerce/delivered-source.ts) で確認する。顧客の前回金額だけを読む `readDeliveredSource` は引き続き購入不可。接続時は承認見積と精算済み請求の発行者・合意版・数量・単位・価格・支払条件・採用規格・便の発注番号を担当側の原本に照合する。受付の照合値には両書類の版と明細も結び、同額で差し替わっても照会に使えない。
+
+担当側の `transact(owner, sourceId, run)` はその本人と案件の権限、原本、割当、利用権、現行価格を確定まで保持し、例外時は取り消す。顧客側の同じ読取を開始時と確定前に行い、途中の変更を検知する。両方の読取先を同時に固定する保証はない。現時点では隔離した合成注文を明示する `source: 'synthetic'` だけが対象。[合成試験](../tests/commerce-delivered-source.test.ts) は3便の100個・20個入りの記録と、応答を失った後の再認証をメモリ上で検査する。通常運用の権限・保存先・画面接続は別途確認が必要。
 
 [明細の試験](../tests/commerce-confirmed-line.test.ts) は `node --import tsx --test tests/commerce-confirmed-line.test.ts` で実行。納品済み1件、同額で別の見積行、複数行、別法人、取消、版・数量・期限の異常を含む。
 
