@@ -335,6 +335,17 @@ export async function readAdoptedCup(store:Pick<PrintCatalog,'read'>,pin:PrintAd
   }}
 }
 
+// The selected quote, not the print reader or the purchaser, owns this
+// reference. A customer specification confirmation or invitation is never
+// the factory review, even if both refer to the same item.
+function selectedFactoryReview(link:Link){
+  const {key,reply,factoryReviewId}=link
+  if(!reply||!id(factoryReviewId)||[...Object.values(key),...Object.values(reply),
+    link.decisionId,link.originalId,link.packingRevision].includes(factoryReviewId))return null
+  const {factoryId,quoteId,priceRevision,quantity}=key
+  return {factoryId,factoryReviewId,quoteId,priceRevision,quantity} as const
+}
+
 // Existing orders have their own confirmation. Initial purchase instead
 // requires the independently retained reply on this very same quote link.
 export async function readPrintAdoption(store:PrintCatalog,key:CupLineKey,pin:PrintAdoption,reply?:CupReplyPin,
@@ -344,8 +355,11 @@ export async function readPrintAdoption(store:PrintCatalog,key:CupLineKey,pin:Pr
   const links=structuredClone(await store.forQuote({...key}))
   const link=links?.[0]
   if(!Array.isArray(links)||links.length!==1||!link||!same(link.key,key)||
-     link.originalId!==pin.decision.originalId||link.decisionId!==pin.decision.id||
-     (reply!==undefined&&(!same(link.reply,reply)||link.factoryReviewId!==factoryReviewId)))return null
+     link.originalId!==pin.decision.originalId||link.decisionId!==pin.decision.id)return null
+  if(reply!==undefined){
+    if(!same(link.reply,reply)||link.factoryReviewId!==factoryReviewId)return null
+    if(factoryReviewId!==undefined&&!selectedFactoryReview(link))return null
+  }
   const adopted=await readAdoptedCup(store,pin)
   if(!adopted||adopted.master.carton.factoryId!==key.factoryId||
      adopted.master.product.specRevision!==key.specRevision||
@@ -470,7 +484,7 @@ function cupCandidate(db:SupabaseClient,store:CupCatalogStore|null|undefined,inp
 /** Server composition only. A missing store cannot enable writes or reuse. */
 export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
   const {review,load}=catalogDecisions(db,store,inspect)
-  async function read(selection:CupLineSelection) {
+  async function resolve(selection:CupLineSelection) {
     try {
       if(typeof window!=='undefined' || !store)return held('source')
       const key={...selection}
@@ -501,10 +515,26 @@ export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
       if('order' in key && (await readProductionCheck(db,key)).packing.state!=='match')return held('packing')
       if(!same(links,await store.forQuote({...line.key})) || !await unchangedCup(entry,store) ||
          !same(line,await selected()) || !same(selection,key) || !currentCatalog(original))return held('changed')
-      return {state:'adopted',decisionId:decision.id,spec:checked.spec,...restricted} as const
+      const view={state:'adopted',decisionId:decision.id,spec:checked.spec,...restricted} as const
+      return {view,link}
     }catch{return held('source')}
   }
-  return {review,read,candidate:(input:CandidateIntent)=>cupCandidate(db,store,input)}
+  async function read(selection:CupLineSelection){
+    const result=await resolve(selection)
+    return 'view' in result?result.view:result
+  }
+  // Private input to the separate purchase review. Keep the ordinary
+  // catalogue projection free of supplier and customer identifiers.
+  async function readForInitial(selection:Readonly<{id:string;quote:string}>){
+    if(!selection||!id(selection.quote)||'order' in selection)return held('selection')
+    const result=await resolve(selection)
+    if(!('view' in result))return result
+    const {view,link}=result
+    const selected=selectedFactoryReview(link)
+    if(!selected)return held('decision')
+    return {...view,companyId:link.key.companyId,selected} as const
+  }
+  return {review,read,readForInitial,candidate:(input:CandidateIntent)=>cupCandidate(db,store,input)}
 }
 
 // A film comparison is a private reference to a supplier specification.

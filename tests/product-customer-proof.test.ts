@@ -1060,7 +1060,17 @@ test('初回見積の本人照会は発注を仮定せず発行元の校正版�
     const legacy=await initialCupQuotationFixture(selection,line)
     assert.equal(await readInitialCupRelease(db,dealId,legacy.source,reviewed),null)
     const f=await initialCupQuotationFixture(selection,{...line,factoryReviewId})
-    const read=()=>readInitialCupRelease(db,dealId,f.source,reviewed)
+    const assigned=f.source.quotation!
+    const catalog=bindCupCatalog(assigned.sales,{...f.source.catalog,forQuote:assigned.forQuote})
+    const target={id:dealId,quote:line.quoteId}
+    const sales=await catalog.readForInitial(target)
+    assert.equal(sales.state,'adopted')
+    assert.deepEqual(sales.selected,reviewed)
+    assert.deepEqual([sales.companyId,sales.decisionId,sales.spec.specRevision,sales.spec.packing.packingRevision,
+      sales.manufacture,sales.purchase,sales.publish],
+      [buyer.clientId,f.decisionId,f.product.specRevision,f.packingRevision,false,false,false])
+    assert.doesNotMatch(JSON.stringify(await catalog.read(target)),/factoryId|factoryReviewId|companyId|selected/)
+    const read=()=>readInitialCupRelease(db,dealId,f.source,sales.selected)
     const current=await read()
     assert.ok(current)
     const {proof,...supply}=current
@@ -1072,6 +1082,7 @@ test('初回見積の本人照会は発注を仮定せず発行元の校正版�
     assert.equal(await readInitialCupProof(db,dealId,f.source,purchase),null)
     assert.equal(await readInitialCupRelease(db,dealId,f.source,{...reviewed,factoryReviewId:id(423)}),null)
     f.link.factoryReviewId=undefined
+    assert.equal((await catalog.readForInitial(target)).state,'held')
     assert.equal(await read(),null)
     f.link.factoryReviewId=id(423)
     assert.equal(await read(),null)
