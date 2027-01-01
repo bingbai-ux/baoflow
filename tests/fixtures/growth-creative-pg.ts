@@ -234,7 +234,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
   assert.equal((await manager().save(dealId,brief.version,{action:'brief'})).state,'saved')
 
   const engine=new AgentExercise(pilot),retry=new AgentExercise(pilot)
-  quota=await prepareCreativeQuota(db,start,campaignId,requestId,event)
+  quota=await prepareCreativeQuota(writer(),start,campaignId,requestId,event)
   assert.equal(await writer().produce(engine,quota.planner),'recorded')
   assert.equal(await writer().produce(retry,mockPlanner),'lookup')
   assert.deepEqual([engine.history.length,engine.units,retry.history.length,retry.units],[1,2,0,0])
@@ -272,7 +272,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       const review=()=>connection(admin,reviewer,updated).desk
       assert.equal(await write().register(),'registered')
       assert.equal(await write().register(),'existing')
-      quota=await prepareCreativeQuota(db,start,campaignId,requestId,updated.event,initialExpense,initialQuota)
+      quota=await prepareCreativeQuota(write(),start,campaignId,requestId,updated.event,initialExpense,initialQuota)
       loseFinish=true
       await assert.rejects(write().produce(engine,quota.planner),{next:'lookup'})
       assert.deepEqual([loseFinish,discarded],[false,1])

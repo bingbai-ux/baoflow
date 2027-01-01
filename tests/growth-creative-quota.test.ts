@@ -116,7 +116,7 @@ async function exercise(){
   }
   // Same CRM and existing creative receipt through the dedicated owner.
   // Only the role, grant and COMMIT acknowledgement are simulated here.
-  function connected(mode:'normal'|'missing'|'changed'|'unknown'|'withdraw'){
+  function connected(mode:'request'|'normal'|'missing'|'changed'|'unknown'|'withdraw'){
     const writer=(async()=>({actor:writerId,db:{from:()=>({
       select(){return this},eq(){return this},single:()=>({data:{role:'sales'}}),
     })}})) as unknown as AssignedCreative['writer']
@@ -143,6 +143,11 @@ async function exercise(){
       async quota(tx,key){assert.equal(tx,owner);return quota(db,key)},
       async retain(tx,keys){
         assert.equal(tx,owner)
+        if(mode==='request'){
+          assert.deepEqual(keys.map(k=>k.kind).sort(),['assignment','rights'])
+          controls.held=true
+          return {transaction:tx,records:keys,invalidated,confirmed:()=>controls.committed}
+        }
         assert.deepEqual(keys.map(k=>k.kind).sort(),['assignment','quota','rights'])
         const amount=keys.find(k=>k.kind==='quota')
         assert.ok(amount&&amount.expenseId===expense.evidenceId&&!('amountJpy' in amount))
@@ -154,12 +159,26 @@ async function exercise(){
     },dealId,writer)
     return {service,controls}
   }
-  return {open,run,connected,reserved,settled,expense,supply:(value:RecordView|null)=>{allocation=value},counts:()=>[runs,commits]}
+  const other=()=>connectCreativeCase({...host,
+    resolve:async()=>({actor:reviewer,writerId,reviewerId,policy:pilot,scope,campaign})})
+  return {open,run,connected,other,reserved,settled,expense,supply:(value:RecordView|null)=>{allocation=value},counts:()=>[runs,commits]}
 }
+
+test('制作費の照会は営業本人が登録した着手前の受付と版だけ。予約も原稿も作らない',async()=>{
+  const x=await exercise()
+  const {service,controls}=x.connected('request')
+  x.supply(null)
+  assert.deepEqual(await service.quotaRequest(),{...x.reserved.reservation.target,attempt:0})
+  assert.ok(controls.held&&controls.committed)
+  assert.deepEqual(x.counts(),[0,0])
+  await assert.rejects(x.other().quotaRequest(),/制作/)
+  await assert.rejects(Reflect.apply(service.quotaRequest,null,['other']),/制作/)
+})
 
 test('制作の原受付で一度だけ生成し、別の照会でも独立した実費と利用量を確認する',async()=>{
   const x=await exercise()
   assert.equal(await x.run(),'recorded')
+  await assert.rejects(x.open().quotaRequest(),/制作/)
   assert.throws(()=>x.open().reviewStore(),/制作/)
   assert.equal(await x.run(),'lookup')
   const view=await x.open().lookup()

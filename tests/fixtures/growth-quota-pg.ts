@@ -7,25 +7,18 @@ import { bindCreativeQuota,type CreativeQuotaReader } from '../../src/lib/growth
 import type { connectAssignedCreative } from '../../src/lib/growth/creative-owner'
 import { creativeTicket } from '../../src/lib/growth/creative-receipt'
 import type { LeadEvent } from '../../src/lib/growth/lead'
-import type { ExerciseDB } from './growth-archive'
 import { mockPlanner, pilot } from './growth'
 import { sales } from './standard-cup'
 
 type View=NonNullable<Awaited<ReturnType<CreativeQuotaReader>>>[number]
-type Input={jobId:string;authority:string;binding:string}
 type Prior=NonNullable<View['expense']>&{amountJpy:number}
 
-export async function prepareCreativeQuota(db:ExerciseDB,start:number,campaignId:string,
-  rootId:string,event:LeadEvent,prior?:Prior,readPrior?:CreativeQuotaReader){
-  const job=creativeTicket(event,sales.actorId,campaignId)
-  const {rows}=await db.query<Input>(`select id::text as "jobId",creative_archive->>'authority' as authority,
-    creative_archive->>'binding' as binding from bao_jobs.work
-    where kind='draft' and owner_id=auth.uid() and owner_id=$1 and source_id=$2 and request_id=$3 and revision=$4
-      and status='queued' and attempts=0 and result_id is null and sales_archive is null
-      and creative_archive->>'rootId'=$5 and creative_archive->>'campaignRevision'='1'`,
-  [job.owner_id,campaignId,event.eventId,job.revision,rootId])
-  assert.equal(rows.length,1)
-  const {jobId,authority,binding}=rows[0]
+export async function prepareCreativeQuota(writer:Pick<ReturnType<typeof connectAssignedCreative>,'quotaRequest'>,
+  start:number,campaignId:string,rootId:string,event:LeadEvent,prior?:Prior,readPrior?:CreativeQuotaReader){
+  const {jobId,authority,binding,job,...queued}=await writer.quotaRequest()
+  assert.deepEqual(job,creativeTicket(event,sales.actorId,campaignId))
+  assert.deepEqual(queued,{attempt:0,rootId,campaignRevision:1})
+  assert.match(jobId,/^[1-9]\d*$/)
   assert.match(authority,/^[a-f0-9]{64}$/)
   assert.match(binding,/^[a-f0-9]{64}$/)
   assert.equal(!!prior,!!readPrior)

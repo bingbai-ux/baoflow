@@ -490,6 +490,29 @@ export function connectCreativeCase(host:CreativeHost){
       need(read&&host.quota===read&&isAppointedCreativeQuota(read))
       return connectStorage(host,read)
     },
+    // This private selector describes the queued registration, not the
+    // first attempt. The independent quota owner still supplies a reservation.
+    // Acquisition rechecks it on its own transaction before starting work.
+    async quotaRequest(){
+      need(arguments.length===0)
+      return host.db.transaction(async tx=>{
+        const c=await principal(host,tx,false)
+        need(c.actor.role==='sales')
+        const first=await frame(tx,c,false)
+        const {row}=first
+        need(row.status==='queued'&&row.attempts===0&&row.started===null&&row.lease_until===null&&
+          typeof row.id==='string'&&/^[1-9]\d*$/.test(row.id))
+        const grant=await intent(host,tx,first)
+        await grant.confirm()
+        const current=await principal(host,tx,false)
+        need(current.actor.role==='sales'&&current.writerId===c.writerId&&current.salesRequestId===c.salesRequestId)
+        const last=await frame(tx,current,false)
+        need(same(first.row,last.row)&&same(first.root,last.root))
+        live(c)
+        live(current)
+        return quotaTarget(last)
+      })
+    },
     register:()=>host.db.transaction(tx=>register(host,tx)),
     produce:(engine:AgentExercise,model:ExerciseModel<DraftInput>)=>produce(host,read,engine,model),
     // These are private worker projections. The case UI uses handoff.open().

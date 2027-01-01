@@ -182,7 +182,7 @@ export async function verifyAssignedDraft(candidate:string,draft:string,
     const brief=await open(director).desk.open(dealId)
     assert.ok(brief.state==='selected'&&brief.version)
     assert.equal((await open(director).desk.save(dealId,brief.version,{action:'brief'})).state,'saved')
-    quota=await prepareCreativeQuota(db,start,campaignId,requestId,ticket)
+    quota=await prepareCreativeQuota(open(),start,campaignId,requestId,ticket)
     const queued=await db.dumpDataDir('none')
     const restart=async(loadDataDir:Blob)=>{
       await db.close()
