@@ -72,7 +72,7 @@ ${factory}
   }
   const key=(index:number)=>({id:orders[index].orderId})
   const first=await proof(0,'initial')
-  const other=await proof(1,'initial')
+  const secondOpening=await proof(1,'initial')
   expect((await openCustomerProofSelection(foreign,key(0))).guidance).toEqual({...rights,state:'blocked',next:null})
   const invalid=await readProductionCheck(staff,{id:dealId,order:orders[1].quoteId})
   expect(invalid.packing.state).toBe('held')
@@ -85,7 +85,7 @@ ${factory}
     const size=index?32:16
     const bytes=await page.screenshot({caret:'initial',clip:{x:0,y:0,width:size,height:16}})
     const pick={version:'V1',file:new File([Uint8Array.from(bytes)],'cup.png',{type:'image/png'})}
-    const current=index?other:first
+    const current=index?secondOpening:first
     expect(await current.preflight(client,key(index),pick)).toEqual({state:'initial',...rights,printFit:'unknown',
       details:{kind:'imageHeader',format:'png',unit:'px',width:size,height:16}})
     const separate=await openCustomerProofSelection(client,key(index))
