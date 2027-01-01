@@ -345,7 +345,8 @@ function settlement(){
     }))
     return view.state==='brief'?result:null
   }
-  return {...d,expenses,partner,statement,signature,records,read,measure}
+  const withoutUsage=()=>readCampaignPosting(connectOutcomeRecords(records),login(true),conversion)
+  return {...d,expenses,partner,statement,signature,records,read,measure,media,withoutUsage}
 }
 
 test('G03→G07 | 再注文の返品100円、原価内紹介56円、別計上の成約支援20円。単一契約も一度だけ控除',async()=>{
@@ -363,6 +364,25 @@ test('G03→G07 | 再注文の返品100円、原価内紹介56円、別計上の
   d.partner.entries.pop()
   d.signature.partner=structuredClone(d.partner)
   assert.deepEqual(await d.measure(),{grossProfitJpy:633,acquisitionJpy:120,contributionJpy:513})
+})
+
+test('G03→G07 | 原価内の紹介・媒体・制作は追加せず、同額でも別原本の支援料だけを控除',async()=>{
+  const d=settlement()
+  for(const row of [d.expenses[2],d.expenses[3],d.statement.creative.media[0],d.statement.creative.drafts[0]])
+    Object.assign(row,{basis:'inGross'})
+  d.signature.creative=structuredClone(d.statement.creative)
+  assert.deepEqual(await d.measure(),{grossProfitJpy:633,acquisitionJpy:20,contributionJpy:613})
+  const posting=await d.read()
+  assert.ok(posting.partner)
+  assert.throws(()=>posting.partner!.measured(director,d.repeat.claim.target.lead,
+    {...conditions,agreementId:d.repeat.original.agreementId}))
+  const reused=settlement()
+  reused.media.evidenceId=reused.signature.conversion.media.evidenceId=reused.partner.evidenceId
+  await assert.rejects(reused.read)
+  const unbound=settlement()
+  Reflect.deleteProperty(unbound.statement,'creative')
+  Reflect.deleteProperty(unbound.signature,'creative')
+  await assert.rejects(unbound.withoutUsage)
 })
 
 test('G03→G07 | 署名後の同額再計上は再審査・支払照合・再署名まで保留',async()=>{
@@ -407,6 +427,7 @@ test('G03→G07 | 担当・審査・独立資料の欠落、内訳相違と二�
     basis:d=>Object.assign(d.expenses[0],{basis:'additional'}),
     repeated:d=>{d.partner.entries[1].expenseId=701;d.signature.partner=structuredClone(d.partner)},
     sharedCharge:d=>{d.statement.creative.drafts[0].expenseId=702;d.signature.creative=structuredClone(d.statement.creative)},
+    previousOrder:d=>Object.assign(d.initial.claim,{expenses:[structuredClone(d.expenses[1])]}),
     stale:d=>d.repeat.review.returnedNetJpy=0,
     adjust:d=>Object.assign(d.repeat.claim.outcome.allocations[0],{recordedJpy:60}),
     stop:d=>d.control.afterRead=()=>d.payments.abort(),

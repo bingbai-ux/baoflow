@@ -306,19 +306,13 @@ export async function readCampaignPosting(reader:CaseOutcomeReader,identify:type
   check(posted&&posted.view.status==='read'&&posted.sale.state==='recognized'&&posted.expenses&&
     posted.sale.bookedJpy!==null&&posted.sale.costJpy!==null&&posted.view.minutes!==null)
   const {sale,expenses,order,confirm,partner:review}=posted
-  const partner=review&&{
-    evidence(){confirm();return review.evidenceId},
-    measured(...args:Parameters<typeof review.measured>){
-      confirm()
-      check(args[0].actorId===key.directorId)
-      return review.measured(...args)
-    },
-  }
   // One signed allocation per ledger line. Never subtract a model, media
   // or partner cost a second time if the statement includes it in gross.
   const {creative}=posted
   const reconcileUsage=async()=>{
-    if(!usage&&!creative)return
+    // A partner split needs the signed partition of the remaining entries.
+    // Unbound media or draft totals could contain the very same payment.
+    if(!usage&&!creative){check(!review);return}
     check(usage&&creative&&creative.media.length)
     const charges=await usage()
     confirm()
@@ -338,7 +332,10 @@ export async function readCampaignPosting(reader:CaseOutcomeReader,identify:type
       check(amount(total))
       return {total,additional}
     }
-    const evidence=new Set<string>()
+    // Reserve the execution receipt alongside each individual draft receipt.
+    // The final observation checks these against all referral/payment proofs.
+    check(key.media.evidenceId.trim()&&key.media.evidenceId.trim()===key.media.evidenceId)
+    const evidence=new Set([key.media.evidenceId])
     for(const charge of charges){
       const entry=creative.drafts.find(e=>e.requestId===charge.requestId)
       check(entry&&charge.ownerId===key.ownerId&&charge.confirmed===true&&
@@ -348,6 +345,8 @@ export async function readCampaignPosting(reader:CaseOutcomeReader,identify:type
         charge.amountJpy!==null&&lines.get(entry.expenseId)?.jpy===charge.amountJpy)
       evidence.add(charge.evidenceId)
     }
+    if(review)check(!evidence.has(review.evidenceId)&&sale.allocations.every(row=>
+      [row.confirmationId,row.scheduleId,row.receiptId].every(id=>id===undefined||!evidence.has(id))))
     const model=sum(creative.drafts),media=sum(creative.media)
     // The acquisition ledger must be partitioned completely. An unbound
     // line (even a zero) is not evidence for any approved expense category.
@@ -355,6 +354,15 @@ export async function readCampaignPosting(reader:CaseOutcomeReader,identify:type
     return {model,media,evidence(){confirm();return [...evidence]}}
   }
   const usageCosts=await reconcileUsage()
+  const model=usageCosts?.model.additional,media=usageCosts?.media.additional
+  const partner=review&&{
+    evidence(){confirm();return review.evidenceId},
+    measured(...args:Parameters<typeof review.measured>){
+      confirm()
+      check(args[0].actorId===key.directorId&&args[2].modelJpy===model&&args[2].paidMediaJpy===media)
+      return review.measured(...args)
+    },
+  }
   return {confirm,partner,usageCosts,values:{bookedJpy:sale.bookedJpy,returnedNetJpy:sale.returnedNetJpy,costJpy:sale.costJpy,
     caseMinutes:posted.view.minutes,humanSeconds:null},
     match(facts:Outcome,entries:typeof expenses|null){

@@ -36,8 +36,12 @@ export async function readPartnerPosting(records:PartnerRecords,db:Db,owner:Staf
     [posted.saleRevision,posted.reviewRevision,posted.paymentRevision].every(n=>amount(n)&&n>0))
   const pins:(()=>void)[]=[]
   const used=new Set<string>()
+  const lines=new Map(expenses.map(e=>[e.id,e]))
+  check(lines.size===expenses.length)
   for(const row of cases){
     if(row===selected)continue
+    // A repeat may reuse the contract, never the original order's expense.
+    check(!row.expenses?.some(e=>lines.has(e.id)))
     const other=row.outcome
     if(other?.referralReview)used.add(other.referralReview.evidenceId)
     for(const a of other?.allocations??[])for(const id of [a.confirmationId,a.scheduleId,a.receiptId])if(id)used.add(id)
@@ -71,8 +75,6 @@ export async function readPartnerPosting(records:PartnerRecords,db:Db,owner:Staf
     return data
   }},db,owner,selected,order,acquisition,used)
   check(matched&&verified&&posted.entries.length===verified.entries.length)
-  const lines=new Map(expenses.map(e=>[e.id,e]))
-  check(lines.size===expenses.length)
   let additional=0
   for(const entry of verified.entries){
     const row=posted.entries.find(e=>e.contractId===entry.allocation.contractId)
