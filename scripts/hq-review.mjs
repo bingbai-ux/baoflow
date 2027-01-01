@@ -183,8 +183,8 @@ try{
     const business=purchase||stock||collections||recheck||supplier||operations||mode==='--business-candidate'
     const reorder=mode==='--reorder-candidate'||business
     const checks=mode==='--assigned-candidate'?[
-      ['worker-login','tests/growth-postgres.integration.mjs','d8a414ed033e08301e2f1107282fabd4fd859a5e','b155620d36dc8bc8c40b5c3861828566aa7be081'],
-      ['worker-binding','tests/fixtures/growth-creative-pg.ts','768a0f2c3057c990974e21ac2c237cfd23451448','5a69f49eac4e77978ed75b4b027894773e22efaf'],
+      ['worker-login','tests/growth-postgres.integration.mjs','c14cea975523ba46b2a32c9e9229ac5e28b11e58','cdd0a06a407595812aaa6be9cded2ef6101ae558'],
+      ['worker-binding','tests/fixtures/growth-creative-pg.ts','beed666dac20ff70a39504877f02d261fcd5cf23','9adeb3e5682311114741224206e0a8fac8f542da'],
     ]:actions||talk||reorder||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
       ['intake','tests/e2e/process-stage6.spec.ts','d1df640f261188598ccce9637a6a79d18236e899'],
     ]:[
@@ -220,9 +220,9 @@ try{
       checks.push(['creative-entry','src/app/(main)/deals/[id]/page.tsx',
         '239211d86c88036ef43351a4efc5034706a2d895','8788aff789fd7300415cb7e946ffa8b405d452d6'])
       checks.push(['creative-material','tests/fixtures/growth-creative-pg.ts',
-        '768a0f2c3057c990974e21ac2c237cfd23451448','c280d194bc77e1327ed7a8255e74d7df05acf617'])
+        'beed666dac20ff70a39504877f02d261fcd5cf23','8b611be849dca2004e1607bf2fb69d4aa18f9736'])
       checks.push(['creative-auth','tests/growth-postgres.integration.mjs',
-        'd8a414ed033e08301e2f1107282fabd4fd859a5e','6d1aca5e644ba8cc7764619c9029e3d880388889'])
+        'c14cea975523ba46b2a32c9e9229ac5e28b11e58','ecc2c921d033f275a28bb9b65f9336095a7e9212'])
       const verifier=git(['show',tree+':tests/hq-creative-screen.mjs'])
       for(const [name,path,,hash] of checks){
         if(name==='creative-auth'||name==='creative-entry')
