@@ -12,7 +12,8 @@ const file='tests/local/hq-pair.spec.ts'
 const multi='tests/local/phase1-multi.spec.ts'
 const film=process.argv.length===3 && process.argv[2]==='--film'
 const accounts=process.argv.length===3 && process.argv[2]==='--accounts'
-const business=accounts||process.argv.length===3 && process.argv[2]==='--business'
+const referral=process.argv.length===3 && process.argv[2]==='--referral'
+const business=accounts||referral||process.argv.length===3 && process.argv[2]==='--business'
 const supplyScreen=process.argv.length===3 && process.argv[2]==='--supply-screen'
 const supply=supplyScreen||process.argv.length===3 && process.argv[2]==='--supply'
 const clock='tests/local/hq-pair-close.mjs'
@@ -35,10 +36,11 @@ if((process.argv.length!==2 && !film && !integrated) || process.env.BAO_TEST_STA
   git('hash-object',flow)!=='5268fb4d5a8a478cba828f70a8860e075037c0b4' ||
   (integrated?screens.some(([path,hash])=>git('hash-object',path)!==hash):
     git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be') ||
-  [file,'.next',...(supply?[clock]:[]),...(supplyScreen?['replenishment.png']:[]),...(business?['finance.png','quality.png','purchases.png','account.png','handoff.png','shipment.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
+  [file,'.next',...(supply?[clock]:[]),...(referral?['referral.png']:[]),...(supplyScreen?['replenishment.png']:[]),...(business?['finance.png','quality.png','purchases.png','account.png','handoff.png','shipment.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Expected the pinned isolated integration workspace')
 for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),
   ...(business&&!accounts?['src/lib/product/shipment.ts']:[]),
+  ...(referral?['tests/hq-case-referral.mjs']:[]),
   ...(supply?['tests/hq-order-stock.mjs','tests/hq-supply.mjs','src/lib/finance/supply-records.ts',
     'src/lib/finance/stock-source.ts','src/lib/finance/delivery-balance.ts','src/lib/finance/replenishment.ts',
     'src/lib/finance/storage-bill.ts']:[]),
@@ -117,6 +119,12 @@ const example=media+'\n'+original+'\n'+`
     await intake.click()
     await expect(facts.getByRole('link',{name:'相談記録を確認'})).toHaveAttribute('href','/leads/'+leadId)
     console.log('PASS HQ handoff / assigned work opened in the case. Once complete, the same consultation was next.')
+    if(${referral}){
+      const {checkReferral}=await import('../hq-case-referral.mjs')
+      await checkReferral({page,expect,leadId,facts,reopen,intake,capture:${JSON.stringify(join(root,'referral.png'))}})
+      verifyRender()
+      return
+    }
   }
   const {orders,subtotalJpy,taxJpy,totalJpy}=await preparePair({staff,client,external,supplier,company,dealId,cup,issuer,date,uuid})
   expect([orders.length,subtotalJpy,taxJpy,totalJpy]).toEqual([2,5066,507,5573])
@@ -502,7 +510,7 @@ function supplyExample(){
 }
 
 const content=film?filmExample():supply?supplyExample():accounts?original.slice(0,original.indexOf("test('合成紙カップ2規格"))+adminCase():
-  business?example+'\n'+adminCase():example
+  business&&!referral?example+'\n'+adminCase():example
 const generated=[[file,content]]
 if(supply){
   // As in hq-stock-split, only the isolated calculation advances to the
