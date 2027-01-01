@@ -87,12 +87,19 @@ async function retainSources(tx:Transaction,pins:Pins,retain:RetainCreativeSourc
   const held=await retain(tx,structuredClone(records))
   if(!held||typeof held.confirmed!=='function')throw Error('制作の確定条件を保持できません')
   const {invalidated,confirmed}=held
-  return (committed:boolean)=>{
+  function current(){
     requireActive(invalidated,...pins.signals)
-    if(held.transaction!==tx||held.invalidated!==invalidated||held.confirmed!==confirmed||
-      stableRecord(held.records)!==expected||committed&&
-        (held.confirmed()!==true||pins.claim&&pins.claim.confirmed()!==true))
+    if(!held||held.transaction!==tx||held.invalidated!==invalidated||held.confirmed!==confirmed||
+      stableRecord(held.records)!==expected)
       throw Error('制作の原受付と確定条件を再照会してください')
+  }
+  return (committed:boolean)=>{
+    current()
+    if(!committed)return
+    if(held.confirmed()!==true||pins.claim&&pins.claim.confirmed()!==true)
+      throw Error('制作の原受付と確定条件を再照会してください')
+    // The acknowledgement itself may observe a withdrawal or transfer.
+    current()
   }
 }
 

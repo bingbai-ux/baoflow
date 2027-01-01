@@ -86,13 +86,14 @@ export type CreativeReviewSources=Readonly<{
   revised():IssuedExpense|null
 }>
 
-export function bindCreativeReviewAppointment(sources:CreativeReviewSources|null):NonNullable<CreativeReviewIssuer['appointment']>{
+export function bindCreativeReviewAppointment(sources:CreativeReviewSources|null,dealId?:string):NonNullable<CreativeReviewIssuer['appointment']>{
   const missing=()=>null
   if(typeof window!=='undefined'||!sources)return missing
   const {appointment,initial,revised}=sources
   if(typeof appointment!=='function'||typeof initial!=='function'||typeof revised!=='function'||initial===revised)return missing
   const grant=appointment.call(sources)
-  if(!grant||!(grant.invalidated instanceof AbortSignal)||grant.invalidated.aborted)return missing
+  if(!grant||dealId!==undefined&&grant.dealId!==dealId||
+    !(grant.invalidated instanceof AbortSignal)||grant.invalidated.aborted)return missing
   const first=initial.call(sources),next=revised.call(sources)
   const matches=(ref:ExpenseRef,row:IssuedExpense)=>{
     if(!row.expense||!(row.invalidated instanceof AbortSignal)||row.invalidated.aborted)return false
@@ -113,6 +114,39 @@ export function bindCreativeReviewAppointment(sources:CreativeReviewSources|null
       originals.some((row,i)=>row.invalidated!==signals[i])||stableRecord(originals)!==edition)changed.abort()
     return invalidated.aborted?null:view
   }
+}
+
+const reviewReaders=(service:CreativeReviewIssuer['service'])=>[
+  service.writer,service.current,service.retain,service.quota,service.planning.plan,service.planning.permit,
+]
+
+// Bind once per authenticated opening. A new host, mandate or receipt
+// requires a new binding even if the same edition is later restored.
+export function bindCreativeReviewIssuer(host:Omit<CreativeReviewIssuer,'appointment'>,
+  sources:CreativeReviewSources|null):CreativeReviewIssuer{
+  const {dealId,service,invalidated:owner}=host
+  check(typeof window==='undefined'&&canonicalId(dealId)&&owner instanceof AbortSignal)
+  const {planning}=service,readers=reviewReaders(service)
+  const read=bindCreativeReviewAppointment(owner.aborted?null:sources,dealId)
+  const selected=read()
+  const changed=new AbortController()
+  const invalidated=AbortSignal.any([owner,selected?.invalidated??AbortSignal.abort(),changed.signal])
+  const record=selected&&Object.freeze({...selected,invalidated})
+  return Object.freeze({dealId,service,invalidated,appointment(){
+    if(invalidated.aborted)return null
+    try{
+      if(host.dealId===dealId&&host.invalidated===owner&&host.service===service&&service.planning===planning&&
+        reviewReaders(service).every((reader,i)=>reader===readers[i])&&
+        read()===selected&&!invalidated.aborted)return record
+    }catch(error){
+      // A failed read cannot be healed by a later successful lookup on
+      // this same opening. The case must resolve its owners again.
+      changed.abort()
+      throw error
+    }
+    changed.abort()
+    return null
+  }})
 }
 
 function pinAppointment(issued:CreativeReviewIssuer){
@@ -240,7 +274,7 @@ function bindOwners(issued:CreativeReviewIssuer,dealId:string,read:()=>CreativeR
   additional:()=>readonly unknown[]){
   const {service,invalidated}=issued
   const {planning,writer,current,quota,retain}=service
-  const owners=()=>[service.writer,service.current,service.retain,service.quota,planning.plan,planning.permit,...additional()]
+  const owners=()=>[...reviewReaders(service),...additional()]
   const bound=owners()
   check(bound.every(owner=>typeof owner==='function'))
   const active=()=>{

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { bindCreativeReviewAppointment, type CreativeReviewAppointment, type CreativeReviewIssuer } from '../src/lib/growth/creative-issuer'
+import { bindCreativeReviewAppointment, bindCreativeReviewIssuer,
+  type CreativeReviewAppointment, type CreativeReviewIssuer } from '../src/lib/growth/creative-issuer'
 import { caseRecheck, createIssuedReviewSource, type ReviewSource } from '../src/lib/growth/creative-recheck'
 import type { CreativeSession } from '../src/lib/growth/creative-transaction'
 import { accepted, director, event, id, MockSales, pilot, reviewer } from './fixtures/growth'
@@ -61,9 +62,31 @@ test('案件の改稿再審査は毎回本人と案件を再照会し、応答�
 test('再審査の照会中に担当が変われば非開示。記録後の任命失効では結果を再送しない',async()=>{
   const {state,identify}=session()
   const revoke=new AbortController()
+  const {initialExpense,revisedExpense,...role}=mandate(revoke.signal)
+  const ref=({requestId,jobId,attempt,evidenceId,revision}:typeof initialExpense)=>({requestId,jobId,attempt,evidenceId,revision})
+  const grant={...role,initialExpense:ref(initialExpense),revisedExpense:ref(revisedExpense)}
+  const first={expense:initialExpense,invalidated:new AbortController().signal}
+  const next={expense:revisedExpense,invalidated:new AbortController().signal}
+  const unused=async():Promise<never>=>assert.fail('回答直前の再確認のみ')
+  const lease:CreativeSession={query:unused,exec:unused,discard(){assert.fail()}}
+  const host={dealId,invalidated:new AbortController().signal,service:{
+    writer:unused,current:unused,retain:unused,quota:unused,planning:{plan:unused,permit:unused},
+  }}
+  let available=true
+  const records={appointment:()=>grant,initial:()=>available?first:null,revised:()=>next}
+  const old=bindCreativeReviewIssuer(host,records)
+  assert.ok(old.appointment?.())
+  available=false
+  assert.equal(old.appointment?.(),null)
+  available=true
+  assert.ok(old.invalidated.aborted&&old.appointment?.()===null)
+  const issuer=bindCreativeReviewIssuer(host,records)
+  const source=createIssuedReviewSource(async()=>({session:lease,read:()=>issuer}),identify)
   let writes=0
-  const page=caseRecheck(dealId,actor,async(_login,_selected,keep)=>{
-    keep?.((reviewerId,owner)=>!revoke.signal.aborted&&reviewerId===actor&&owner===sales.actorId)
+  const page=caseRecheck(dealId,actor,async(login,selected,keep)=>{
+    if(!await source(login,selected,keep))return null
+    // Only the desk response is synthetic. Keep the actual server guard
+    // alive while the final CRM lookup observes the withdrawal.
     return {
       async recheck(){
         state.owner=director.actorId
@@ -71,15 +94,18 @@ test('再審査の照会中に担当が変われば非開示。記録後の任�
       },
       async decideRevision(){
         writes++
-        revoke.abort()
         return {state:'adopted',stamp:'receipt'}
       },
     }
-  },identify)
+  },async()=>{
+    if(writes)revoke.abort()
+    return identify()
+  })
   assert.deepEqual(await page.lookup(),blocked)
   assert.deepEqual(await page.submit('receipt','edition',accepted),blocked)
   state.owner=sales.actorId
   assert.deepEqual(await page.submit('receipt','edition',accepted),{state:'unknown'})
+  assert.ok(issuer.invalidated.aborted)
   assert.deepEqual(await page.lookup(),blocked)
   assert.equal(writes,1)
 })

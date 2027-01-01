@@ -2,7 +2,7 @@
 // receipts are retained from separate reads of the existing draft chain.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { bindCreativeReviewAppointment, type CreativeReviewIssuer, type CreativeReviewAppointment } from '../../src/lib/growth/creative-issuer'
+import { bindCreativeReviewIssuer, type CreativeReviewIssuer, type CreativeReviewAppointment } from '../../src/lib/growth/creative-issuer'
 import type { CaseReviewDesk } from '../../src/lib/growth/creative-recheck'
 
 type Read=()=>CaseReviewDesk
@@ -29,15 +29,15 @@ export function reviewAppointment({dealId,campaignId,reviewerId,ownerId,director
     // checks the assignment, the two receipts, the right and the charge.
     const record=mode==='appointment'?{...appointment,invalidated:AbortSignal.abort()}:
       mode==='transfer'?{...appointment,reviewerId:randomUUID()}:appointment
-    const read=bindCreativeReviewAppointment({
+    const sources={
       appointment(){
         if(mode==='missing'||mode==='appointment'||mode==='transfer')observed=true
         return mode==='missing'?null:record
       },
       initial:()=>first,
       revised:()=>next,
-    })
-    return {...issuer,appointment:read,service:{
+    }
+    return bindCreativeReviewIssuer({dealId,invalidated:issuer.invalidated,service:{
       writer:service.writer,
       current:(...args)=>service.current(...args),
       planning:{
@@ -85,7 +85,7 @@ export function reviewAppointment({dealId,campaignId,reviewerId,ownerId,director
             return ack
           }}
       },
-    }}
+    }},sources)
   }
   return {
     bind,

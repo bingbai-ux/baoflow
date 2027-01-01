@@ -196,7 +196,10 @@ test('改稿審査 | 初稿と改稿を同じ取引で別々に照合。同額�
       assert.deepEqual(keys.filter(k=>k.kind==='quota').map(k=>[k.requestId,k.expenseId,k.expenseRevision,k.initialFor]),
         [[first.requestId,first.evidenceId,first.revision,next.requestId],[next.requestId,next.evidenceId,next.revision,undefined]])
       if(mode==='withdraw')stop.abort()
-      return {transaction:tx,records:keys,invalidated:row.invalidated,confirmed:()=>operations.at(-1)==='commit'}
+      return {transaction:tx,records:keys,invalidated:row.invalidated,confirmed(){
+        if(mode==='confirm')stop.abort()
+        return operations.at(-1)==='commit'
+      }}
     })
     const decide=writer.transaction(async tx=>{
       transaction=tx
@@ -222,7 +225,7 @@ test('改稿審査 | 初稿と改稿を同じ取引で別々に照合。同額�
       await verifyCreativeQuota(read,tx,current,pilot,next.units)
     })
     if(mode==='normal')await decide
-    else if(mode==='ack')await assert.rejects(decide,{next:'lookup'})
+    else if(mode==='ack'||mode==='confirm')await assert.rejects(decide,{next:'lookup'})
     else if(mode==='withdraw')await assert.rejects(decide,{reason:'unavailable'})
     else await assert.rejects(decide,/利用枠/)
     return operations.slice(1)
@@ -231,6 +234,7 @@ test('改稿審査 | 初稿と改稿を同じ取引で別々に照合。同額�
   for(const mode of ['job','attempt','old-first','old-update','revision','missing','withdraw'])
     assert.deepEqual(await review(mode),['rollback'],mode)
   assert.deepEqual(await review('ack'),['commit','discard'])
+  assert.deepEqual(await review('confirm'),['commit','discard'])
 })
 
 test('枠が不明・上限超過・別担当・別指示・停止では原稿を作らない',async()=>{

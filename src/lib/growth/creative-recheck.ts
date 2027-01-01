@@ -42,8 +42,8 @@ async function desk(dealId:string,actor:string,source:ReviewSource,identify:type
   if(!access)return null
   const active=()=>guards.every(valid=>valid(actor,before.owner)===true)
   if(!active())return null
-  return {access,async allowed(){
-    return sameAssignment(before,await assigned(await identify(),dealId))&&active()
+  return {access,active,async sameOwner(){
+    return sameAssignment(before,await assigned(await identify(),dealId))
   }}
 }
 
@@ -55,7 +55,7 @@ export function caseRecheck(dealId:string,actor:string,source:ReviewSource,ident
       if(!current)return blocked
       try{
         const result=await current.access.recheck(dealId)
-        return result.state!=='blocked'&&await current.allowed()?result:blocked
+        return result.state!=='blocked'&&await current.sameOwner()&&current.active()?result:blocked
       }catch{return blocked}
     },
     async submit(stamp:string,version:string,review:Review){
@@ -67,7 +67,7 @@ export function caseRecheck(dealId:string,actor:string,source:ReviewSource,ident
       try{
         const result=await current.access.decideRevision(dealId,stamp,version,review)
         if(result.state==='blocked'||result.state==='unknown')return result
-        return await current.allowed()?result:unknown
+        return await current.sameOwner()&&current.active()?result:unknown
       }catch{return unknown}
     },
   }
