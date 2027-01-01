@@ -10,6 +10,7 @@ import { createCheckoutCustody, type InitialConfirmation, type InitialIssuer, ty
 import type { InitialReceiptRecovery, InitialReceiptTicket } from '../src/lib/commerce/checkout-recovery'
 import type { CheckoutSession } from '../src/lib/commerce/customer-checkout'
 import { sampleShop } from './fixtures/commerce'
+import { storageShop } from './fixtures/commerce-storage'
 import { buyer, carton, exerciseNow, order100, paperCup, priceBook } from './fixtures/standard-cup'
 
 const {actorId,clientId}=buyer,{dealId}=order100
@@ -83,7 +84,7 @@ function example(){
 test('authenticated first purchase rechecks one approved quantity and totals without an issuer',async()=>{
   const {port,state,rows}=example()
   const initial=structuredClone(rows)
-  assert.deepEqual(Object.keys(port).sort(),['inspect','prepare'])
+  assert.deepEqual(Object.keys(port).sort(),['compare','inspect','prepare'])
   assert.notEqual((await port.prepare(picks,'transfer')).state,'prepared')
   const list=await port.inspect()
   assert.equal(list.state,'approved')
@@ -96,6 +97,55 @@ test('authenticated first purchase rechecks one approved quantity and totals wit
   assert.deepEqual(state.reads,['purchase','rights','delivery','catalog','pricing','purchase','rights','delivery','catalog','pricing'])
   assert.deepEqual(rows,initial)
   assert.equal((await port.prepare([{...picks[0],quantity:5000}],'transfer')).state,'quote')
+})
+
+test('購入審査された数量だけを全拠点の原入力で比較し、保管費・税込総額と現在の梱包を再計算する',async()=>{
+  const {rows,db,host}=example()
+  const {rates,plans,storage}=storageShop('m3')
+  const {review}=rows.purchase[0]
+  assert.ok(review)
+  assert.ok(rows.catalog[0].packing)
+  const issued={...storage,kind:'issued-customer' as const,packing:rows.catalog[0].packing}
+  const terms={...rows.delivery[0].terms,rates,plans,storage:issued}
+  rows.delivery[0]={...rows.delivery[0],terms}
+  const price={...rows.pricing[0],tiers:[priceBook.tiers[0],priceBook.tiers[1]]}
+  const line={...review.lines[0],...terms,quoteIds:price.tiers.map(t=>t.quoteId)}
+  rows.purchase[0]={...rows.purchase[0],review:{...review,lines:[line],offers:[{...review.offers[0],price}]}}
+  const revoke=new AbortController()
+  let reads=0
+  const port=bindOwnerCheckout(db,dealId,host,{actual:async owner=>{
+    assert.deepEqual(owner,buyer)
+    reads++
+    return {quantity:4,days:3,from:'2026-12-28',through:'2026-12-30',
+      invalidated:revoke.signal,active:()=>!revoke.signal.aborted}
+  }})
+  const input={item:0,planId:'monthly-3',payment:'card',months:3} as const
+  assert.equal((await port.inspect()).state,'approved')
+  const empty=await port.compare({...input,usage:null})
+  assert.equal(empty.state,'comparison')
+  assert.equal(empty.demand.required,null)
+  const daily=await port.compare({...input,usage:{text:'10',period:'day'}})
+  const monthly=await port.compare({...input,usage:{text:'300',period:'month'}})
+  assert.equal(daily.state,'comparison')
+  assert.deepEqual(daily,monthly)
+  assert.equal(reads,0)
+  assert.equal(daily.demand.required,900)
+  assert.deepEqual(daily.rows.map(r=>[r.quantity,r.state]),[[100,'quote'],[5000,'estimate']])
+  const option=daily.rows[1]
+  assert.equal(option.state,'estimate')
+  assert.deepEqual([option.goodsGrossJpy,option.serviceNetJpy.storage,option.totalJpy,option.packing.cartons,
+    option.coverage?.days],[132000,3499,140908,50,500])
+  assert.ok(!JSON.stringify(daily).includes('dedicated-1'))
+  const actual=await port.compare({...input,usage:'actual'})
+  assert.equal(actual.state,'comparison')
+  assert.equal(actual.demand.required,120)
+  revoke.abort()
+  const invalid=await port.compare({...input,usage:'actual'})
+  assert.equal(invalid.state,'comparison')
+  assert.deepEqual(invalid.demand,{source:'unavailable',required:null})
+  assert.equal((await port.prepare(picks,'transfer')).state,'prepared')
+  rows.delivery[0]={...rows.delivery[0],terms:{...terms,storage:{...issued,kind:'synthetic-customer'}}}
+  assert.notEqual((await port.compare({...input,usage:null})).state,'comparison')
 })
 
 test('an upload, quote review, pending artwork or absent authority cannot become an approval',async()=>{
@@ -631,7 +681,7 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   assert.equal((await open(actorId,actorId).inspect()).state,'blocked')
   assert.equal(ctx.loads.length,0)
   const preview=open(actorId,clientId,null)
-  assert.deepEqual(Object.keys(preview).sort(),['inspect','prepare'])
+  assert.deepEqual(Object.keys(preview).sort(),['compare','inspect','prepare'])
   for(const change of [{price_revision:crypto.randomUUID()},{quantity_unit:'kg'},{moq:50},{selling_price_jpy:25.34},
     {total_billing_jpy:2532},{total_billing_tax_jpy:2788},{factory_unit_price_usd:0.2}]){
     quotations=[{...listed,...change}]

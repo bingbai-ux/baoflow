@@ -11,6 +11,8 @@ import { assigned, draftReceiver, isRecord, requestNumber, reviewFingerprint,
 import { checkoutEntry } from './entry'
 import type { IssuedReceipt } from './history'
 import { validDeadline } from './period'
+import { comparePurchase, type BuyerDemandSources, type PurchaseComparison } from './purchase-comparison'
+import { createBuyerUsageAction, type BuyerUsageCommand } from './usage-owner'
 
 export type CheckoutSession=Pick<Awaited<ReturnType<typeof createClient>>,'auth'|'rpc'>
 type PickLine=Readonly<{item:number;quantity:number;planId:string|null}>
@@ -90,7 +92,7 @@ export function approvedCheckout(ctx:CheckoutCase,nowMs:number){
 // One server session per displayed checkout. No catalog, private confirmation
 // data or role comes from the browser. No call submits an order or payment.
 export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,reader:CustomerCheckoutReader|null,
-  issuer?:CheckoutIssuer|null){
+  issuer?:CheckoutIssuer|null,demand?:BuyerDemandSources){
   let owner:ClientScope|undefined,stamp:string|undefined,clock=-Infinity
   let prepared:{lines:CheckoutIntent['lines'];confirmation:Confirmation}|undefined
   let busy=false,lookupOnly=false
@@ -165,7 +167,50 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
     })
   }
 
+  const history=demand?.actual,records=demand?.declarations
+  async function selected(item:number){
+    requireCase(Number.isSafeInteger(item)&&item>=0)
+    const entry=await read()
+    return entry&&entry.stamp===stamp?entry.choices[item]:null
+  }
   return {
+    async compare(input:PurchaseComparison){
+      if(!stamp||busy||lookupOnly)return blocked
+      busy=true
+      prepared=undefined
+      try{
+        const request=structuredClone(input)
+        const shop=await selected(request.item)
+        if(!shop)return quote
+        const actual=request.usage==='actual'&&history&&history===demand?.actual?
+          await history(shop.scope,structuredClone(shop.offer)):null
+        if(actual){
+          await identify()
+          requireCase(demand?.actual===history&&reader&&time(reader.now())<Date.parse(shop.offer.price!.expiresAt))
+        }
+        return comparePurchase(shop,request,actual)??quote
+      }catch{return blocked}finally{busy=false}
+    },
+    // Declarations have their own permission and version. Never write a
+    // comparison result, the observed history or the state of the cart.
+    ...(records?{async statement(item:number,command:BuyerUsageCommand){
+      const held={state:'held'} as const
+      if(!stamp||busy||lookupOnly||records!==demand?.declarations)return held
+      busy=true
+      prepared=undefined
+      try{
+        const input=structuredClone(command)
+        const shop=await selected(item)
+        if(!shop?.offer.packing||records!==demand?.declarations)return held
+        const {sku,specRevision,packingRevision}=shop.offer.packing
+        const action=createBuyerUsageAction(async()=>client(),{sku,specRevision,packingRevision},{
+          async offer(scope){
+            return sameBuyer(scope,shop.scope)&&records===demand?.declarations?shop.offer:null
+          },
+        },records)
+        return await action(input)
+      }catch{return held}finally{busy=false}
+    }}:{}),
     async inspect(){
       if(busy||lookupOnly)return blocked
       busy=true

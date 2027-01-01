@@ -30,8 +30,10 @@ export function displayRate(input: Usage, period: Period) {
 export function coverage(input: Usage, quantity: number) {
   const rate = usageRate(input)
   if (rate.state !== 'ready' || !validQuantity(quantity)) return null
-  const months = quantity / rate.count * rate.scale
-  return { days: months * 30, months }
+  // Compute both from the original ratio. A repeating month fraction
+  // must not add a day when the number of calendar days is exact.
+  const units = BigInt(quantity) * BigInt(rate.scale)
+  return { days: Number(units * BigInt(30)) / rate.count, months: Number(units) / rate.count }
 }
 
 export function quantityFor(input: Usage, length: number, period: Period = 'month') {
@@ -102,7 +104,7 @@ function times(rate: Jpy, quantity: number) {
   return amount(rate * quantity) ? rate * quantity : null
 }
 
-// Exercise terms only. Charge opening cartons, release full cartons at month end;
+// Estimate only. Charge opening cartons, release full cartons at month end;
 // dispatch is not consumption. Any partly filled carton counts as one carton.
 export function deliveryEstimate(cartons: number, plan: StoragePlan | null, rates: Rates, input?: StorageInput) {
   if (!validQuantity(cartons)) return null

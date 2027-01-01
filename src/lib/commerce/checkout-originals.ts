@@ -6,6 +6,7 @@ import { bindCustomerCheckout, checkoutBuyer, type CheckoutCase, type CheckoutIs
 import { assigned, requestNumber, reviewFingerprint } from './draft'
 import { amount } from './forecast'
 import { validDeadline } from './period'
+import type { BuyerDemandSources } from './purchase-comparison'
 import { portalReader, type PortalPurchaseRecord } from './portal-checkout'
 import type { PortalPublications } from './portal-originals'
 
@@ -77,7 +78,7 @@ const held={state:'held'} as const
 const lookup={state:'lookup'} as const
 
 /** Without an authenticated proof and a transactional issuer, preview only. */
-export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:CheckoutPublications|null){
+export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:CheckoutPublications|null,demand?:BuyerDemandSources){
   const quote={state:'quote',reason:'購入審査と利用権・見積条件を再確認してください'} as const
   let clock=-Infinity,live:(()=>void)|undefined,inspected=false
   const now=()=>{
@@ -247,7 +248,7 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
       live=active
       return result
     },
-  }:null,issuer)
+  }:null,issuer,demand)
   // A lost reply pins this session's attempt. A new session requires
   // the owner's retained ticket. Never use the current purchase to find it.
   async function receipt(){
@@ -322,6 +323,33 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
       if(result.state!=='approved')return result
       try{check(live);live();inspected=true;return result}catch{return quote}
     },
+    async compare(...args:Parameters<typeof checkout.compare>){
+      if(!inspected||!live||pending||attempted)return quote
+      const previous=live
+      displayed=undefined
+      try{
+        previous()
+        const result=await checkout.compare(...args)
+        previous()
+        live()
+        return result
+      }catch{return quote}
+    },
+    ...(checkout.statement?{async statement(...args:Parameters<NonNullable<typeof checkout.statement>>){
+      const held={state:'held'} as const
+      if(!inspected||!live||!checkout.statement||pending||attempted)return held
+      const previous=live
+      displayed=undefined
+      let started=false
+      try{
+        previous()
+        started=true
+        const result=await checkout.statement(...args)
+        previous()
+        live()
+        return result
+      }catch{return started&&args[1]?.kind!=='read'?{state:'recheck'} as const:held}
+    }}:{}),
     async prepare(...args:Parameters<typeof checkout.prepare>){
       if(!inspected||!live)return quote
       const inspectedVersion=live

@@ -7,6 +7,7 @@ import { pinInitialCheckout } from './checkout-binding'
 import { bindOwnerCheckout, checkoutBuyerSql } from './checkout-originals'
 import { createCheckoutPublications, type InitialCheckoutSources } from './checkout-publications'
 import type { CheckoutSession } from './customer-checkout'
+import type { BuyerDemandSources } from './purchase-comparison'
 import { isRecord, requestNumber } from './draft'
 import { initialConfirmationSql, type InitialPublicationAuthority } from './checkout-issuer'
 import { portalConfirmationSql } from './portal-issuer'
@@ -193,7 +194,7 @@ export function bindBuyerSession(db:PortalClient,connection:BuyerConnection){
     // can only narrow the signed-in buyer, never select an account. Only
     // the host supplies the records and the independent issuing authority.
     initial(dealId:string,displayedActor:string,displayedCompany:string,records:InitialRecords,
-      authority:InitialPublicationAuthority|null){
+      authority:InitialPublicationAuthority|null,demand?:BuyerDemandSources){
       const ownerDb:PortalPublications['ownerDb']=(owner,run,validate)=>{
         check(owner.actorId===displayedActor&&owner.clientId===displayedCompany)
         return tx.ownerDb(owner,run,validate)
@@ -209,7 +210,7 @@ export function bindBuyerSession(db:PortalClient,connection:BuyerConnection){
           return stableStamp([row.profileVersion,row.companyVersion])
         },
       }):createCheckoutPublications({...records,now:tx.now,ownerDb,custody:undefined,recovery:undefined})
-      return bindOwnerCheckout(db,dealId,host)
+      return bindOwnerCheckout(db,dealId,host,demand)
     },
     checkout(dealId:string,sources:Omit<InitialCheckoutSources,'ownerDb'|'now'>|null){
       return bindOwnerCheckout(db,dealId,sources?createCheckoutPublications({...sources,...tx}):null)

@@ -8,7 +8,7 @@ export type StorageRef = Readonly<{
   locationId:string; allocationId:string; revision:string; basis:'m3'|'pallet'
 }>
 export type StorageTariff = StorageRef & Readonly<{
-  kind:'synthetic-customer'; clientId:string; priceRevision:string; packing:Packing
+  kind:'synthetic-customer'|'issued-customer'; clientId:string; priceRevision:string; packing:Packing
   planId:string; planRevision:string; dispatch:StoragePlan['dispatch']; firstMonth:string; validFromMs:number; validUntilMs:number
   charging:'month-opening'; rounding:'ceil-yen-monthly'; minimumScope:'line'
   unitJpy:number; minimumJpy:number; freeMonths:number
@@ -29,7 +29,7 @@ const supported=new Set(('kind clientId priceRevision packing planId planRevisio
 
 function sameCarton(a:Packing,b:Packing){
   return a && a.sku===b.sku && a.specRevision===b.specRevision && a.packingRevision===b.packingRevision &&
-    a.basis?.kind==='synthetic' && a.basis.reference===b.basis.reference && a.unit===b.unit &&
+    a.basis?.kind===b.basis?.kind && named(a.basis?.reference) && a.basis.reference===b.basis.reference && a.unit===b.unit &&
     a.unitsPerCarton===b.unitsPerCarton && a.grossGrams===b.grossGrams &&
     a.outerMm?.length===b.outerMm.length && a.outerMm.width===b.outerMm.width && a.outerMm.height===b.outerMm.height
 }
@@ -38,7 +38,11 @@ export function storageEstimate(plan:StoragePlan, input:StorageInput,
   schedule:readonly {opening:number;released:number}[]) {
   const {tariff:t,packing,nowMs}=input
   const ref=plan.storage
-  if(!ref || !t || t.kind!=='synthetic-customer' || Object.keys(t).some(k=>!supported.has(k)) ||
+  // An exercise tariff can never be used by an approved catalog edition.
+  // Checkout also matches the reviewed terms to the delivery publication.
+  const kind=packing.basis?.kind==='approved'?'issued-customer':
+    packing.basis?.kind==='synthetic'?'synthetic-customer':null
+  if(!ref || !t || !kind || t.kind!==kind || Object.keys(t).some(k=>!supported.has(k)) ||
       t.clientId!==input.clientId || t.dispatch!==plan.dispatch ||
       t.priceRevision!==input.priceRevision || t.planId!==plan.planId || t.planRevision!==plan.planRevision ||
       ![t.locationId,t.allocationId,t.revision].every(named) || t.locationId!==ref.locationId ||
