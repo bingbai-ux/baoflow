@@ -256,6 +256,18 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
 // Only the dedicated print snapshot can call the pinned POST with the
 // review resolver. Keep the original sales submission in the other modes.
 if(printing){
+  const issued="  const inv={packet_id:invoice.id}"
+  replaceOnce(issued,`${issued}
+  const {verifyInstalments}=await import('../hq-instalments.mjs')
+  const holdTerms=await verifyInstalments({staff,client,foreign,dealId,company,date,
+    invoiceId:invoice.id,approvalId:signed.id,agreementId:contract.id,offerId:offer.id,quoteId:quote.id,
+    specRevision:restored.spec_revision,variantId:save.variantId,productId:save.productId})`)
+  const pending="  await blocked(finance(staff,'advance_paid',inv),/Confirmed agreed/)"
+  replaceOnce(pending,`${pending}
+  await holdTerms('pending')`)
+  const paid="  await ok(finance(staff,'advance_paid',inv))"
+  replaceOnce(paid,`${paid}
+  await holdTerms('partial')`)
   const register="    await btn('校正版を登録').click()"
   replaceOnce(register,`    if(version==='V2'){
       const endpoint='http://127.0.0.1:3200/external/packaging-file'
