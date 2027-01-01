@@ -30,6 +30,31 @@ export function exerciseInspection(actor,scope,approved,invalidated,visit){
 export function exerciseIssuedCosts(db,sample){
   assert.equal(process.env.BAO_TEST_STACK,'isolated')
   assert.deepEqual(process.argv.slice(2),['--creative-revision'])
+  const {invalidated,lines}=sample
+  let visits=0
+  const read=publishedExample(db,sample,()=>{visits++})
+  return async(actor,target)=>{
+    const before=visits
+    const result=await read(actor,target)
+    if(invalidated.aborted)assert.equal(result,null)
+    else{
+      assert.ok(result)
+      assert.deepEqual(result.lines,lines)
+      assert.equal(visits-before,2)
+      console.log('PASS HQ campaign sources / original manager login plus the same signed invoice. Two rights checks. Synthetic posting only.')
+    }
+    return result
+  }
+}
+
+// Same synthetic finance publishers for the in-memory CRM and the
+// disposable server. Both receive only a single issued order at a time.
+/**
+ * @param {import('@supabase/supabase-js').SupabaseClient} db
+ * @param {NonNullable<Awaited<ReturnType<import('../src/lib/growth/order-cost.ts').ReadIssuedOrderCosts>>>} sample
+ * @param {()=>void} visit
+ */
+export function publishedExample(db,sample,visit){
   const {directorId,ownerId,companyId,ref,period,invoiceRevision,statementRevision,
     evidenceId,revision,saleRevision,invalidated,lines}=sample
   assert.equal(lines.length,1)
@@ -48,23 +73,10 @@ export function exerciseIssuedCosts(db,sample){
     kind:'cost-of-sales',currency:'JPY',tax:'excluded'})
   const original={...coverage,publisherId,versions:[{issueId,replaces:null,
     status:/** @type {const} */('issued'),line:structuredClone(posted)}]}
-  let visits=0
-  const read=publishedOrderCosts(db,{
-    access:exerciseInspection(director,scope,authorized,invalidated,()=>{visits++}),
+  return publishedOrderCosts(db,{
+    access:exerciseInspection(director,scope,authorized,invalidated,visit),
     async publication(){return {release,state:'issued',orders:[{issueId,orderId,quoteId,priceRevision,costJpy}],invalidated}},
     async costs(){return {...coverage,lines:[posted],invalidated}},
     publisher:{id:publisherId,async originals(){return {...original,invalidated}}},
   })
-  return async(actor,target)=>{
-    const before=visits
-    const result=await read(actor,target)
-    if(invalidated.aborted)assert.equal(result,null)
-    else{
-      assert.ok(result)
-      assert.deepEqual(result.lines,lines)
-      assert.equal(visits-before,2)
-      console.log('PASS HQ campaign sources / original manager login plus the same signed invoice. Two rights checks. Synthetic posting only.')
-    }
-    return result
-  }
 }

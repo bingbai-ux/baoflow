@@ -8,11 +8,108 @@ import {prepareGrowthCrm} from './fixtures/growth-crm.ts'
 import {referralCase} from './fixtures/growth-crm-referral.ts'
 import {confirmedReorderExample} from './fixtures/commerce-confirmed-reorders.ts'
 import {sales} from './fixtures/standard-cup.ts'
-import {id} from './fixtures/growth.ts'
+import {director,id,referralRecord,reviewer} from './fixtures/growth.ts'
+import {publishedExample} from './hq-cost-review.mjs'
+import {readCampaignPosting} from '../src/lib/growth/case-outcome.ts'
+import {connectOutcomeRecords} from '../src/lib/growth/outcome-records.ts'
+import {projectOutcome} from '../src/lib/growth/outcome.ts'
 import {assignedCrmTarget} from '../src/lib/growth/crm-account.ts'
 import {readCrmFields} from '../src/lib/growth/crm.ts'
 import {createPartnerDesk} from '../src/lib/growth/partner.ts'
 import {readSalesOrder} from '../src/lib/growth/partner-orders.ts'
+
+// The campaign publication is independent of the sales login. Use the
+// repeat case's actual CRM rows with an explicitly synthetic administrator,
+// signed scope and one separately approved exception for this repeat only.
+async function reviewReturn(f,salesReader,writer,target,instant){
+  const ref=f.second,{clientId,dealId,agreementId,seq}=ref
+  const {agreement,purchase}=f.next
+  const {snapshot}=agreement,[line]=snapshot.lines
+  const {wonOn}=(await salesReader.history(sales,target)).cases[1].outcome
+  const period={from:wonOn,through:wonOn},directorId=director.actorId,ownerId=sales.actorId
+  const invoiceRevision=snapshot.revision,statementRevision=2,saleRevision=2,operationRevision=2
+  const scope={ref,companyId:id(711),invoiceRevision,statementRevision,period}
+  const campaign={campaignId:id(712),revision:1,requestId:id(713),draftRevision:1,adoptedVersion:4,
+    adoptedSeal:'a'.repeat(64),evidenceId:id(714),costRevision:1,executedAt:instant-1,observedAt:instant+1}
+  const conversion={directorId,ownerId,ref,target,media:campaign}
+  const expenses=[{id:1,basis:'additional',jpy:100},{id:2,basis:'additional',jpy:20}]
+  const charge={ownerId,requestId:campaign.requestId,confirmed:true,amountJpy:20,evidenceId:id(715),revision:1}
+  const creative={media:[{expenseId:1,basis:'additional'}],drafts:[{expenseId:2,basis:'additional',
+    requestId:campaign.requestId,evidenceId:charge.evidenceId,revision:charge.revision}]}
+  const costIssue={companyId:scope.companyId,evidenceId:id(716),revision:1,saleRevision,
+    mediaEvidenceId:campaign.evidenceId,costRevision:1,wonOn,expenses:structuredClone(expenses)}
+  const review={kind:'none',evidenceId:id(717),lead:target.lead,ref}
+  const exclusion={kind:'none',evidenceId:review.evidenceId,reviewRevision:1,
+    reviewerId:reviewer.actorId,appointmentId:id(718),appointmentRevision:1}
+  const selected={...scope,directorId,ownerId,target,saleRevision,operationRevision,
+    costEvidenceId:costIssue.evidenceId,costRevision:costIssue.revision}
+  const authorized=new AbortController(),accounting=new AbortController(),accountingGrant=new AbortController()
+  const decision={...structuredClone({scope:selected,posting:exclusion,review}),invalidated:authorized.signal}
+  const appointment={...structuredClone({scope:selected,posting:exclusion}),active:true,invalidated:authorized.signal}
+  const signature={...structuredClone({conversion,invoiceRevision,statementRevision,operationRevision,
+    creative,costIssue,exclusion}),signature:'verified',invalidated:accounting.signal}
+  const statement={directorId,ownerId,ref,invoiceRevision,period,saleRevision,revision:statementRevision,
+    operationRevision,creative,costIssue,exclusion,invalidated:accounting.signal,
+    lines:[{...line,returnedNetJpy:100,bookedJpy:2433,costJpy:1800}]}
+  const costs={kind:'reconcile',complete:'yes',actual:'1730',additional:'90',storage:'15'}
+  const work={day:wonOn,firstDay:wonOn,legacy:false,complete:true,readOnly:false,minutes:35,costs,
+    revision:operationRevision,history:[{id:id(719),day:wonOn,revision:2,kind:'reconcile',fields:costs},
+      {id:id(720),day:wonOn,revision:1,kind:'work',fields:{kind:'work'},minutes:35,prior:null,replaced:null}]}
+  const data={profiles:{id:directorId,role:'admin'},
+    deals:{id:dealId,client_id:clientId,sales_user_id:ownerId,archived_at:null},
+    order_agreements:{id:agreementId,deal_id:dealId,status:'agreed',seq,revision:invoiceRevision,
+      issuer:scope.companyId,lines:structuredClone(snapshot.lines),subtotal:2533,tax:254,total:2787}}
+  const db={auth:{getUser:async()=>({data:{user:{id:directorId}},error:null})},
+    async rpc(name,params){
+      assert.equal(name,'phase1_operation_case')
+      assert.deepEqual(params,{p_deal:dealId,p_before:null})
+      return {data:structuredClone(work),error:null}
+    },
+    from(name){
+      const row=data[name]
+      assert.ok(row)
+      const read=async()=>({data:structuredClone(row),error:null})
+      return {select(){return this},eq(k,v){assert.equal(row[k],v);return this},
+        gte(k,v){assert.equal(k,'agreed_at');assert.ok(instant>=Date.parse(v));return this},
+        lte(k,v){assert.equal(k,'agreed_at');assert.ok(instant<=Date.parse(v));return this},
+        single:read,maybeSingle:read}
+    }}
+  const issue={...scope,directorId,ownerId,saleRevision,evidenceId:costIssue.evidenceId,
+    revision:costIssue.revision,invalidated:accountingGrant.signal,
+    lines:[{orderId:purchase.id,quoteId:line.quote_id,priceRevision:line.price_revision,state:'confirmed',costJpy:1800}]}
+  let checks=0,appointed=false
+  const records={writer,ownerDb:salesReader.ownerDb,issuedCosts:publishedExample(db,issue,()=>checks++),
+    accounting:{async revision(){return statementRevision},async statement(){return statement}},
+    async attribution(){return signature},
+    exclusion:{async review(){return decision},async appointment(){return appointed?appointment:null}},
+    async history(actor,owner,key){
+      assert.deepEqual([actor,owner,key],[director,sales,target])
+      const history=await salesReader.history(owner,key)
+      const current=history.cases[1]
+      current.expenses=expenses
+      current.outcome.costJpy=1800
+      Object.assign(current.outcome,referralRecord(review))
+      return history
+    }}
+  const read=()=>readCampaignPosting(connectOutcomeRecords(records),async()=>({actor:directorId,db}),
+    conversion,async()=>[charge])
+  await assert.rejects(read)
+  assert.equal(checks,0,'no inspection without an independent reviewer')
+  appointed=true
+  const posting=await read()
+  assert.equal(checks,2)
+  assert.deepEqual(posting.values,{bookedJpy:2433,returnedNetJpy:100,costJpy:1800,caseMinutes:35,humanSeconds:null})
+  const current=await records.history(director,sales,target)
+  const {outcome}=current.cases[1]
+  const projected=projectOutcome(target.lead,outcome,posting.match(outcome,expenses))
+  assert.deepEqual([projected.bookedJpy,projected.grossProfitJpy],[2433,633])
+  assert.equal(posting.usageCosts.media.additional,100)
+  assert.equal(posting.usageCosts.model.additional,20)
+  posting.confirm()
+  accountingGrant.abort()
+  assert.throws(()=>posting.confirm())
+  await assert.rejects(read)
+}
 
 async function documents(db,example){
   // Extend only the blank surrounding tables from prepareGrowthCrm.
@@ -74,7 +171,7 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
           return {async maybeSingle(){
             const data=await crm.one('select role from profiles where id=$1 and id=auth.uid()',[actor])
             return {data,error:null}
-          }}
+          },async single(){return this.maybeSingle()}}
         }}
       }}
     }}
@@ -108,6 +205,9 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
     assert.equal(after.orders[1].partialReturn,true)
     assert.equal(after.orders[2].product,'different')
     assert.deepEqual(await desk(repeat),after)
+    const {instant}=await crm.one(`select floor(extract(epoch from agreed_at)*1000)::bigint::text as instant
+      from order_agreements where deal_id=$1 and status='agreed'`,[repeat])
+    await reviewReturn(f,reader,login,await assigned(repeat),Number(instant))
     f.later.abort()
     const withheld=await desk(repeat)
     assert.deepEqual([withheld.bookedJpy,withheld.selfJpy,withheld.orders[1].channel,withheld.canPay],
