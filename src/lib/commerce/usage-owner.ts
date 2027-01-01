@@ -4,7 +4,7 @@ import { customerWorkspace } from '../portal/customer-workspace'
 import { sameBuyer, stableStamp } from './checkout'
 import type { CheckoutSession } from './customer-checkout'
 import { isRecord, requestNumber, reviewFingerprint } from './draft'
-import { activeUsagePermission, changeUsageDeclaration, inspectUsageDeclaration, type UsageCommand, type UsageOriginals } from './usage'
+import { activeUsagePermission, changeUsageDeclaration, inspectUsageDeclaration, type UsageCommand, type UsageOriginals, type readUsageStatement } from './usage'
 
 type Key=Parameters<UsageOriginals['permission']>[0]
 type Version=Parameters<typeof changeUsageDeclaration>[2]
@@ -39,11 +39,29 @@ async function buyer(db:CheckoutSession):Promise<ClientScope>{
 // Private server binding. No purchase, quote or cart depends on a statement.
 // A lost reply leads only to an authenticated read of the current edition.
 export function bindBuyerUsage(db:CheckoutSession,master:Master|null,issuer:UsageIssuer|null){
-  const access=usageAccess(db,master,issuer)
+  const access=usageAccess({db},master,issuer)
   return {read:()=>access(),change:(expected:Version,command:UsageCommand)=>access({expected,command})}
 }
 
-function usageAccess(db:CheckoutSession,master:Master|null,issuer:UsageIssuer|null,selectedBuyer?:ClientScope){
+// The replenishment server supplies its independently authenticated buyer
+// and stock master. This read cannot write, select an alternative source or
+// grant access to a stock holding. Keep the issuer's revocations after commit.
+export async function readIssuedUsage(owner:ClientScope,master:Master|null,issuer:UsageIssuer|null):
+  ReturnType<typeof readUsageStatement>{
+  try{
+    if(typeof window!=='undefined'||!issuer||owner?.role!=='client'||
+      !requestNumber(owner.actorId)||!requestNumber(owner.clientId))return null
+    let invalidated:AbortSignal|undefined
+    const read=usageAccess({owner,retain:signal=>{invalidated=signal}},master,issuer)
+    const result=await read()
+    if(result.state!=='read'||!result.current||!invalidated||invalidated.aborted)return null
+    return {statement:Object.freeze(result.current),invalidated}
+  }catch{return null}
+}
+
+type Access={db:CheckoutSession;selectedBuyer?:ClientScope}|
+  {owner:ClientScope;retain:(signal:AbortSignal)=>void}
+function usageAccess(access:Access,master:Master|null,issuer:UsageIssuer|null){
   const held={state:'held'} as const,recheck={state:'recheck'} as const
   const selected=master&&stableStamp([master.product,master.packing])
   let busy=false,uncertain=false,bound:ClientScope|undefined
@@ -53,8 +71,11 @@ function usageAccess(db:CheckoutSession,master:Master|null,issuer:UsageIssuer|nu
     busy=true
     let saving=false
     try{
+      const customer='db' in access
+      if(input&&!customer)return held
       const change=input&&structuredClone(input)
-      const owner=selectedBuyer??await buyer(db)
+      const selectedBuyer=customer?access.selectedBuyer:undefined
+      const owner=customer?selectedBuyer??await buyer(access.db):Object.freeze({...access.owner})
       check(!bound||sameBuyer(bound,owner))
       bound=owner
       const {sku,specRevision,unit}=master.product
@@ -67,7 +88,8 @@ function usageAccess(db:CheckoutSession,master:Master|null,issuer:UsageIssuer|nu
         entered=true
         const signal=tx.invalidated
         const active=()=>signal instanceof AbortSignal&&!signal.aborted&&tx.invalidated===signal&&
-          sameBuyer(owner,tx.owner)&&stableStamp([tx.master.product,tx.master.packing])===selected&&
+          (customer||sameBuyer(owner,access.owner))&&sameBuyer(owner,tx.owner)&&
+          stableStamp([tx.master.product,tx.master.packing])===selected&&
           stableStamp([master.product,master.packing])===selected
         check(active())
         const grant=await tx.permission(key)
@@ -100,7 +122,7 @@ function usageAccess(db:CheckoutSession,master:Master|null,issuer:UsageIssuer|nu
           current=staged
         }
         const edition=current.invalidated
-        check(sameBuyer(owner,await buyer(db)))
+        if(customer)check(sameBuyer(owner,await buyer(access.db)))
         verify=()=>{
           const now=tx.nowMs()
           check(active()&&now>=nowMs&&grant.invalidated===consent&&!consent.aborted&&
@@ -108,6 +130,7 @@ function usageAccess(db:CheckoutSession,master:Master|null,issuer:UsageIssuer|nu
             current.invalidated===edition&&!edition.aborted)
           const row=inspectUsageDeclaration({...context,nowMs:now},current.record)
           check(stableStamp([row])===stableStamp([next]))
+          if(!customer&&row.current)access.retain(AbortSignal.any([signal,consent,edition]))
           return row
         }
       },()=>{
@@ -145,7 +168,7 @@ export function createBuyerUsageAction(session:()=>Promise<CheckoutSession>,sele
       const offer=await catalog.offer(owner,{sku,specRevision})
       check(offer?.packing&&sameProduct(offer.product,{sku,specRevision})&&offer.packing.packingRevision===packingRevision)
       const master=structuredClone({product:offer.product,packing:offer.packing})
-      const access=usageAccess(db,master,issuer,owner)
+      const access=usageAccess({db,selectedBuyer:owner},master,issuer)
       const result=await access(command.kind==='read'?undefined:{version:command.version,
         command:command.kind==='withdraw'?{kind:'withdraw'}:{kind:'share',agreed:command.agreed,usage:command.usage}})
       if(result.state!=='read')return result

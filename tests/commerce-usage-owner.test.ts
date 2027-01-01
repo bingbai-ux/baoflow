@@ -3,8 +3,10 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import type { CheckoutSession } from '../src/lib/commerce/customer-checkout'
 import { readUsageStatement, type UsageOriginals, type UsageCommand } from '../src/lib/commerce/usage'
-import { bindBuyerUsage, createBuyerUsageAction, type UsageIssuer } from '../src/lib/commerce/usage-owner'
+import { bindBuyerUsage, createBuyerUsageAction, readIssuedUsage, type UsageIssuer } from '../src/lib/commerce/usage-owner'
 import { sampleUsageContext } from './fixtures/commerce-usage'
+import { comparePurchase } from '../src/lib/commerce/purchase-comparison'
+import { storageShop } from './fixtures/commerce-storage'
 
 function fixture(){
   const {scope,offer,permission:issued,nowMs}=sampleUsageContext()
@@ -62,6 +64,9 @@ function fixture(){
 test('本人の任意申告は最新版だけを更新。応答不明は再照会し、訂正・撤回後の旧版を補充へ渡さない',async()=>{
   const {db,master,issuer,scope,expected,state,read}=fixture()
   const service=bindBuyerUsage(db,master,issuer)
+  const supply=()=>readIssuedUsage(scope,master,issuer)
+  assert.equal(await supply(),null)
+  assert.equal(await readIssuedUsage(scope,master,null),null)
   const daily={kind:'share',agreed:true,usage:{period:'day',text:'10'}} as const
   const monthly={...daily,usage:{period:'month',text:'300'}} as const
   const held={state:'held'},recheck={state:'recheck'}
@@ -81,13 +86,21 @@ test('本人の任意申告は最新版だけを更新。応答不明は再照�
   assert.deepEqual(first.statement,latest.current)
   assert.deepEqual(await bindBuyerUsage(db,master,issuer).change(expected,daily),held)
   assert.equal(state.saves,1)
+  const dailySource=await supply()
+  assert.ok(dailySource)
+  assert.deepEqual(dailySource.statement,latest.current)
+  assert.equal(await readIssuedUsage({...scope,clientId:randomUUID()},master,issuer),null)
+  assert.equal(await readIssuedUsage(scope,{...master,packing:{...master.packing,packingRevision:randomUUID()}},issuer),null)
   const revised=await service.change(latest.expected,monthly)
   assert.ok(revised.state==='read'&&revised.current?.quantity===300&&first.invalidated.aborted)
   const second=await read()
-  assert.ok(second&&second.statement.revision===2)
+  assert.ok(second&&second.statement.revision===2&&dailySource.invalidated.aborted)
+  const changed=await supply()
+  assert.deepEqual(changed?.statement,second.statement)
   const removed=await service.change(revised.expected,{kind:'withdraw'})
-  assert.ok(removed.state==='read'&&removed.current===null&&second.invalidated.aborted)
+  assert.ok(removed.state==='read'&&removed.current===null&&second.invalidated.aborted&&changed?.invalidated.aborted)
   assert.equal(await read(),null)
+  assert.equal(await supply(),null)
   state.stop=true
   assert.deepEqual(await service.change(removed.expected,daily),recheck)
   assert.equal(state.saves,3)
@@ -135,8 +148,23 @@ test('本人表示は元の値・期間・単位と照合版だけ。会社の�
   assert.equal(state.saves,1)
   const prior=await read()
   assert.ok(prior&&prior.statement.period==='month'&&prior.statement.quantity===1000000&&prior.statement.scale===1000000)
+  // Only the buyer explicitly choosing the original input feeds comparison.
+  // The replenishment permission is not itself a pricing or comparison grant.
+  const shop=storageShop('m3')
+  assert.ok(shop.offer.price)
+  const comparisonShop={...shop,offer:{...master,price:{...shop.offer.price,basis:{kind:'approved' as const,reference:'test-price'}}},
+    storage:{...shop.storage,kind:'issued-customer' as const,packing:master.packing}}
+  const compare=(value:typeof current.usage|null)=>comparePurchase(comparisonShop,
+    {item:0,months:3,usage:value,planId:'monthly-3',payment:'card'},null)
+  assert.equal(compare(null)?.demand.required,null)
+  const comparison=compare(current.usage)
+  assert.equal(comparison?.demand.required,3)
+  assert.ok(comparison?.rows.some(r=>r.state==='estimate'&&r.serviceNetJpy.storage===3499))
+  const supplied=await readIssuedUsage(scope,master,issuer)
+  assert.deepEqual(supplied?.statement,prior.statement)
+  assert.equal(state.saves,1)
   const removed=await action({kind:'withdraw',version:current.version})
-  assert.ok(removed.state==='read'&&removed.usage===null&&prior.invalidated.aborted)
+  assert.ok(removed.state==='read'&&removed.usage===null&&prior.invalidated.aborted&&supplied?.invalidated.aborted)
   assert.deepEqual(await open()({kind:'read'}),removed)
   assert.equal(await read(),null)
 })
