@@ -204,6 +204,12 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
   check(!paymentReads&&!bankReads&&!journalReads&&!lookups&&!selectedBooks&&buyer.invoice===null&&buyer.payment===null&&!('finance' in buyer),
     'buyer excluded before payment, bank, accounting and funding reads')
   const old={complete:true,versions:approved.reports.versions.slice(0,1)}
+  for(const order of [orderId,other.orderId]){
+    const selected=await joined({id:ref.dealId,order})
+    check(selected.state==='held'&&selected.invoice===null&&selected.payment===null&&
+      !('finance' in selected)&&!paymentReads&&!bankReads&&!journalReads&&!lookups&&!selectedBooks,
+      'one purchase cannot inherit the entire two-order payment')
+  }
   check(held(await inspect(staff,{storage:{orderId,records:{...records,reports:part(old)}}})),
     'old report cannot confirm the corrected invoice')
   check(held(await inspect(staff,{storage:{orderId:other.orderId,records}})),'no other purchase allocation')
