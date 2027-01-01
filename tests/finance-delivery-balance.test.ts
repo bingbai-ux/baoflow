@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
-import { readDeliveryBalance, readOrderStock } from '../src/lib/finance/delivery-balance'
+import { readDeliveryBalance, readOrderStock, readOrderStockByPurchase } from '../src/lib/finance/delivery-balance'
 
 const uuid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
 const ref={clientId:uuid(1),dealId:uuid(2),agreementId:'signed',seq:1}
@@ -124,6 +124,100 @@ const split={state:'read',unit:'個',ordered:100,
   stock:{received:40,outbound:10,onHand:30,reserved:4,available:26,consumed:null,counted:null,cartons:null,movementCount:2}}
 
 type Split=ReturnType<typeof splitOrder>
+test('案件画面の案件・発注番号から直送60、入庫40、出庫10、確保4を照会。版指定と同じ結果で原本不変',async()=>{
+  const s=splitOrder()
+  s.data.inbound_shipments.unshift(s.cancelled)
+  const before=structuredClone(s.data)
+  const {db,requests}=local(s.data,undefined,s.actor)
+  const {id,deal_id}=s.data.factory_purchase_orders[0]
+  assert.deepEqual(await readOrderStockByPurchase(db,deal_id,id,today),split)
+  for(const table of ['factory_purchase_orders','inbound_shipments','inventory_items',
+    'inventory_transactions','shipment_request_items'])
+    assert.equal(requests.filter(r=>r.table===table).length,2,table)
+  assert.deepEqual(requests.filter(r=>r.table==='order_agreements').map(r=>r.fields.includes('lines:snapshot')),
+    [false,true,true])
+  assert.ok(requests.every(r=>r.method==='GET' && !/\*|email|phone|address|token|note|bank/.test(r.fields)))
+  assert.deepEqual(s.data,before)
+})
+
+test('案件・発注からの期間照会でも当日の更新は不明、前日まで10、その後は出庫ゼロ。消費・補充は不明',async()=>{
+  const s=splitOrder(),{id,deal_id}=s.data.factory_purchase_orders[0]
+  const {db}=local(s.data,undefined,s.actor)
+  for(const [day,from,expected] of [['2027-01-06',received,null],[today,'2027-01-06',10],['2027-01-08',today,0]] as const){
+    const view=await readOrderStockByPurchase(db,deal_id,id,day,from)
+    assert.deepEqual(view,await readOrderStock(db,ref,day,s.selected,from))
+    assert.equal(view.state,'read')
+    const review=view.stock.dispatchReview
+    assert.ok(review)
+    assert.deepEqual([review.outbound,review.usage.quantity,view.stock.consumed,view.stock.counted],[expected,null,null,null])
+  }
+  assert.deepEqual(await readOrderStockByPurchase(db,deal_id,id,today,today),{state:'held'})
+  assert.deepEqual(await readOrderStockByPurchase(db,deal_id,id,'2027-02-29'),{state:'held'})
+})
+
+test('画面の発注違い・別担当・取消・欠測・複数の合意や入庫では在庫を探し直さない',async()=>{
+  const edits:((s:Split)=>void)[]=[
+    s=>s.data.profiles[0].role='client',s=>s.data.profiles[0].role='admin',
+    s=>s.data.deals[0].sales_user_id=uuid(81),s=>s.data.deals[0].archived_at=today,
+    s=>s.data.order_agreements[0].status='cancelled',
+    s=>s.data.order_agreements.push({...s.data.order_agreements[0],id:uuid(82),seq:2}),
+    s=>s.data.factory_purchase_orders[0].status='cancelled',
+    s=>s.data.factory_purchase_orders[0].snapshot.agreement_revision='old',
+    s=>Object.assign(s.data.order_agreements[0].snapshot.lines[0],{spec_revision:'other'}),
+    s=>s.data.factory_purchase_orders.push({...s.data.factory_purchase_orders[0],id:uuid(83)}),
+    s=>s.data.inbound_shipments[0].purchase_order_id=uuid(84),
+    s=>s.data.inbound_shipments.splice(0,1,s.cancelled),
+    s=>s.data.inbound_shipments[0].inbound_shipment_items[0].item_id=null,
+    s=>s.data.inbound_shipments[0].inbound_shipment_items=[],
+    s=>s.data.inbound_shipments.push({...s.data.inbound_shipments[0],id:uuid(85),inbound_shipment_items:[
+      {...s.data.inbound_shipments[0].inbound_shipment_items[0],id:uuid(86),shipment_id:uuid(85)}]}),
+    s=>s.data.inventory_items[0].client_id=uuid(87),s=>s.data.inventory_items[0].deal_id=uuid(88),
+    s=>s.data.inventory_items[0].unit='巻',s=>s.data.inventory_items[0].updated_at='',
+    s=>s.data.inventory_items.pop(),
+  ]
+  for(const [index,edit] of edits.entries()){
+    const s=splitOrder()
+    edit(s)
+    const source=local(s.data,undefined,s.actor)
+    assert.deepEqual(await readOrderStockByPurchase(source.db,ref.dealId,uuid(4),today),{state:'held'},'case '+index)
+    if(index<4)assert.ok(source.requests.every(r=>r.table==='profiles' || r.table==='deals'))
+  }
+  const s=splitOrder(),source=local(s.data,undefined,s.actor)
+  assert.deepEqual(await readOrderStockByPurchase(source.db,ref.dealId,uuid(89),today),{state:'held'})
+  assert.ok(!source.requests.some(r=>r.table==='inbound_shipments'))
+  const unknown=local(s.data,undefined,s.actor,'inbound_shipments')
+  assert.deepEqual(await readOrderStockByPurchase(unknown.db,ref.dealId,uuid(4),today),{state:'held'})
+})
+
+test('同量の合意・発注・入庫・在庫を差し替え、途中で担当移管または引当変更なら元の版を返さない',async()=>{
+  const changes:[string,number,(s:Split)=>void][]=[
+    ['order_agreements',2,s=>s.data.order_agreements[0].id=uuid(82)],
+    ['order_agreements',2,s=>s.data.order_agreements[0].seq++],
+    ['order_agreements',2,s=>{
+      s.data.order_agreements[0].snapshot.revision=s.data.factory_purchase_orders[0].snapshot.agreement_revision='new'
+      for(const p of s.data.client_document_packets)p.snapshot.revision='new'
+    }],
+    ['factory_purchase_orders',2,s=>s.data.factory_purchase_orders[0].id=uuid(83)],
+    ['inbound_shipments',2,s=>{
+      const a=s.data.inbound_shipments[0]
+      a.id=a.inbound_shipment_items[0].shipment_id=uuid(84)
+    }],
+    ['inbound_shipments',2,s=>s.data.inbound_shipments[0].inbound_shipment_items[0].id=uuid(85)],
+    ['inventory_items',2,s=>s.data.inventory_items[0].updated_at='2027-01-06T12:00:00.000001Z'],
+    ['shipment_request_items',2,s=>s.data.shipment_request_items[0].quantity++],
+    ['order_agreements',3,s=>s.data.deals[0].sales_user_id=uuid(86)],
+  ]
+  for(const [name,read,edit] of changes){
+    const s=splitOrder()
+    let changed=false
+    const {db}=local(s.data,(table,n)=>{
+      if(table===name && n===read){edit(s);changed=true}
+    },s.actor)
+    assert.deepEqual(await readOrderStockByPurchase(db,ref.dealId,uuid(4),today),{state:'held'},name)
+    assert.equal(changed,true,name)
+  }
+})
+
 async function dispatchReview(s:Split,from:string,asOf=today){
   const original=structuredClone(s)
   const source=local(s.data,undefined,s.actor)

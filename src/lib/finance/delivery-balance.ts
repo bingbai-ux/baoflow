@@ -4,7 +4,8 @@ import { isQuantityUnit, type QuantityUnit } from '../process/package-spec'
 import { completedNotes } from '../shipping/completed-notes'
 import { readPages } from '../supabase/read-pages'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
-import { readAllocatedStock } from './stock-source'
+import { readAllocatedStock, readPurchaseStock, readStockDeal } from './stock-source'
+import { stockId } from '../warehouse/stock-ledger'
 import { readInvoicePackets, readReceiptScope } from './factory-receipts'
 
 type Scope=Awaited<ReturnType<typeof readReceiptScope>>
@@ -233,16 +234,45 @@ export function readDeliveryBalance(db:SupabaseClient,reference:OrderRef,today:s
 // No inference of the customer's usage, warehouse count or stock by lot.
 export async function readOrderStock(db:SupabaseClient,reference:OrderRef,today:string,
   selected:Parameters<typeof readAllocatedStock>[1],dispatchFrom?:string){
-  const item={...selected}
+  return orderStock(db,reference,today,{selected},dispatchFrom)
+}
+
+// The deal page already has these two keys. A replacement PO, even for
+// identical goods, must not silently replace the one viewed by the salesperson.
+export async function readOrderStockByPurchase(db:SupabaseClient,dealId:string,orderId:string,
+  today:string,dispatchFrom?:string){
+  try{
+    check(id(orderId) && stockId.test(orderId) && isoDay(today),reason)
+    const {actor,client}=await readStockDeal(db,dealId)
+    const {data:a,error}=await db.from('order_agreements').select('id,deal_id,seq,status,revision:snapshot->>revision')
+      .eq('deal_id',dealId).eq('status','agreed').single<{id:string;deal_id:string;seq:number;status:string;revision:string}>()
+    check(!error && a && id(a.id) && a.deal_id===dealId && a.status==='agreed' && amount(a.seq,1) && id(a.revision),reason)
+    const ref={dealId,clientId:client,agreementId:a.id,seq:a.seq}
+    return await orderStock(db,ref,today,{actor,orderId,revision:a.revision},dispatchFrom)
+  }catch{return {state:'held'} as const}
+}
+
+type StockChoice={selected:Parameters<typeof readAllocatedStock>[1]} | {actor:string;orderId:string;revision:string}
+function orderStock(db:SupabaseClient,reference:OrderRef,today:string,choice:StockChoice,dispatchFrom?:string){
+  const item='selected' in choice?{...choice.selected}:null
   return checkDelivery(db,reference,today,async(view,{first,scope,ref,recheck})=>{
-    check(first.orders.length===1 && view.lines.length===1 && item.deal===ref.dealId &&
-      item.client===ref.clientId,reason)
+    check(first.orders.length===1 && view.lines.length===1,reason)
     const [line]=view.lines
     const due=line.ordered-line.planned
-    check(amount(due,1) && line.unit===item.unit,reason)
+    check(amount(due,1),reason)
     const period=dispatchFrom===undefined?undefined:{from:dispatchFrom,asOf:today}
-    const stock=await readAllocatedStock(db,item,{actor:scope.actorId,orderId:first.orders[0].id,due,unit:line.unit},recheck,period)
-    check(stableSnapshot(item)===stableSnapshot(selected),reason)
+    const link={actor:scope.actorId,orderId:first.orders[0].id,due,unit:line.unit}
+    let stock
+    if('selected' in choice){
+      check(item && item.deal===ref.dealId && item.client===ref.clientId && line.unit===item.unit,reason)
+      stock=await readAllocatedStock(db,item,link,recheck,period)
+      check(stableSnapshot(item)===stableSnapshot(choice.selected),reason)
+    }else{
+      check(scope.role==='sales' && scope.actorId===choice.actor && scope.revision===choice.revision &&
+        link.orderId===choice.orderId && (scope.lines[0].spec_revision===undefined ||
+          scope.lines[0].spec_revision===first.orders[0].spec),reason)
+      stock=await readPurchaseStock(db,ref.dealId,ref.clientId,link,recheck,period)
+    }
     return {state:'read',unit:line.unit,ordered:line.ordered,direct:{planned:line.planned,accepted:line.accepted,
       openDefects:line.openDefects,resolvedDefects:line.resolvedDefects,planCount:line.planCount,receivedCount:line.receivedCount},
       stock} as const

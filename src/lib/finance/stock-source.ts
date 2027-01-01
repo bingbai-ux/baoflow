@@ -17,23 +17,38 @@ const mismatch='担当案件、在庫の版、入出庫と確保の明細を確�
 const uuid=(v:unknown):v is string=>id(v) && stockId.test(v)
 const quantity=(n:unknown)=>isInventoryInteger(n,0)
 
-// Use the signed-in sales client. The selected stockVersion is a comparison
-// only, never proof of ownership. Keep the #9 projection (including SQL nulls).
-async function current(db:SupabaseClient,seen:Version){
+// Use the signed-in sales client before looking up an agreement or receipt.
+export async function readStockDeal(db:SupabaseClient,dealId:string,expectedClient?:string){
+  check(uuid(dealId),mismatch)
   const auth=await db.auth.getUser()
   const actor=auth.data.user?.id
   check(!auth.error && uuid(actor),mismatch)
   const profile=await db.from('profiles').select('id,role').eq('id',actor).single()
   check(!profile.error && profile.data?.id===actor && profile.data.role==='sales',mismatch)
-  const deal=await db.from('deals').select('id,client_id,sales_user_id,archived_at')
-    .eq('id',seen.deal).eq('client_id',seen.client).eq('sales_user_id',actor).single()
-  check(!deal.error && deal.data?.id===seen.deal && deal.data.client_id===seen.client &&
+  const query=db.from('deals').select('id,client_id,sales_user_id,archived_at')
+    .eq('id',dealId).eq('sales_user_id',actor)
+  if(expectedClient!==undefined)query.eq('client_id',expectedClient)
+  const deal=await query.single()
+  const client:unknown=deal.data?.client_id
+  check(!deal.error && deal.data?.id===dealId && uuid(client) && (expectedClient===undefined || expectedClient===client) &&
     deal.data.sales_user_id===actor && deal.data.archived_at===null,mismatch)
+  return {actor,client}
+}
+
+async function itemVersion(db:SupabaseClient,seen:Pick<Version,'id'|'deal'|'client'>){
   const {data,error}=await db.from('inventory_items')
     .select('id,client:client_id,deal:deal_id,unit,quantity:quantity_on_hand,cartons:cartons_on_hand,updatedAt:updated_at,cartons_verified')
     .eq('id',seen.id).eq('client_id',seen.client).eq('deal_id',seen.deal).single<Item>()
-  check(!error && data && (data.cartons_verified===null || typeof data.cartons_verified==='boolean'),mismatch)
-  const {cartons_verified,...version}=data
+  check(!error && data?.id===seen.id && data.client===seen.client && data.deal===seen.deal &&
+    (data.cartons_verified===null || typeof data.cartons_verified==='boolean'),mismatch)
+  return data
+}
+
+// The selected stockVersion is a comparison only. Preserve SQL nulls.
+async function current(db:SupabaseClient,seen:Version){
+  check(uuid(seen.deal) && uuid(seen.client),mismatch)
+  const {actor}=await readStockDeal(db,seen.deal,seen.client)
+  const {cartons_verified,...version}=await itemVersion(db,seen)
   check(instantNs(version.updatedAt)===instantNs(seen.updatedAt) &&
     stableSnapshot({...version,updatedAt:seen.updatedAt})===stableSnapshot(seen),mismatch)
   return {actor,cartons_verified}
@@ -133,7 +148,7 @@ type Inbound={id:string;client_id:string;deal_id:string;purchase_order_id:string
 
 // The PO is a direct link. Do not identify goods by their description, unit or
 // price. Only support one clean receipt into a dedicated item for this order.
-async function allocation(db:SupabaseClient,item:Version,link:Allocation){
+async function allocation(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,link:Allocation){
   const rows=await readPages<Inbound>((from,to)=>db.from('inbound_shipments').select(
     'id,client_id,deal_id,purchase_order_id,status,received_by,received_at,'+
     'inbound_shipment_items(id,shipment_id,item_id,quantity_unit,expected_quantity,received_quantity,received_cartons)',
@@ -153,28 +168,34 @@ async function allocation(db:SupabaseClient,item:Version,link:Allocation){
     // plan had no receipt; even a recorded zero is different from SQL null.
     if(plan.status==='cancelled'){
       check(plan.received_by===null && plan.received_at===null &&
-        (line.item_id===null || line.item_id===item.id) &&
         line.received_quantity===null && line.received_cartons===null,mismatch)
       continue
     }
     check(!receipt && plan.status==='received' && uuid(plan.received_by) &&
-      line.item_id===item.id && line.expected_quantity===link.due && line.received_quantity===link.due &&
+      uuid(line.item_id) && line.expected_quantity===link.due && line.received_quantity===link.due &&
       (line.received_cartons===null || quantity(line.received_cartons)),mismatch)
     receipt=plan
   }
   check(receipt,mismatch)
-  return {receipt,plans:rows.rows}
+  const itemId=receipt.inbound_shipment_items[0].item_id
+  check(uuid(itemId) && rows.rows.every(p=>{
+    const key=p.inbound_shipment_items[0].item_id
+    return key===null || key===itemId
+  }),mismatch)
+  return {receipt,plans:rows.rows,itemId}
 }
 
-async function snapshot(db:SupabaseClient,item:Version,link?:Allocation){
-  const [data,allocationView]=await Promise.all([records(db,item.id),link?allocation(db,item,link):null])
+type Receipt=Awaited<ReturnType<typeof allocation>>
+async function snapshot(db:SupabaseClient,item:Version,link?:Allocation,initial?:Receipt){
+  const [data,allocationView]=await Promise.all([records(db,item.id),initial??(link?allocation(db,item,link):null)])
   if(allocationView){
     // #9 records the receipt and inbound movement in one transaction. No
     // adjustment or additional receipt is attributable to this order here.
     const {receipt}=allocationView
     const [first,...rest]=data.movements
     const [line]=receipt.inbound_shipment_items
-    check(first.tx_type==='inbound' && first.deal_id===item.deal && first.created_by===receipt.received_by &&
+    check(allocationView.itemId===item.id && first.tx_type==='inbound' &&
+      first.deal_id===item.deal && first.created_by===receipt.received_by &&
       id(receipt.received_at) &&
       instantNs(first.created_at)===instantNs(receipt.received_at) && first.cartons_delta===line.received_cartons &&
       first.quantity_delta===line.received_quantity && rest.every(m=>m.tx_type==='outbound'),mismatch)
@@ -184,13 +205,14 @@ async function snapshot(db:SupabaseClient,item:Version,link?:Allocation){
 
 // Holds can change without a new inventory_items version. Compare both
 // full lists and the active assignment again before returning.
-async function verified(db:SupabaseClient,seen:Version,link?:Allocation,recheckOrder?:()=>Promise<void>){
+type Initial={scope:Awaited<ReturnType<typeof current>>;receipt:Receipt}
+async function verified(db:SupabaseClient,seen:Version,link?:Allocation,recheckOrder?:()=>Promise<void>,initial?:Initial){
   check(uuid(seen.id) && uuid(seen.client) && uuid(seen.deal) && id(seen.unit) &&
     quantity(seen.quantity) && (seen.cartons===null || quantity(seen.cartons)),mismatch)
-  const scope=await current(db,seen)
+  const scope=initial?.scope??await current(db,seen)
   if(link)check(link.actor===scope.actor && uuid(link.orderId) &&
     isInventoryInteger(link.due,1) && link.unit===seen.unit,mismatch)
-  const first=await snapshot(db,seen,link)
+  const first=await snapshot(db,seen,link,initial?.receipt)
   const result=reconcile(seen,scope.cartons_verified,first.data)
   if(recheckOrder)await recheckOrder()
   check(stableSnapshot(first)===stableSnapshot(await snapshot(db,seen,link)) &&
@@ -225,8 +247,24 @@ function reviewDispatches({from,asOf}:Period,item:Version,data:Awaited<ReturnTyp
 // signed allocation. No API exposes an allocation supplied by the customer.
 export async function readAllocatedStock(db:SupabaseClient,selected:Version,expected:Allocation,
   recheckOrder?:()=>Promise<void>,period?:Period){
-  const link={...expected},item={...selected}
-  const {result,data}=await verified(db,item,link,recheckOrder)
+  return allocated(db,{...selected},{...expected},recheckOrder,period)
+}
+
+// Resolve the item only from the unique receipt for the already verified PO.
+// Include this observation in the two-pass check, not a detached preliminary read.
+export async function readPurchaseStock(db:SupabaseClient,deal:string,client:string,expected:Allocation,
+  recheckOrder:()=>Promise<void>,period?:Period){
+  const link={...expected}
+  const scope=await readStockDeal(db,deal,client)
+  check(scope.client===client && scope.actor===link.actor && uuid(link.orderId),mismatch)
+  const receipt=await allocation(db,{deal,client},link)
+  const {cartons_verified,...item}=await itemVersion(db,{deal,client,id:receipt.itemId})
+  return allocated(db,item,link,recheckOrder,period,{scope:{actor:scope.actor,cartons_verified},receipt})
+}
+
+async function allocated(db:SupabaseClient,item:Version,link:Allocation,recheckOrder?:()=>Promise<void>,
+  period?:Period,initial?:Initial){
+  const {result,data}=await verified(db,item,link,recheckOrder,initial)
   const {onHand,reserved,available,consumed,counted,cartons,movementCount}=result
   return {received:link.due,outbound:link.due-onHand,onHand,reserved,available,consumed,counted,cartons,movementCount,
     ...(period?{dispatchReview:reviewDispatches(period,item,data,reserved)}:{})}
