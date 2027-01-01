@@ -4,7 +4,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { createClient } from '@supabase/supabase-js'
 import { emptyBasket, readBasket, repeatSelection, saveBasket } from '../src/lib/commerce/cart-store'
 import { confirmCheckout, reviewCart, selectLine } from '../src/lib/commerce/checkout'
-import { bindCustomerReorder, bindIssuedCustomerReorder, readCustomerReorderReceipt,
+import { bindIssuedCustomerReorder, readCustomerReorderReceipt,
   type CustomerReorderTransact } from '../src/lib/commerce/customer-reorder'
 import { readCustomerDocumentTotals, readDeliveredSource } from '../src/lib/commerce/delivered-source'
 import { reviewFingerprint, type CheckedDraft } from '../src/lib/commerce/draft'
@@ -355,17 +355,28 @@ function customer(){
         variant_id:variantId,agreement_revision:revision,specification:structuredClone(product.specification),
         pcs_per_carton:20,carton_width_cm:23,carton_depth_cm:27.5,carton_height_cm:33,gross_weight_kg:1.38}},
   })
-  const rows:(CheckedDraft & {historyReview:string})[]=[]
+  const rows:(CheckedDraft & {historyReview:string})[]=[],links:IssuedReceipt[]=[]
+  const committed:CustomerTx['readIssued']=async(scope,sourceId,dealId)=>{
+    assert.deepEqual([scope,sourceId,dealId],[buyer,deal,target])
+    return {count:links.length,rows:links}
+  }
   const state={connected:local(x),scope:{...buyer},assigned:target,now:shop.nowMs,privateReads:0,
-    flags:{} as Pick<CustomerTx,'isolatedDraftRecovery'>,
-    owners:[] as unknown[],readIssued:undefined as HistoryTransaction['readIssued'],receiptReads:0,
-    issued:0,saves:0,signable:true,loseReply:false,afterSave:()=>{},source:'synthetic' as const}
+    flags:{} as Pick<CustomerTx,'isolatedDraftRecovery'>,configure:(_tx:CustomerTx)=>{},
+    owners:[] as unknown[],readIssued:committed as HistoryTransaction['readIssued'],receiptReads:0,
+    get issued(){return links.length},saves:0,signable:true,loseReply:false,afterSave:()=>{},source:'synthetic' as const}
   const transact:CustomerReorderTransact=async(owner,sourceId,run)=>{
     state.privateReads++
     state.owners.push([owner,sourceId])
-    const staged:typeof rows=[]
-    const result=await run({
-      ...state.flags,source:state.source,records,readIssued:state.readIssued,
+    // Both records are visible to the same transaction before commit. An
+    // exception must discard both, even after the final identity check.
+    const staged:{draft:typeof rows[number];issued:IssuedReceipt}[]=[]
+    const tx:CustomerTx={
+      ...state.flags,source:state.source,records,issueWithDraft:true,
+      readIssued:async(...args)=>{
+        const found=await state.readIssued?.(...args)
+        if(!found)return null
+        return {count:found.count+staged.length,rows:[...found.rows,...staged.map(item=>item.issued)]}
+      },
       current:async()=>({scope:state.scope,choices:[structuredClone(shop)],
         assignment:{actorId:actor,clientId:company,dealId:state.assigned},
         deal:{id:target,client_id:company,simple_status:'quoting',archived_at:null}}),
@@ -373,26 +384,34 @@ function customer(){
       agreedLine:async()=>state.signable?structuredClone(signed):null,
       offer:async()=>structuredClone(shop.offer),
       factoryNow:()=>state.now,
-      byRequest:async n=>{state.receiptReads++;return rows.find(r=>r.requestId===n)??null},
+      byRequest:async n=>{
+        state.receiptReads++
+        return staged.find(r=>r.draft.requestId===n)?.draft??rows.find(r=>r.requestId===n)??null
+      },
       bySelection:async(d,k)=>rows.find(r=>r.dealId===d && r.selectionKey===k)??null,
-      save:async draft=>{state.saves++;staged.push(structuredClone(draft));state.afterSave()},
-    })
-    rows.push(...staged)
-    state.issued+=staged.length
+      save:async(draft,issued)=>{
+        state.saves++
+        assert.ok(issued)
+        staged.push(structuredClone({draft,issued}))
+        state.afterSave()
+      },
+    }
+    if(!state.readIssued)Reflect.deleteProperty(tx,'readIssued')
+    state.configure(tx)
+    const result=await run(tx)
+    for(const {draft,issued} of staged){rows.push(draft);links.push(issued)}
     if(staged.length && state.loseReply)throw Error('staff only')
     return result
   }
-  const open=(source=deal)=>bindCustomerReorder(()=>state.connected.db,source,transact)
+  const open=(source=deal)=>bindIssuedCustomerReorder(()=>state.connected.db,source,transact)
   const receipt=(source=deal)=>readCustomerReorderReceipt(()=>state.connected.db,source,transact)
-  // Retain the confirmation's original proof only for a committed synthetic
-  // save. Never reconstruct it from the draft or the recovery request.
-  const linkIssued=(issued:{requestId:string;proof:string})=>{
-    assert.equal(state.issued,1)
-    const link={...issued,actorId:actor,clientId:company,sourceId:deal,dealId:target,status:'accepted' as const}
-    state.readIssued=async()=>({count:1,rows:[link]})
-    return link
+  // Only compare with the server-issued record. Never populate it from a
+  // device confirmation, request number or a saved draft after the fact.
+  const committedReceipt=(issued:{requestId:string;proof:string})=>{
+    assert.deepEqual(links,[{...issued,actorId:actor,clientId:company,sourceId:deal,dealId:target,status:'accepted'}])
+    return {...links[0]}
   }
-  return {x,rows,open,receipt,state,shop,records,basis,signed,target,linkIssued}
+  return {x,rows,open,receipt,state,shop,records,basis,signed,target,committedReceipt}
 }
 
 async function prepare(port:ReorderPort){
@@ -423,22 +442,30 @@ function issuingCase(db:PGlite){
     assert.deepEqual([owner,sourceId],[buyer,deal])
     let wrote=false
     const assigned=caseTransaction(db,{scope:owner,catalog:()=>[shop],factoryNow:()=>state.now,
-      issueWithDraft:fault.disabled?undefined:true,failBeforeCommit:fault.rollback})
-    const result=await assigned(tx=>run({
-      ...tx,source:'synthetic',records,basis:async()=>basis,agreedLine:async()=>signed,offer:async()=>shop.offer,
-      readIssued:fault.missing || !tx.readIssued?undefined:async(...args)=>{
-        if(fault.conflict)return {count:1,rows:[]}
-        if(fault.unavailable)return null
-        const found=await tx.readIssued!(...args)
-        return found && fault.cancelled?{...found,rows:found.rows.map(row=>({...row,status:'cancelled' as const}))}:found
-      },
-      save:async(draft,issued)=>{
-        state.saves++
-        await tx.save(draft,issued && fault.wrongProof?{...issued,proof:'0'.repeat(64)}:issued)
-        wrote=true
-        state.afterSave()
-      },
-    }))
+      issueWithDraft:true,failBeforeCommit:fault.rollback})
+    const result=await assigned(tx=>{
+      assert.ok(tx.issueWithDraft && tx.readIssued)
+      const adapter:CustomerTx={
+        ...tx,issueWithDraft:tx.issueWithDraft,source:'synthetic',records,
+        basis:async()=>basis,agreedLine:async()=>signed,offer:async()=>shop.offer,
+        readIssued:async(...args)=>{
+          if(fault.conflict)return {count:1,rows:[]}
+          if(fault.unavailable)return null
+          const found=await tx.readIssued!(...args)
+          return found && fault.cancelled?{...found,rows:found.rows.map(row=>({...row,status:'cancelled' as const}))}:found
+        },
+        save:async(draft,issued)=>{
+          state.saves++
+          await tx.save(draft,fault.wrongProof?{...issued,proof:'0'.repeat(64)}:issued)
+          wrote=true
+          state.afterSave()
+        },
+      }
+      // Simulate misconfigured JavaScript callers after the typed boundary.
+      if(fault.disabled)Reflect.deleteProperty(adapter,'issueWithDraft')
+      if(fault.missing)Reflect.deleteProperty(adapter,'readIssued')
+      return run(adapter)
+    })
     if(wrote && state.loseReply)throw Error('synthetic reply loss')
     return result
   }
@@ -446,6 +473,31 @@ function issuingCase(db:PGlite){
     open:()=>bindIssuedCustomerReorder(()=>state.connected.db,deal,transact),
     receipt:()=>readCustomerReorderReceipt(()=>state.connected.db,deal,transact)}
 }
+
+test('顧客専用の入口だけを公開。保存前の欠測・仮保存中の接続切替は下書きと受付を両方取り消す',async()=>{
+  const bindings=await import('../src/lib/commerce/customer-reorder')
+  assert.equal(Object.hasOwn(bindings,'bindCustomerReorder'),false)
+  for(const field of ['issueWithDraft','readIssued','save'] as const){
+    const missing=customer()
+    missing.state.configure=tx=>{Reflect.deleteProperty(tx,field)}
+    assert.equal((await missing.open().inspect()).state,'blocked')
+    assert.deepEqual(await missing.receipt(),{state:'held'})
+    assert.deepEqual([missing.state.saves,missing.state.receiptReads],[0,0])
+    const d=customer(),port=d.open()
+    const {intent,confirmation,pending}=await prepare(port)
+    d.state.configure=tx=>{
+      d.state.afterSave=()=>{
+        if(field==='issueWithDraft')Reflect.deleteProperty(tx,field)
+        if(field==='readIssued')tx.readIssued=tx.readIssued.bind(tx)
+        if(field==='save')tx.save=tx.save.bind(tx)
+      }
+    }
+    assert.equal((await port.accept(intent,confirmation)).state,'blocked')
+    assert.deepEqual([d.state.saves,d.state.issued,d.rows.length],[1,0,0])
+    assert.equal(await port.status(pending.requestId),null)
+    assert.deepEqual(await d.receipt(),{state:'held'})
+  }
+})
 
 test('受付の同時保存が必須の接続。設定欠落や本人確認を待つ間の取消・読取不能で下書きを残さない',async t=>{
   for(const fault of ['disabled','missing','cancelled','unavailable'] as const)await t.test(fault,async()=>{
@@ -622,7 +674,7 @@ test('本人の再注文で指定の入数・工場回答・発注・現行の�
     assert.doesNotMatch(JSON.stringify(snapshot),/factory_response|carton_w_cm|gross_weight_kg|pcs_per_carton/)
     const receipt=await port.accept(intent,confirmation)
     assert.equal(receipt.state,'review')
-    d.linkIssued(issued)
+    d.committedReceipt(issued)
     const before=structuredClone([intent,d.rows,d.records])
     Reflect.deleteProperty(line,'pcs_per_carton')
     assert.equal(await port.status(pending.requestId),null)
@@ -637,7 +689,7 @@ test('本人の再注文で指定の入数・工場回答・発注・現行の�
 })
 
 test('本人・法人を顧客の検収から導出し、承認した100個と工場発注の20個入を再注文。応答消失後は再ログインして照会だけ',async()=>{
-  const {x,open,state,records,basis,signed,shop,rows,target,linkIssued}=customer()
+  const {x,open,state,records,basis,signed,shop,rows,target,committedReceipt}=customer()
   const prior=structuredClone([x,records,basis,signed,shop])
   const port=open()
   const {snapshot,intent,confirmation,pending,issued}=await prepare(port)
@@ -648,7 +700,7 @@ test('本人・法人を顧客の検収から導出し、承認した100個と�
   const cart=structuredClone(intent)
   state.loseReply=true
   await assert.rejects(port.accept(intent,confirmation),/再送せず/)
-  linkIssued(issued)
+  committedReceipt(issued)
   assert.equal((await port.accept(intent,confirmation)).state,'blocked')
   const receipt={state:'review',requestId:pending.requestId,dealId:target,fingerprint:pending.fingerprint}
   assert.deepEqual(await port.status(pending.requestId),receipt)
@@ -707,12 +759,12 @@ test('未認証、別法人、検収待ち、別案件は担当側を呼ばな�
 })
 
 test('同じ番号・金額で双方の合意版が変わっても、旧画面と旧受付を新しい版に使えない',async()=>{
-  const {open,state,x,records,rows,linkIssued}=customer()
+  const {open,state,x,records,rows,committedReceipt}=customer()
   const port=open(),other=open()
   const {snapshot,intent,confirmation,pending,issued}=await prepare(port)
   assert.equal((await other.inspect()).state,'ready')
   assert.equal((await port.accept(intent,confirmation)).state,'review')
-  linkIssued(issued)
+  committedReceipt(issued)
   const saved=structuredClone(rows)
   for(const p of x.packets)p.snapshot.revision=id(99)
   records.agreement.snapshot.revision=records.offer.snapshot.revision=records.purchase.snapshot.agreement_revision=id(99)
@@ -727,10 +779,10 @@ test('同じ番号・金額で双方の合意版が変わっても、旧画面�
 })
 
 test('同じ法人・検収・承認書類を閲覧できる別の顧客本人に受付を渡さない',async()=>{
-  const {open,state,rows,linkIssued}=customer()
+  const {open,state,rows,committedReceipt}=customer()
   const port=open(),{intent,confirmation,pending,issued}=await prepare(port)
   assert.equal((await port.accept(intent,confirmation)).state,'review')
-  linkIssued(issued)
+  committedReceipt(issued)
   const before=structuredClone(rows)
   const other=example()
   other.login=other.account.payload.id=other.account.payload.profileId=id(99)
@@ -803,7 +855,7 @@ async function lostSession(){
   const prior=structuredClone([d.x,d.records,d.signed,d.basis,d.shop,intent])
   d.state.loseReply=true
   await assert.rejects(port.accept(intent,confirmation),/再送せず/)
-  const link=d.linkIssued(issued)
+  const link=d.committedReceipt(issued)
   d.state.connected=local(d.x)
   d.state.receiptReads=0
   const queries:unknown[]=[]
@@ -822,6 +874,9 @@ test('担当側の受付と取消を別端末・再認証・元の番号照会�
       d.state.flags={isolatedDraftRecovery:true}
     },
     '発行元の読取なし':d=>d.state.readIssued=undefined,
+    '同時保存の指定なし':d=>d.state.configure=tx=>{Reflect.deleteProperty(tx,'issueWithDraft')},
+    '保存処理なし':d=>d.state.configure=tx=>{Reflect.deleteProperty(tx,'save')},
+    '担当側の原本なし':d=>d.state.configure=tx=>{Reflect.deleteProperty(tx,'records')},
     '受付なし':d=>d.state.readIssued=async()=>({count:0,rows:[]}),
     '同じ受付の重複':d=>d.state.readIssued=async()=>({count:2,rows:[d.link,d.link]}),
     '取消と再発行':d=>d.state.readIssued=async()=>({count:2,rows:[{...d.link,status:'cancelled'},d.link]}),
@@ -922,6 +977,8 @@ test('新規受付の返答が届いても発行元を読めない間は再確�
   assert.equal(receipt.state,'review')
   const before=structuredClone([d.records,d.rows,d.x,pending,intent])
   d.state.receiptReads=0
+  const reader=d.state.readIssued
+  d.state.readIssued=undefined
   assert.deepEqual(await d.receipt(),{state:'held'})
   assert.equal(await port.status(pending.requestId),null)
   assert.equal(await fresh.recover(pending),null)
@@ -931,7 +988,8 @@ test('新規受付の返答が届いても発行元を読めない間は再確�
     assert.equal((await reader.accept(intent,confirmation)).state,'blocked')
   }
   assert.equal(d.state.receiptReads,0)
-  d.linkIssued(issued)
+  d.state.readIssued=reader
+  d.committedReceipt(issued)
   assert.deepEqual(await fresh.recover(pending),receipt)
   assert.deepEqual(await port.status(pending.requestId),receipt)
   assert.deepEqual(await d.receipt(),receipt)

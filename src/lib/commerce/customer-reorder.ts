@@ -5,7 +5,7 @@ import { sameBuyer, stableStamp } from './checkout'
 import { confirmedReorderLine, type ReorderRecords } from './confirmed-line'
 import { beginDelivery } from './delivered-source'
 import type { DraftReceipt } from './draft'
-import { HistoryChanged, recoverCaseHistory, type HistoryTransaction, type HistoryTransact } from './history'
+import { HistoryChanged, recoverCaseHistory, type HistoryTransaction, type HistoryTransact, type IssuedReceipt } from './history'
 import { bindReorder, type ReorderPort } from './reorder'
 
 type Database=Parameters<typeof beginDelivery>[0]
@@ -22,8 +22,12 @@ type Originals=ReorderRecords & {
     carton_width_cm:number;carton_depth_cm:number;carton_height_cm:number;gross_weight_kg:number
   }}
 }
-type CustomerTransaction=Omit<HistoryTransaction,'workspace'|'agreement'|'deliveryEdition'|'confirmDelivery'> & {
+type CustomerTransaction=Omit<HistoryTransaction,
+  'workspace'|'agreement'|'deliveryEdition'|'confirmDelivery'|'issueWithDraft'|'readIssued'|'save'> & {
   readonly isolatedDraftRecovery?:never
+  readonly issueWithDraft:true
+  readIssued:NonNullable<HistoryTransaction['readIssued']>
+  save(draft:Parameters<HistoryTransaction['save']>[0],issued:IssuedReceipt):Promise<void>
   source:'synthetic'
   records:Originals
 }
@@ -61,8 +65,12 @@ function checkedCarton({variant,quote,purchase}:Originals){
 function match(tx:CustomerTransaction,visible:Delivery,sourceId:string){
   const {records,source}=tx
   const {owner,line,orderId}=visible
-  // Also reject an untyped adapter trying to enable the fixture-only path.
-  requireMatch(source==='synthetic' && records && tx.isolatedDraftRecovery===undefined)
+  // Every operation, including receipt-only lookup, requires the same paired
+  // writer and issuer. The draft-only exercise is never a customer adapter.
+  const {readIssued,save}=tx
+  const paired=()=>tx.issueWithDraft===true && tx.isolatedDraftRecovery===undefined &&
+    typeof readIssued==='function' && tx.readIssued===readIssued && typeof save==='function' && tx.save===save
+  requireMatch(source==='synthetic' && records && paired())
   const {agreement,offer,variant}=records
   const ref={clientId:owner.clientId,dealId:sourceId,agreementId:line.agreement,
     seq:agreement.seq,offerId:offer.id,round:offer.round}
@@ -80,7 +88,15 @@ function match(tx:CustomerTransaction,visible:Delivery,sourceId:string){
   const {offeredUntil,agreementUntil}=signed
   const deliveryEdition=stableStamp([visible.edition,offeredUntil,agreementUntil])
   const txHistory:HistoryTransaction={
-    ...tx,isolatedDraftRecovery:undefined,deliveryEdition,workspace:async()=>visible.workspace,
+    ...tx,isolatedDraftRecovery:undefined,issueWithDraft:tx.issueWithDraft,deliveryEdition,workspace:async()=>visible.workspace,
+    readIssued:async(...args)=>{
+      requireMatch(paired())
+      return readIssued.call(tx,...args)
+    },
+    save:async(draft,issued)=>{
+      requireMatch(paired() && issued)
+      return save.call(tx,draft,issued)
+    },
     agreement:async(scope,key)=>scope.role==='client' && sameBuyer(scope,owner) && key.clientId===ref.clientId &&
       key.dealId===sourceId && key.agreementId===line.agreement && key.seq===ref.seq?order:null,
     basis:async(scope,id)=>{
@@ -105,7 +121,7 @@ function match(tx:CustomerTransaction,visible:Delivery,sourceId:string){
       return prior
     },
   }
-  return {txHistory,offeredUntil:Date.parse(offeredUntil),agreementUntil:Date.parse(agreementUntil),
+  return {txHistory,paired,offeredUntil:Date.parse(offeredUntil),agreementUntil:Date.parse(agreementUntil),
     originals:stableStamp([signed,variant.specification,carton])}
 }
 
@@ -139,7 +155,7 @@ function assignedSession(client:()=>Database,sourceId:string,transact:CustomerRe
       const result=await run(txHistory)
       try{
         if(!confirmed)await visible.confirm(client)
-        requireMatch(match(tx,visible,sourceId).originals===linked.originals)
+        requireMatch(linked.paired() && match(tx,visible,sourceId).originals===linked.originals)
         const now=tx.factoryNow?.()
         requireMatch(now!==undefined && Number.isSafeInteger(now) && now>=before && now<agreementUntil &&
           (before>=offeredUntil || now<offeredUntil))
@@ -155,6 +171,7 @@ function assignedSession(client:()=>Database,sourceId:string,transact:CustomerRe
 export async function readCustomerReorderReceipt(client:()=>Database,sourceId:string,transact:CustomerReorderTransact)
   :Promise<DraftReceipt|{state:'held'}>{
   const held={state:'held'} as const
+  if(typeof window!=='undefined')return held
   try{
     const first=await beginDelivery(client(),sourceId)
     const guarded=assignedSession(client,sourceId,transact,first)
@@ -162,21 +179,13 @@ export async function readCustomerReorderReceipt(client:()=>Database,sourceId:st
   }catch{return held}
 }
 
-// Server entry for paired issuance. Check every transaction, including a new
-// inspection. Never enable the feature on behalf of an unconfigured adapter.
+// Server-only candidate for synthetic signed-in journeys. No ordinary route
+// until #9 owns the inspection, issuance and cancellation contract.
 export function bindIssuedCustomerReorder(client:()=>Database,sourceId:string,transact:CustomerReorderTransact):ReorderPort {
-  return bindCustomerReorder(client,sourceId,(owner,id,run)=>transact(owner,id,tx=>{
-    requireMatch(tx.issueWithDraft===true && typeof tx.readIssued==='function' && typeof tx.save==='function')
-    return run(tx)
-  }))
-}
-
-// Keep the older isolated draft-only exercises on this binding. The only
-// browser inputs are those of the existing ReorderPort.
-export function bindCustomerReorder(client:()=>Database,sourceId:string,transact:CustomerReorderTransact):ReorderPort {
   let port:ReorderPort|undefined
   let loading=false,lookupOnly=false
   async function open(){
+    if(typeof window!=='undefined')return null
     if(port)return port
     if(loading)return null
     loading=true
