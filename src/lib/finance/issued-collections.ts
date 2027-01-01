@@ -4,6 +4,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { todayInJapan } from '../process/stages'
 import { bindInvoiceClock, openBusinessDay, type BusinessClock, type InvoiceClockSession } from './business-date'
 import { readTodaysCaseCollections, type CaseCollectionSource, type CollectionEvidence } from './case-collections'
+import { readCaseAccounting } from './case-accounting'
 import { bindCaseCashReview, type CaseFundingResolver, type FundingSelection } from './customer-receipts'
 import type { BankMatch } from './collections'
 import { cashJournalDigest, type CashPosting, type InvoiceCredits } from './cash-position'
@@ -54,6 +55,10 @@ export interface CollectionBankRecords {
 // Neither reader receives a provider event, a proposed amount or the other
 // reader's response. A review of a payout alone cannot supply a bank credit.
 export function bindCollectionBank(records:CollectionBankRecords|null):CollectionOwners['bank']{
+  return bankReader(records,'credit')
+}
+
+function bankReader(records:CollectionBankRecords|null,mode:'credit'|'history'):CollectionOwners['bank']{
   return {async statements(selection,day){
     if(typeof window!=='undefined'||!records||!isoDay(day))return null
     try{
@@ -86,6 +91,13 @@ export function bindCollectionBank(records:CollectionBankRecords|null):Collectio
           book.source.originalId===match.reportId&&book.source.partyId===key.clientId,issue)
       }
       const bankStamp=stableSnapshot(statement),ledgerStamp=stableSnapshot(ledger)
+      const current=()=>active()&&!statement.invalidated.aborted&&!ledger.invalidated.aborted&&
+        stableSnapshot(statement)===bankStamp&&stableSnapshot(ledger)===ledgerStamp
+      // Only readCaseAccounting consumes this branch. It checks the complete
+      // approval chain itself, against the book's current closing boundary.
+      // A cancellation is a historical entry, never a confirmed credit.
+      if(mode==='history')return current()?{key,asOf:day,revision,account,history,current,
+        invalidated:AbortSignal.any([statement.invalidated,ledger.invalidated])}:null
       const review={...key,kind:'customer-receipt' as const,revision}
       const approval=await createJournalApprovals(closing)(review,day)
       check(approval&&reconcilePostings(review,day,account.officeId,account.credits,approval)
@@ -101,9 +113,9 @@ export function bindCollectionBank(records:CollectionBankRecords|null):Collectio
         return {...credit,book:{...book,mapping:head.mapping}}
       })
       const invalidated=AbortSignal.any([statement.invalidated,ledger.invalidated,approval.invalidated])
-      const current=()=>active()&&!invalidated.aborted&&stableSnapshot(statement)===bankStamp&&stableSnapshot(ledger)===ledgerStamp
+      const live=()=>current()&&!invalidated.aborted
       const journalDigest=cashJournalDigest(approval)
-      return current()?{key,asOf:day,revision,account:{...account,credits:receipts,journalDigest},history,invalidated,current}:null
+      return live()?{key,asOf:day,revision,account:{...account,credits:receipts,journalDigest},history,invalidated,current:live}:null
     }catch{return null}
   }}
 }
@@ -113,15 +125,36 @@ export type CurrentCollectionRecords=CollectionBankRecords & Pick<CollectionOwne
 }>
 const japan=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo'})
 
+type InvoiceHistoryRecords=CollectionBankRecords & Pick<CollectionOwners,'provider'>
+function separate({provider,bank,accounting}:InvoiceHistoryRecords){
+  return !!provider&&!!bank&&!!accounting&&!('statements' in bank)&&
+    !Object.is(provider,bank)&&!Object.is(provider,accounting)&&
+    !Object.is(provider.payments,bank.credits)&&!Object.is(provider.payments,accounting.journals)
+}
+
+// Historical inspection uses the same independent records as live collection,
+// but never requires today's invoice clock or consults the funding projection.
+// Keep the unposted view private to the assigned administrator's journal read.
+export function readIssuedCustomerAccounting(staff:SupabaseClient,dealId:string,asOf:string,records:InvoiceHistoryRecords|null){
+  const selection={id:dealId}
+  if(typeof window!=='undefined'||!records||!records.closing||!separate(records))
+    return readCaseAccounting(staff,selection,asOf,null)
+  const {provider,bank,accounting,closing}=records
+  const live=()=>records.provider===provider&&records.bank===bank&&records.accounting===accounting&&
+    records.closing===closing&&separate(records)
+  return readCaseAccounting(staff,selection,asOf,{
+    collections:issued({provider,bank:bankReader(records,'history')},live),
+    approvals:createJournalApprovals(closing),
+  })
+}
+
 // Shared by the case and settlement readers after the same assigned
 // administrator and invoice check. Never accept a second, combined bank
 // projection in place of either of the independent publications.
 export function currentCollectionSource(records:CurrentCollectionRecords|null):CaseCollectionSource{
   return {async read(key,day){
-    if(typeof window!=='undefined'||!records||!isoDay(day)||'statements' in records.bank)return null
+    if(typeof window!=='undefined'||!records||!isoDay(day)||!separate(records))return null
     const {provider,bank,accounting,closing,funding,calendar}=records
-    if(Object.is(provider,bank)||Object.is(provider,accounting)||
-      Object.is(provider.payments,bank.credits)||Object.is(provider.payments,accounting.journals))return null
     if(!calendar)return null
     const pinned=await openBusinessDay(calendar,key,day).catch(()=>null)
     if(!pinned)return null

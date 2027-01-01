@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { SettlementCheck } from '../src/lib/finance/settlement-check'
 import { invoiceDaySql } from '../src/lib/finance/business-date'
 import { bindAssignedInvoiceReview, bindCollectionBank, bindCurrentCaseCollections, currentCollectionSource, issuedCaseCollections,
+  readIssuedCustomerAccounting,
   type CollectionBankRecords, type CollectionOwners, type CurrentCollectionRecords } from '../src/lib/finance/issued-collections'
 import type { ProviderCollectionReader } from '../src/lib/finance/provider-collections'
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -972,6 +973,33 @@ test('C05 | 独立した銀行明細と会計訂正の原本を同じ請求に�
   await hold({bank:{credits:async()=>({...statement,credits:[statement.credits[0],{...statement.credits[1],providerId:'txn-other'}]})}})
   await hold({accounting:{journals:async()=>({...accounting,collectionRevision:11})}})
   await hold({closing:{...closing,corrections:async()=>({...stamp,corrections:[]})}})
+  // A whole cancellation follows the corrected journal. Keep the invoice,
+  // but never offer its cancelled posting to the cash or payment projection.
+  const cancel={...correction,action:'cancel',revision:3,replaces:after.externalId,postedOn:'2027-01-10'} as const
+  const reversed=approve(cancel,'DEMO-ADV-3')
+  const original=account.credits[0]
+  const posted={...original,book:booked(cancel,original.book.entries)}
+  const cancelled:CollectionBankRecords={bank:records.bank,
+    accounting:{journals:async()=>({...accounting,revision:12,account:{...account,credits:[posted,account.credits[1]]}})},
+    closing:{
+      approvals:async()=>({...stamp,statements:[{statementId:'wire-A',bankVersion:4,versions:[before,after,reversed]},
+        {statementId:'wire-B',bankVersion:1,versions:[last]}]}),
+      periods:async()=>({...stamp,closedThrough,atApproval:[before,after,reversed,last].map(({externalId})=>({externalId,closedThrough}))}),
+      corrections:async()=>({...stamp,corrections:[{evidenceId:'amended-date',statementId:'wire-A',bankVersion:4,
+        coverage:'whole',status:'approved',before,after},{evidenceId:'void',statementId:'wire-A',bankVersion:4,
+        coverage:'whole',status:'approved',before:after,after:reversed}]}),
+    }}
+  const history=()=>readIssuedCustomerAccounting(caseConnection(rows).db,dealId,asOf,{...cancelled,provider})
+  rows.profiles[0].role='sales'
+  const prior=queries
+  assert.equal((await history()).journals,null)
+  assert.equal(queries,prior)
+  rows.profiles[0].role='admin'
+  await hold(cancelled)
+  const trace=await history()
+  assert.deepEqual([trace.activeCount,trace.journals?.map(j=>j.state),trace.journals?.[0].currentExternalId],
+    [1,['cancelled','active'],null])
+  assert.equal(trace.journals?.[0].versions.at(-1)?.correctionId,'void')
   await hold({},(table,n)=>{if(table==='summary'&&n===2)bank.abort()})
 })
 
