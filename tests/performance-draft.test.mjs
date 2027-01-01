@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
@@ -386,5 +388,57 @@ for(const edge of ['commit','response','no-receipt']){
   const {rows}=await db.query('select id::text as ticket,status,attempts from bao_jobs.work order by id')
   assert.deepEqual(rows,[edge==='no-receipt'?{ticket:ids[0],status:'queued',attempts:0}:
    {ticket:ids[0],status:'running',attempts:1},{ticket:ids[1],status:'queued',attempts:0}])
+ })
+}
+
+// Exercise a real private parent channel. No PID, service database or
+// simulated stop flag is provided to the supervisor. The grandchild has
+// no queue credentials. Closing the channel must not verify a clean cutover.
+for(const phase of ['before-claim','in-use']){
+ test('旧取得の監督 | 親接続喪失後の開始・再取得を停止 '+phase,async()=>{
+  const entry=new URL('../scripts/perf/jobs/dispatch.mjs',import.meta.url).href
+  const source=`
+   import assert from 'node:assert/strict'
+   import { once } from 'node:events'
+   import { PGlite } from '@electric-sql/pglite'
+   import { dispatchNext,isolatedSupervisor } from ${JSON.stringify(entry)}
+   const db=new PGlite()
+   await db.waitReady
+   const owner=isolatedSupervisor(db)
+   const lost=once(process,'disconnect')
+   try{
+    assert.equal(await owner.start(),true)
+    const handle=owner.readCutover
+    if(${JSON.stringify(phase)}==='in-use'){
+     let cancelled=false
+     const running=owner.use(async signal=>{
+      process.send('ready')
+      await lost
+      cancelled=signal.aborted
+     })
+     await assert.rejects(running,/worker unavailable/)
+     assert.equal(cancelled,true)
+    }else{
+     assert.equal(await owner.stop(),true)
+     assert.equal(handle().legacyStopped,true)
+     process.send('ready')
+     await lost
+    }
+    assert.equal(handle().invalidated.aborted,true)
+    assert.equal(handle().legacyStopped,false)
+    assert.equal(await owner.stop(),false)
+    assert.equal(await isolatedSupervisor(db).start(),false)
+    await assert.rejects(owner.use(async()=>assert.fail('late work')),/worker unavailable/)
+    assert.deepEqual(await dispatchNext(db,handle),{state:'hold',reason:'cutover-unverified'})
+   }finally{await db.close()}
+  `
+  const parent=spawn(process.execPath,['--input-type=module','--eval',source],{
+   env:{},stdio:['ignore','ignore','inherit','ipc'],timeout:15000,cwd:new URL('../',import.meta.url),
+  })
+  const exited=once(parent,'exit')
+  const message=await Promise.race([once(parent,'message'),exited.then(()=>null)])
+  if(parent.connected)parent.disconnect()
+  assert.equal(message?.[0],'ready')
+  assert.deepEqual(await exited,[0,null])
  })
 }

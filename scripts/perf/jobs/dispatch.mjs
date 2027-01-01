@@ -12,13 +12,28 @@ const owners=new WeakMap()
 /** @param {string} reason */
 const hold=reason=>({state:'hold',reason})
 
+// A directly started exercise owns its in-memory queue. A supervised
+// exercise can use only its original Node IPC channel. Losing it is final,
+// even if the process is still draining callbacks or a transaction.
+const upstream=process.channel
+const supervised=typeof process.connected==='boolean'||typeof process.send==='function'
+const retired=new AbortController()
+const authorized=()=>!supervised||(!retired.signal.aborted&&!!upstream&&process.connected===true&&process.channel===upstream)
+if(supervised){
+ if(authorized())process.once('disconnect',()=>retired.abort())
+ else retired.abort()
+}
+
 // No inherited settings, credentials, sockets or queue connection. The only
 // operation on this private channel is a receipt from this exact child.
 const legacy=`
- process.on('message',op=>{
+ function reply(op){
+  if(!process.connected)return
   if(op==='receipt')process.send(process.pid)
   if(op==='stop')process.disconnect()
- })
+ }
+ process.on('message',reply)
+ process.once('disconnect',()=>process.off('message',reply))
 `
 
 /** @param {PGlite} db */
@@ -32,11 +47,12 @@ function supervise(db){
  let receipt=null
 
  function issue(){
-  const version=revision,invalidated=controller.signal
-  return ()=>Object.freeze({legacyStopped:stopped&&!child,legacyInUse:Number(inUse),revision:version,invalidated})
+  const version=revision,invalidated=AbortSignal.any([controller.signal,retired.signal])
+  return ()=>Object.freeze({legacyStopped:authorized()&&stopped&&!child,legacyInUse:Number(inUse),revision:version,invalidated})
  }
  let readCutover=issue()
  async function start(){
+  if(!authorized())return false
   // No launch is possible between the last read and COMMIT. A conflicting
   // request invalidates the read and is never queued for automatic restart.
   if(pinned){controller.abort();return false}
@@ -50,32 +66,52 @@ function supervise(db){
   revision++
   readCutover=issue()
   worker.on('error',()=>issued.abort())
-  exited=new Promise(resolve=>worker.once('close',(code,signal)=>{
-   stopped=stopping&&code===0&&signal===null&&!issued.signal.aborted
-   child=null
-   if(!stopped)issued.abort()
-   resolve(stopped)
-  }))
+  exited=new Promise(resolve=>{
+   // A locally disconnected IPC pipe can emit exit without close. In
+   // that case wait for process exit but never certify a clean stop.
+   function disconnect(){
+    if(worker.connected){
+     worker.once('exit',()=>finish(false))
+     worker.disconnect()
+    }
+   }
+   /** @param {boolean} clean */
+   function finish(clean){
+    if(child!==worker)return
+    retired.signal.removeEventListener('abort',disconnect)
+    stopped=authorized()&&stopping&&clean&&!issued.signal.aborted
+    child=null
+    if(!stopped)issued.abort()
+    resolve(stopped)
+   }
+   worker.once('close',(code,signal)=>finish(code===0&&signal===null))
+   if(supervised)retired.signal.addEventListener('abort',disconnect,{once:true})
+  })
   old.abort()
   await once(worker,'spawn')
-  return true
+  return authorized()&&worker.connected
  }
  async function stop(){
-  if(!child)return stopped
+  if(!child)return authorized()&&stopped
   if(!stopping&&child.connected){stopping=true;child.send('stop')}
   return exited
  }
  // An in-flight handoff remains in use even after the child's clean exit.
- /** @param {()=>Promise<void>} consume */
+ // Losing the parent also cancels the running callback. A callback must
+ // observe this signal before starting any further work after an await.
+ /** @param {(signal:AbortSignal)=>Promise<void>} consume */
  async function use(consume){
-  if(!child?.connected||stopping||inUse||controller.signal.aborted)throw Error('worker unavailable')
+  const worker=child,{invalidated}=readCutover()
+  if(!authorized()||!worker?.connected||stopping||inUse||invalidated.aborted)throw Error('worker unavailable')
   inUse=true
   try{
-   const pid=child.pid,reply=once(child,'message')
-   child.send('receipt')
+   const pid=worker.pid,reply=once(worker,'message')
+   worker.send('receipt')
    const answer=await Promise.race([reply,exited.then(()=>null)])
    if(!pid||answer?.[0]!==pid)throw Error('missing worker receipt')
-   await consume()
+   if(!authorized()||!worker.connected||stopping||invalidated.aborted)throw Error('worker unavailable')
+   await consume(invalidated)
+   if(!authorized()||invalidated.aborted)throw Error('worker unavailable')
   }catch(error){controller.abort();throw error}
   finally{inUse=false}
  }
