@@ -30,7 +30,7 @@ if((process.argv.length!==2 && !film && !business) || process.env.BAO_TEST_STACK
   git('hash-object',flow)!=='5268fb4d5a8a478cba828f70a8860e075037c0b4' ||
   (business?screens.some(([path,hash])=>git('hash-object',path)!==hash):
     git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be') ||
-  [file,'.next','.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
+  [file,'.next',...(business?['finance.png','quality.png','purchases.png','account.png','shipment.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Expected the pinned isolated integration workspace')
 for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),'src/lib/commerce/delivered-source.ts','src/lib/product/packing-check.ts',
   'src/lib/product/customer-proof.ts','src/lib/finance/customer-receipts.ts','tests/hq-pair-agreement.mjs','tests/hq-pair-shipment.mjs']){
@@ -72,7 +72,8 @@ const example=media+'\n'+original+'\n'+`
     await expect(facts.getByRole('link',{name:'相談記録を確認'})).toHaveAttribute('href','/leads/'+leadId)
     await expect(facts).toContainText('法人番号を確認する')
     await expect(facts).not.toContainText('引き継ぎ状況を確認できません')
-    await facts.screenshot({path:testInfo.outputPath('account.png')})
+    await expect(facts).toContainText('受注経路の登録')
+    await facts.screenshot({path:${JSON.stringify(join(root,'account.png'))}})
     console.log('PASS HQ sales / signed-in salesperson opened the linked case and the next account check.')
   }
   const {orders,subtotalJpy,taxJpy,totalJpy}=await preparePair({staff,client,external,supplier,company,dealId,cup,issuer,date,uuid})
@@ -231,11 +232,14 @@ ${lines(592,597)}
 ${lines(604,608)}
   for(const index of [0,1])await proof(index,'started')
   console.log('PASS HQ pair production / two independent proofs, factory and buyer decisions, two starts, one case.')
+  const {readCaseShipment}=await import('../../src/lib/product/shipment')
   let pending=0
   const afterFirst=async()=>{
     expect(await history()).toEqual(held)
     expect(await totals()).toEqual(held)
     expect(await readDeliveredSource(client,dealId)).toEqual(held)
+    const partial=await readCaseShipment(staff,{id:dealId})
+    expect(partial).toMatchObject({state:'read',schedule:{partial:true,acceptedOn:null}})
     pending++
   }
   const {planIds,documents}=await deliverPair({admin,staff,client,factory,page,company,dealId,orders,media,uuid,date,afterFirst})
@@ -244,6 +248,15 @@ ${lines(604,608)}
   expect(await readDeliveredSource(client,dealId)).toEqual(held)
   expect(await readCustomerDocumentTotals(foreign,dealId)).toEqual(held)
   expect(await readCustomerDocumentHistory(foreign,dealId)).toEqual(held)
+  const received=await readCaseShipment(staff,{id:dealId})
+  expect(received).toMatchObject({state:'read',schedule:{partial:false}})
+  if(received.state!=='read')throw Error('Delivery handoff did not match')
+  const completed=received.orders.flatMap(o=>o.plans.map(p=>p.acceptedOn))
+  expect(completed).toHaveLength(2)
+  expect(completed.every(Boolean)).toBe(true)
+  expect(received.schedule.acceptedOn).toBe(completed.sort().at(-1))
+  expect((await readCaseShipment(client,{id:dealId})).state).toBe('held')
+  console.log('PASS HQ shipping / last acceptance after the second delivery, never after the first.')
   const lines=[350,400].map(capacity=>({
     name:'紙カップ / '+capacity+'ml入り / 紙 / 1色',variant:'標準',quantity:100,unit:'個',
   }))
@@ -264,7 +277,12 @@ ${lines(604,608)}
     await inspection.locator('summary').click()
     await expect(inspection).toContainText('検品承認 100個')
     await expect(inspection).toContainText('ロット登録 100個')
-    await inspection.screenshot({path:testInfo.outputPath('quality.png')})
+    await inspection.screenshot({path:${JSON.stringify(join(root,'quality.png'))}})
+    const leg=page.locator('details').filter({has:page.getByText('配送と検収を確認',{exact:true})})
+    await leg.locator('summary').click()
+    await expect(leg).toContainText('検収済み 100個')
+    await expect(leg).toContainText('全便の検収日')
+    await leg.screenshot({path:${JSON.stringify(join(root,'shipment.png'))}})
     const {readPurchaseQuality}=await import('../../src/lib/product/quality')
     const selected={id:dealId,order:orders[0].orderId}
     expect(await readPurchaseQuality(staff,selected)).toMatchObject({
@@ -284,7 +302,7 @@ ${lines(604,608)}
     await expect(previous).toContainText('400ml入り')
     await expect(previous).toContainText('5,573円')
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1)).toBe(true)
-    await previous.screenshot({path:testInfo.outputPath('purchases.png')})
+    await previous.screenshot({path:${JSON.stringify(join(root,'purchases.png'))}})
     console.log('PASS HQ portal / two inspected lines and tax-inclusive sum in mobile purchase history.')
   }
   verifyRender()
@@ -313,7 +331,51 @@ function filmExample(){
   console.log('PASS HQ film / selected 300 kg, width 350 mm, pitch 200 mm. Other product, buyer and factory held.')
 `)
 }
-const generated=[[file,film?filmExample():example]]
+// A second case belongs to a separate, newly created synthetic administrator.
+// No role change is ever made to a sales user or to an existing account.
+function adminCase(){
+  const start=original.indexOf("test('合成紙カップ2規格")
+  if(start<0||original.split("actor('staff','sales')").length!==2)throw Error('Expected the isolated customer fixture')
+  const setup=original.slice(start).replace('合成紙カップ2規格の個別校正と両便検収','担当管理者が既存請求と仕入受付を照会')
+    .replace("actor('staff','sales')","actor('staff','admin')")
+  return setup+'\n'+`
+  const {preparePair}=await import('../hq-pair-agreement.mjs')
+  const {readCaseCollections}=await import('../../src/lib/finance/case-collections')
+  const {readPurchaseSettlement}=await import('../../src/lib/finance/purchase-settlement')
+  const {readCaseFinance}=await import('../../src/lib/finance/customer-receipts')
+  const {orders,totalJpy}=await preparePair({staff,client,external,supplier,company,dealId,cup,issuer,date,uuid,finance:true})
+  expect(totalJpy).toBe(5573)
+  const invoice=await readCaseCollections(staff,dealId,date(),null)
+  expect(invoice).toMatchObject({state:'held',invoice:{totalJpy,upfrontJpy:5573,balanceJpy:0,
+    netJpy:5573,pendingReports:0},payment:null})
+  expect((await readCaseCollections(client,dealId,date(),null)).invoice).toBeNull()
+  await view(detail+'/settlement')
+  const panel=page.locator('details').filter({has:page.getByText('前払・残額と入出金を照合',{exact:true})})
+  await panel.locator('summary').click()
+  await expect(panel).toContainText('合意時の前払額 5,573円')
+  await expect(panel).toContainText('差引入金記録 5,573円')
+  await expect(panel).toContainText('銀行明細と仕訳は未確認です')
+  await panel.screenshot({path:${JSON.stringify(join(root,'finance.png'))}})
+  console.log('PASS HQ admin / invoice and recorded receipts 5573. No bank posting inferred.')
+  for(const {orderId} of orders){
+${factory}
+  ${lines(473)}
+  }
+  const finance=await readCaseFinance(staff,dealId,date(),null)
+  expect(finance.receipts).toMatchObject({state:'read',canPay:false,customer:{netJpy:5573},supplier:{orders:2}})
+  expect(finance.review?.schedule).toHaveLength(2)
+  const picked={id:dealId,order:orders[0].orderId}
+  const settlement=await readPurchaseSettlement(staff,picked,date(),null)
+  expect(settlement).toMatchObject({state:'held',review:null,canPay:false,canRetry:false,canPost:false,
+    purchase:{agreedUsd:'10.0000',reportedUsd:'10.0000',receivedUsd:'10.0000'}})
+  expect((await readPurchaseSettlement(client,picked,date(),null)).purchase).toBeNull()
+  verifyRender()
+  console.log('PASS HQ supplier / assigned admin read a single payable. No transfer, retry or posting authority.')
+})
+`
+}
+
+const generated=[[file,film?filmExample():business?example+'\n'+adminCase():example]]
 for(const [path,content] of generated)transformSync(content,{sourcefile:path,loader:'ts',logLevel:'silent'})
 const created=[]
 try{

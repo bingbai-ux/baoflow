@@ -13,7 +13,7 @@ async function read(request,stage){
   return response.data
 }
 
-async function checkFixture(staff,client,external,company,dealId,supplier){
+async function checkFixture(staff,client,external,company,dealId,supplier,finance){
   const {url:local}=checkedTarget(process.env)
   check(local==='http://127.0.0.1:56081' && process.env.BAO_TEST_BUILT==='1' &&
     process.env.BAO_TEST_REVIEW==='fixture' && process.env.BAO_TEST_STACK==='isolated' &&
@@ -31,7 +31,8 @@ async function checkFixture(staff,client,external,company,dealId,supplier){
     check(profile.role===role && profile.client_id===(role==='client'?company:null),'fixture membership')
     return user.id
   }
-  const seller=await actor(staff,'sales')
+  check(typeof finance==='boolean','explicit operator role')
+  const seller=await actor(staff,finance?'admin':'sales')
   check(await actor(client,'client')!==seller,'distinct participants')
   const d=await read(staff.from('deals').select('client_id,sales_user_id,archived_at').eq('id',dealId).single(),'case')
   check(d.client_id===company && d.sales_user_id===seller && d.archived_at===null,'assigned current case')
@@ -47,8 +48,8 @@ async function checkFixture(staff,client,external,company,dealId,supplier){
   }
 }
 
-export async function preparePair({staff,client,external,supplier,company,dealId,cup,issuer,date,uuid}){
-  await checkFixture(staff,client,external,company,dealId,supplier)
+export async function preparePair({staff,client,external,supplier,company,dealId,cup,issuer,date,uuid,finance:assignedAdmin=false}){
+  await checkFixture(staff,client,external,company,dealId,supplier,assignedAdmin)
   check(cup?.specification?.template==='cup' && cup.specification.drawing===null && cup.category_l1==='紙カップ' &&
     !cup.product_id && !cup.variant_id && cup.food_inspection_required===true && cup.sample_required===false &&
     issuer?.name==='試験用発行元' && issuer.email==='sales@example.test' && issuer.registration_number==='T0000000000000',
