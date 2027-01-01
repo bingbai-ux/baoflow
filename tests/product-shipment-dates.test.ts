@@ -1,0 +1,95 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { segments, type DeliveryPlan } from '../src/lib/fulfillment/model'
+import type { HandoffSummary } from '../src/lib/handoffs/types'
+import { readCaseShipment, type ReadShipmentDates } from '../src/lib/product/shipment'
+
+const uid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
+test('担当発注の工場回答・合意版・ロットと直送便で再試算。変更提案、合意、配達、検収を区別',async t=>{
+  const today='2027-01-07'
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T01:00:00Z')})
+  const id=uid(1),order=uid(2),client=uid(3),actor=uid(4),factory=uid(5),spec=uid(6),variant=uid(7)
+  const agreement=uid(8),quote=uid(9),price=uid(10),termsId=uid(11),lot=uid(12),submission=uid(13)
+  const flight:DeliveryPlan={id:uid(14),clearance_id:uid(15),revision:2,lot_id:lot,pickup_on:'2027-01-08',
+    method:'air',shipping_ref:'test',cartons:1,quantity:100,accepted:0,dispatch_ready:true,
+    legs:segments.map((segment,i)=>({id:uid(20+i),segment,actor:'test',due_on:'2027-01-13',
+      expires_at:'2027-02-01T00:00:00Z',live:true,revoked:false})),
+    food:{inspection_required:false,filing_required:false,manufacturer:'test',certificate:'test',material_scope:'test'},
+    reports:[],actions:[],open:[],inspections:[]}
+  const calendar:HandoffSummary={desiredOn:null,agreedOn:'2027-01-13',originalOn:'2027-01-13',proposedOn:null,
+    firstForecastOn:'2027-01-13',etaOn:'2027-01-13',etaFrom:null,actualOn:null,updatedAt:today+'T00:00:00Z',
+    nextUpdateAt:null,planCount:1,receivedCount:0,partial:false,risk:false,openCount:0,next:null}
+  const po={id:order,deal_id:id,factory_id:factory,status:'ordered',source_quote_id:quote,agreement,quantity:100,
+    revision:spec,units:100,unit:'個',variant,productionDays:3}
+  const tables:Record<string,object[]>={
+    profiles:[{id:actor,role:'sales'}],deals:[{id,client_id:client,sales_user_id:actor,archived_at:null,simple_status:'in_production'}],
+    factory_purchase_orders:[po],inbound_shipments:[],
+    shipment_plans:[{id:flight.id,order_id:order,deal_id:id,client_id:client,factory_id:factory,quantity:100,unit:'個',method:'air'}],
+    order_agreements:[{id:uid(16),deal_id:id,seq:2,status:'agreed',revision:agreement,
+      lines:[{quote_id:quote,quantity:100,quantity_unit:'個',price_revision:price}]}],
+    deal_quotes:[{id:quote,deal_id:id,status:'approved',factory_id:factory,variant_id:variant,spec_revision:spec,quantity:100,
+      price_revision:price,invitation:uid(17),days:3,quantity_unit:'個',unit:'個',units:100,variant,spec}],
+    factory_terms_agreements:[{order_id:order,terms_id:termsId}],
+    factory_production_starts:[{order_id:order,terms_id:termsId,started_on:'2027-01-01',expected_completion_on:'2027-01-05'}],
+    factory_final_terms:[{id:termsId,order_id:order,version:2,lead_days:4}],
+    fulfillment_lots:[{id:lot,deal_id:id,order_id:order,quantity:100,unit:'個',submission_id:submission,
+      completion:{id:submission,version:1,order_id:order,completed_on:'2027-01-05',
+        review:{submission_id:submission,order_id:order,decision:'approved',created_at:'2027-01-06T01:00:00Z'}}}],
+  }
+  const db={auth:{getUser:async()=>({data:{user:{id:actor}}})},
+    from(table:string){
+      const data=structuredClone(tables[table])
+      return {select(){return this},eq(){return this},order(){return this},data,count:data.length,error:null}
+    },
+    async rpc(name:string){
+      if(name==='phase1_handoff_summaries')return {data:{[id]:structuredClone(calendar)}}
+      if(name==='phase1_freight')return {error:true}
+      assert.equal(name,'fulfillment_context_v1')
+      return {data:{actor:'staff',order:{id:order,deal_id:id,deal_status:'in_production',spec_revision:spec,unit:'個',
+        quantity:100,reserved:100,qc_current:true,lots:[{id:lot,quantity:100,remaining:0}],plans:[structuredClone(flight)]}}}
+    }} as unknown as SupabaseClient
+  let arrives='2027-01-11',version=1
+  const dates:ReadShipmentDates=async({key})=>({key,version,status:'approved',
+    trips:[{planId:flight.id,calendar:{verifiedOn:today,departures:[{cutoff:'2027-01-08',leaves:'2027-01-09',arrives}],
+      food:'not_required',filing:'not_required',precheck:'',filed:'',inspection:'',papers:'2027-01-08',
+      factoryDays:'',factoryClosures:[],closures:[],clearance:'1',domestic:'1'}}]})
+  const read=(source:ReadShipmentDates|null=dates)=>readCaseShipment(db,{id,order},null,source)
+  const current=async()=>{
+    const result=await read()
+    assert.ok(result.state==='read' && result.dates)
+    assert.equal(result.changeAgreement,false)
+    return result.dates
+  }
+  const first=await current()
+  assert.deepEqual([first.quotedDays,first.agreedDays,first.expectedCompletionOn,first.lots[0].qualityOn,
+    first.plans[0].japanExpectedOn,first.finalBy],[3,4,'2027-01-05','2027-01-06','2027-01-11','2027-01-13'])
+  arrives='2027-01-15';version++
+  calendar.proposedOn='2027-01-19'
+  const later=await current()
+  assert.deepEqual([later.finalBy,later.agreedOn,later.differenceDays],['2027-01-19','2027-01-13',6])
+  assert.deepEqual([later.lots[0].finalBy,later.lots[0].acceptedOn],['2027-01-19',null])
+  for(const change of ['order','revision']){
+    const altered=await read(async request=>{
+      const row=await dates(request)
+      assert.ok(row)
+      const {key}=row
+      return {...row,key:change==='order'?{...key,purchase:{...key.purchase,orderId:uid(99)}}:
+        {...key,plans:key.plans.map(p=>({...p,revision:p.revision-1}))}}
+    })
+    assert.equal(altered.state,'held')
+  }
+  const missing=await read(null)
+  assert.ok(missing.state==='read'&&missing.dates?.state==='held'&&missing.dates.finalBy===null)
+  calendar.agreedOn=calendar.proposedOn;calendar.proposedOn=null
+  assert.equal((await current()).differenceDays,0)
+  t.mock.timers.setTime(Date.parse('2027-01-20T02:00:00Z'))
+  flight.reports=[{kind:'factory_dispatched',occurred_at:'2027-01-08T01:00:00Z'},
+    {kind:'japan_arrived',occurred_at:'2027-01-15T04:00:00Z'},
+    {kind:'carrier_delivered',occurred_at:'2027-01-19T07:00:00Z'}]
+  const delivered=await current()
+  assert.deepEqual([delivered.plans[0].deliveredOn,delivered.acceptedOn],['2027-01-19',null])
+  flight.inspections=[{received_on:'2027-01-20',accepted:100,defective:0,recheck:false,evidence:'test'}]
+  flight.accepted=100;calendar.receivedCount=1;calendar.actualOn='2027-01-20'
+  assert.equal((await current()).acceptedOn,'2027-01-20')
+})

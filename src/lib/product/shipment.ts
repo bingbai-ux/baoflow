@@ -2,13 +2,14 @@ import { isDeepStrictEqual as same } from 'node:util'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { InboundLine, InboundShipmentRow } from '../actions/inbound'
 import { validFreight, type FreightLine } from '../freight/model'
-import { inspectionTotals, isStaffOrder, planAction, segments, type DeliveryPlan, type Queue } from '../fulfillment/model'
+import { inspectionTotals, isStaffOrder, planAction, segments, type DeliveryPlan, type Queue, type StaffOrder } from '../fulfillment/model'
 import { arrivalMessage } from '../handoffs/domain'
-import { receiptVariance } from '../handoffs/forecast'
+import { receiptVariance, trialDelivery, type ForecastPlan } from '../handoffs/forecast'
 import { loadHandoffSummaries } from '../handoffs/load'
 import { staffFocus } from '../handoffs/signals'
 import type { HandoffSummary } from '../handoffs/types'
 import { artworkId, artworkDigest } from '../process/artwork'
+import { addDays, diffDays } from '../process/delivery'
 import { validQuantity } from '../process/offer-format'
 import { isQuantityUnit } from '../process/package-spec'
 import { readSupply, supplyToday } from '../process/supply-terms'
@@ -100,7 +101,7 @@ function direct(plan:DeliveryPlan){
 
 type Purchase={id:string;deal_id:string;factory_id:string;source_quote_id:string;status:string;quantity:number;
   unit:string;units:number;revision:string;variant:string;supply:unknown
-  agreement:string;perCarton:number;width:number;height:number;depth:number;gross:number}
+  agreement:string;perCarton:number;width:number;height:number;depth:number;gross:number;productionDays:number|null}
 
 // Only #9's reviewed actual record covers a quote's *complete* set of plans.
 // A rate class or a saved estimate is not an invoice, customs proof or surcharge.
@@ -275,16 +276,141 @@ async function reconcileOrder(owner:Owner,po:Purchase,directs:DeliveryPlan[],inc
     rateRevision:frozen?rate.version:null,actualRevision:view.freightRecord?.revision??null,
     routes:rows,chargeableWeight:status(rated),originals:originalsStatus,etaOn,deliveredOn,acceptedOn}
   // Keep the private records only for the second consistency read.
-  return {result,raw,line}
+  return {result,raw,line,purchase}
 }
 
-async function snapshot(db:SupabaseClient,owner:Owner,selected?:string,read?:ReadShipmentOriginals|null){
+type TimetableKey=Readonly<{
+  purchase:OrderLink;agreementId:string;seq:number;priceRevision:string;termsId:string;termsVersion:number
+  updatedAt:string|null;shippingUpdatedAt:string|null;asOf:string
+  plans:readonly {id:string;lotId:string;quantity:number;method:string;pickupOn:string;clearanceId:string;revision:number}[]
+}>
+// Only the current reviewed carrier calendar. Each chosen trip belongs to
+// exactly one plan. Production, QC and agreed dates are read separately.
+export type ReadShipmentDates=(request:Readonly<{actorId:string;key:TimetableKey}>)=>Promise<Readonly<{
+  key:TimetableKey;version:number;status:'approved'|'pending'|'withdrawn'
+  trips:readonly {planId:string;calendar:Omit<ForecastPlan,'production'|'quality'|'target'>}[]
+}>|null>
+
+async function purchaseDates(db:SupabaseClient,owner:Owner,po:Purchase,order:StaffOrder,
+  audit:Awaited<ReturnType<typeof reconcileOrder>>,s:HandoffSummary,read:ReadShipmentDates|null){
+  const asOf=supplyToday()
+  const [signed,answers,agreed,starts,stored]=await Promise.all([
+    rows(db.from('order_agreements').select('id,deal_id,status,seq,revision:snapshot->>revision,lines:snapshot->lines',exact)
+      .eq('deal_id',po.deal_id).eq('status','agreed')),
+    rows(db.from('deal_quotes').select(`id,deal_id,status,variant_id,factory_id,quantity,quantity_unit,spec_revision,price_revision,
+      invitation:factory_response->>invitation_id,days:factory_response->line->production_lead_days,
+      variant:factory_response->line->>variant_id,spec:factory_response->line->>spec_revision,
+      units:factory_response->line->quantity,unit:factory_response->line->>quantity_unit`,exact)
+      .eq('id',po.source_quote_id).eq('deal_id',po.deal_id)),
+    rows(db.from('factory_terms_agreements').select('order_id,terms_id',exact).eq('order_id',po.id)),
+    rows(db.from('factory_production_starts').select('order_id,terms_id,started_on,expected_completion_on',exact)
+      .eq('order_id',po.id)),
+    rows(db.from('fulfillment_lots').select(`id,deal_id,order_id,quantity,unit,submission_id,
+      completion:factory_qc_submissions(id,order_id,version,completed_on,
+        review:factory_qc_reviews(order_id,submission_id,decision,created_at))`,exact)
+      .eq('order_id',po.id).order('id')),
+  ])
+  const [a]=signed,[q]=answers,[approved]=agreed,[start]=starts
+  check(signed.length===1 && a.deal_id===po.deal_id && a.status==='agreed' && id(a.id) && validQuantity(a.seq) &&
+    id(po.agreement) && a.revision===po.agreement && Array.isArray(a.lines) && answers.length===1 &&
+    q.deal_id===po.deal_id && q.id===po.source_quote_id && q.factory_id===po.factory_id &&
+    q.status==='approved' && id(q.invitation) && id(q.price_revision) && q.variant_id===po.variant &&
+    q.variant===po.variant && q.spec_revision===po.revision && q.spec===po.revision && q.quantity===po.quantity &&
+    q.units===po.quantity && q.quantity_unit===po.unit && q.unit===po.unit &&
+    count(q.days) && q.days===po.productionDays)
+  const selected=a.lines.filter(line=>line && typeof line==='object' && !Array.isArray(line) && line.quote_id===q.id)
+  const [line]=selected
+  check(selected.length===1 && line && typeof line==='object' && !Array.isArray(line) &&
+    line.price_revision===q.price_revision && line.quantity===po.quantity && line.quantity_unit===po.unit &&
+    (line.spec_revision===undefined||line.spec_revision===po.revision))
+  check(agreed.length===1 && approved.order_id===po.id && id(approved.terms_id) && starts.length===1 &&
+    start.order_id===po.id && start.terms_id===approved.terms_id && day(start.started_on) && start.started_on<=asOf)
+  const terms=await rows(db.from('factory_final_terms').select('id,order_id,version,lead_days',exact)
+    .eq('id',approved.terms_id).eq('order_id',po.id))
+  const [t]=terms
+  check(terms.length===1 && t.id===approved.terms_id && t.order_id===po.id && validQuantity(t.version) &&
+    validQuantity(t.lead_days) && t.lead_days<=365 && start.expected_completion_on===addDays(start.started_on,t.lead_days))
+  const lots=new Map(order.lots.map(l=>[l.id,l]))
+  check(lots.size===order.lots.length && stored.length===lots.size)
+  const production=stored.map(l=>{
+    // The unique submission FK can be represented as a to-one relationship.
+    const original=lots.get(l.id)
+    const done=Array.isArray(l.completion)?(l.completion.length===1?l.completion[0]:null):l.completion
+    check(done)
+    const qc=Array.isArray(done.review)?(done.review.length===1?done.review[0]:null):done.review
+    check(original && id(l.id) && l.deal_id===po.deal_id && l.order_id===po.id && l.unit===po.unit &&
+      l.quantity===original.quantity && validQuantity(l.quantity) && count(original.remaining) &&
+      original.remaining+order.plans.filter(p=>p.lot_id===l.id).reduce((n,p)=>n+p.quantity,0)===l.quantity &&
+      done.id===l.submission_id && id(done.id) && done.order_id===po.id && validQuantity(done.version) &&
+      day(done.completed_on) && done.completed_on>=start.started_on && qc?.order_id===po.id &&
+      qc.submission_id===done.id && qc.decision==='approved' && instant(qc.created_at))
+    const qualityOn=supplyToday(new Date(qc.created_at))
+    check(done.completed_on<=qualityOn && qualityOn<=asOf)
+    lots.delete(l.id)
+    return {lotId:l.id,quantity:l.quantity,version:done.version,completedOn:done.completed_on,qualityOn}
+  })
+  check(!lots.size && production.reduce((n,l)=>n+l.quantity,0)<=po.quantity)
+  const plans=order.plans.map(p=>{
+    check(id(p.lot_id) && production.some(l=>l.lotId===p.lot_id) && id(p.clearance_id) &&
+      validQuantity(p.revision) && day(p.pickup_on))
+    return {id:p.id,lotId:p.lot_id,quantity:p.quantity,method:p.method,pickupOn:p.pickup_on,
+      clearanceId:p.clearance_id,revision:p.revision}
+  })
+  const key:TimetableKey={purchase:audit.purchase,agreementId:a.id,seq:a.seq,priceRevision:q.price_revision,
+    termsId:t.id,termsVersion:t.version,updatedAt:s.updatedAt,shippingUpdatedAt:s.shippingUpdatedAt??null,asOf,plans}
+  const original=read?structuredClone(await read({actorId:owner.actor,key:structuredClone(key)})):null
+  check(original===null || same(original.key,key) && validQuantity(original.version) && Array.isArray(original.trips) &&
+    new Set(original.trips.map(r=>r.planId)).size===original.trips.length &&
+    original.trips.every(r=>plans.some(p=>p.id===r.planId)))
+  const forecasts=order.plans.map((plan,index)=>{
+    const route=audit.result.routes[index],keyPlan=plans[index]
+    const lot=production.find(l=>l.lotId===keyPlan.lotId)!
+    const dispatched=plan.reports.some(r=>r.kind==='factory_dispatched')
+    const arrived=plan.reports.find(r=>r.kind==='japan_arrived')
+    const actual=arrived?supplyToday(new Date(arrived.occurred_at)):null
+    const trip=original?.status==='approved'?original.trips.find(r=>r.planId===plan.id):null
+    let estimate=null
+    if(trip && !dispatched && !route.deliveredOn && order.qc_current && plan.dispatch_ready){
+      const c=trip.calendar
+      check(c.departures.length===1 && c.departures[0].cutoff>=keyPlan.pickupOn &&
+        typeof plan.food?.inspection_required==='boolean' && typeof plan.food.filing_required==='boolean' &&
+        c.food===(plan.food.inspection_required?'required':'not_required') &&
+        c.filing===(plan.food.filing_required?'required':'not_required'))
+      const trial=trialDelivery({...c,production:lot.completedOn,quality:lot.qualityOn,target:s.agreedOn},asOf,1)
+      if(!('error' in trial))estimate=trial.selected
+    }
+    // Once dispatched, only the current carrier record or actual delivery
+    // can replace the pre-dispatch trial. Never turn delivery into acceptance.
+    return {planId:plan.id,lotId:lot.lotId,quantity:plan.quantity,japanArrivedOn:actual,
+      japanExpectedOn:actual?null:estimate?.arrives??null,deliveryFrom:estimate?.from??null,
+      deliveryBy:dispatched?route.etaOn:estimate?.day??null,deliveredOn:route.deliveredOn,acceptedOn:route.acceptedOn}
+  })
+  // A lot may leave in several consignments. An unallocated remainder or a
+  // warehouse leg cannot inherit the customer's last known direct delivery.
+  function last(rows:typeof forecasts,quantity:number,acceptance=false){
+    if(rows.reduce((n,p)=>n+p.quantity,0)!==quantity)return null
+    const dates=rows.map(p=>acceptance?p.acceptedOn:p.deliveredOn??p.deliveryBy)
+    return dates.every(d=>d!==null)?dates.sort().at(-1)??null:null
+  }
+  const byLot=production.map(l=>{
+    const items=forecasts.filter(p=>p.lotId===l.lotId)
+    return {...l,finalBy:last(items,l.quantity),acceptedOn:last(items,l.quantity,true)}
+  })
+  const finalBy=last(forecasts,po.quantity)
+  const result={state:finalBy?'checked' as const:'held' as const,quotedDays:q.days,agreedDays:t.lead_days,
+    startedOn:start.started_on,expectedCompletionOn:start.expected_completion_on,lots:byLot,plans:forecasts,
+    finalBy,agreedOn:s.agreedOn,proposedOn:s.proposedOn,
+    differenceDays:finalBy && s.agreedOn?diffDays(s.agreedOn,finalBy):null,acceptedOn:audit.result.acceptedOn}
+  return {result,key,original}
+}
+
+async function snapshot(db:SupabaseClient,owner:Owner,selected?:string,read?:ReadShipmentOriginals|null,dates?:ReadShipmentDates|null){
   const {dealId,company}=owner
   const [ordered,manifest,inbound,calendar,charges]=await Promise.all([
     rows(db.from('factory_purchase_orders').select(`
       id,deal_id,factory_id,status,quantity,source_quote_id,unit:snapshot->>quantity_unit,
       units:snapshot->quantity,revision:snapshot->>spec_revision,variant:snapshot->>variant_id,supply:snapshot->supply_terms,
-      agreement:snapshot->>agreement_revision,perCarton:snapshot->pcs_per_carton,width:snapshot->carton_width_cm,
+      agreement:snapshot->>agreement_revision,productionDays:snapshot->production_lead_days,perCarton:snapshot->pcs_per_carton,width:snapshot->carton_width_cm,
       height:snapshot->carton_height_cm,depth:snapshot->carton_depth_cm,gross:snapshot->gross_weight_kg`,exact)
       .eq('deal_id',dealId).eq('status','ordered').order('id')),
     rows(db.from('shipment_plans').select(`
@@ -336,13 +462,14 @@ async function snapshot(db:SupabaseClient,owner:Owner,selected?:string,read?:Rea
       unallocated:po.quantity-order.reserved,split:plans.length+storage.length>1,
       handover,plans,warehouse:storage,freightRecord:freightFor(po,plans,costs)}
     const audit=selected===po.id?await reconcileOrder(owner,po,order.plans,incoming,costs,view,read):null
-    return {view,audit}
+    const timeline=audit && dates!==undefined?await purchaseDates(db,owner,po,order,audit,calendar.rows[dealId],dates):null
+    return {view,audit,timeline}
   }
   const result:Awaited<ReturnType<typeof readOrder>>[]=[]
   for(const po of orders)result.push(await readOrder(po))
   check(!planById.size)
   return {orders:result.map(row=>row.view),summary:calendar.rows[dealId],source:orders,
-    audit:result.find(row=>row.audit)?.audit??null}
+    audit:result.find(row=>row.audit)?.audit??null,timeline:result.find(row=>row.timeline)?.timeline??null}
 }
 
 type Orders=Awaited<ReturnType<typeof snapshot>>['orders']
@@ -377,17 +504,17 @@ function reconcile(orders:Orders,s:HandoffSummary){
 
 /** Server-only, one assigned deal. No charges, dispatch or customer promise are changed. */
 export async function readCaseShipment(db:SupabaseClient,selection:Readonly<{id:string;order?:string}>,
-  read?:ReadShipmentOriginals|null){
+  read?:ReadShipmentOriginals|null,dates?:ReadShipmentDates|null){
   if(typeof window!=='undefined' || !id(selection?.id))return held
   const key=selection.order===undefined?{id:selection.id}:{id:selection.id,order:selection.order}
-  if(!same(key,selection) || (key.order!==undefined && !id(key.order)) || (read && !key.order))return held
+  if(!same(key,selection) || (key.order!==undefined && !id(key.order)) || ((read||dates!==undefined) && !key.order))return held
   try{
     const owner=await assigned(db,key.id)
-    const before=structuredClone(await snapshot(db,owner,key.order,read))
-    if(!same(before,await snapshot(db,owner,key.order,read)) || !same(owner,await assigned(db,key.id)) || !same(selection,key))return held
+    const before=structuredClone(await snapshot(db,owner,key.order,read,dates))
+    if(!same(before,await snapshot(db,owner,key.order,read,dates)) || !same(owner,await assigned(db,key.id)) || !same(selection,key))return held
     const summary=reconcile(before.orders,before.summary)
     const selected=before.audit?.result
-    return {...summary,...(selected?{selected}:{}),
+    return {...summary,...(selected?{selected}:{}),...(before.timeline?{dates:before.timeline.result}:{}),
       originals:selected && before.orders.length===1?selected.originals:summary.originals}
   }catch{return held}
 }
