@@ -18,6 +18,25 @@ type Storage={
   handoff(tx:Transaction,b:Binding):Promise<void>
 }
 
+// PostgreSQL reports lock timeout, cancellation, serialization failure and
+// deadlock separately from a CRM refusal. No automatic retry, even on abort.
+function interrupted(error:unknown){
+  if(!error || typeof error!=='object')return false
+  const {code,name}=error as {code?:string;name?:string}
+  return name==='AbortError' || name==='TimeoutError' ||
+    !!code && ['55P03','57014','40001','40P01','ABORT_ERR'].includes(code)
+}
+
+async function boundWait(tx:Transaction,b:Binding){
+  const ms=b.policy.timeoutMs
+  if(!Number.isSafeInteger(ms) || ms<1 || ms>30_000)throw new CrmReadError('unavailable')
+  // pg_settings exposes both values in milliseconds; zero disables the
+  // corresponding timeout. Keep any shorter database limit, transaction only.
+  await tx.query(`select set_config('lock_timeout',least($1::integer,
+    (select min(nullif(setting::integer,0)) from pg_catalog.pg_settings
+      where name in ('lock_timeout','statement_timeout')))::text,true)`,[ms])
+}
+
 async function permitted(tx:Transaction,b:Binding,target:CrmTarget,row:Saved,submitted?:Assessment){
   const {job,reviewerId}=b
   const {leadId,clientId,contactId,version}=target.lead
@@ -57,10 +76,8 @@ async function permitted(tx:Transaction,b:Binding,target:CrmTarget,row:Saved,sub
       [leadId,clientId])
   }
 
-  // #9 can suppress another company via a shared address/phone. Its writers
-  // do not lock a common key, and a new row cannot be locked in advance.
-  // Keep this barrier last. No model, network, or user work inside it.
-  await tx.query('lock table only bao_evidence.entries in share mode')
+  // Check before any use. A new cross-company stop can still arrive here;
+  // staged writes stay inside the savepoint until the final check below.
   await readCrmFields(tx,{actorId:job.owner_id,role:'sales'},target)
   const at=await databaseTime(tx)
   if(at<row.times.read)throw new CrmReadError('chronology')
@@ -82,11 +99,26 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
   const fixed=structuredClone(target)
   const {actorId,role}=actor
   async function guarded<T>(b:Binding,use:(tx:Transaction,row:Checked,until:string)=>Promise<T>,submitted?:Assessment):Promise<T>{
-    const outcome=await db.transaction(async tx=>{
+    const outcome=await db.transaction(async connection=>{
+      // The CRM projection deliberately masks driver errors. Remember an
+      // interruption before it can be mistaken for a permanent withdrawal.
+      let aborted=false
+      const tx:Transaction={async query<R>(sql:string,params?:unknown[]){
+        try{return await connection.query<R>(sql,params)}
+        catch(error){
+          if(!interrupted(error))throw error
+          aborted=true
+          throw new CrmReadError('unavailable')
+        }
+      }}
+      await boundWait(tx,b)
       const row=await storage.load(tx,b)
       if(!row)throw Error('保存済みの下書きを確認してください')
       await tx.query('savepoint growth_permission')
       const hold=async(error:unknown)=>{
+        // Roll back the entire attempt. A fresh read of the same receipt
+        // is required; neither the old decision nor the hold is changed.
+        if(aborted || interrupted(error))throw new CrmReadError('unavailable')
         // The original receipt lock survives rolling back this operation.
         await tx.query('rollback to savepoint growth_permission')
         await storage.withdraw(tx,b)
@@ -98,11 +130,25 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
         checked=await permitted(tx,b,fixed,row,submitted)
         if(!withinRights(until,checked.times.read))throw new CrmReadError('permission')
       }catch(error){return hold(error)}
-      try{return {ok:true,value:await use(tx,checked,until)} as const}
+      let value:T
+      try{value=await use(tx,checked,until)}
       catch(error){
-        if(error instanceof CrmReadError)return hold(error)
+        if(error instanceof CrmReadError || interrupted(error))return hold(error)
         throw error
       }
+      try{
+        // #9 can suppress another company through a shared phone/address.
+        // No shared writer key exists. Acquire the table barrier last: no
+        // business callback, draft write or storage reread while holding it.
+        await tx.query('lock table only bao_evidence.entries in share mode')
+        await readCrmFields(tx,{actorId:b.job.owner_id,role:'sales'},fixed)
+        const at=await databaseTime(tx)
+        if(at<checked.times.read)throw new CrmReadError('chronology')
+        if(!withinRights(until,at))throw new CrmReadError('permission')
+        // read() returns this fresh projection, with the post-wait sample.
+        checked.times.read=at
+      }catch(error){return hold(error)}
+      return {ok:true,value} as const
     })
     // Throwing inside the transaction would erase the hold on a retry.
     if(!outcome.ok)throw outcome.error
@@ -114,7 +160,10 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
       // The write can itself wait. Check the timestamp actually recorded,
       // preserving an earlier verdict or first handoff on a late reply.
       let saved
-      try{saved=await storage.reread(tx,b)}catch{throw new CrmReadError('unavailable')}
+      try{saved=await storage.reread(tx,b)}catch(error){
+        if(interrupted(error))throw error
+        throw new CrmReadError('unavailable')
+      }
       if(!saved?.times||!receiptInOrder(saved)||saved.times.read<checked.times.read||
          stableRecord(saved.assessment)!==stableRecord(submitted??checked.assessment))
         throw new CrmReadError('chronology')

@@ -7,7 +7,7 @@ import { databaseTime, salesClock } from '../src/lib/growth/clock'
 import { accepted, account, mockPlanner, pilot, reviewer } from './fixtures/growth'
 import { setupArchive, exerciseConnection, type ExerciseDB, isolatedJob, claimDraft, currentEvent, currentRecord } from './fixtures/growth-archive'
 import { growthCrmCommands, prepareGrowthCrm } from './fixtures/growth-crm'
-import { nextFollow, openCrmDraft, type CrmCommands } from './fixtures/growth-crm-save'
+import { nextFollow, openCrmDraft, sharedRecipient, type CrmCommands } from './fixtures/growth-crm-save'
 import { sales } from './fixtures/standard-cup'
 
 const changes=['停止','許諾不明','停止直後に再許諾','許諾版更新','担当移管','相談版更新','別相談の停止','取得不能'] as const
@@ -110,6 +110,80 @@ test('営業の保存 | #9 相談・許諾と #11 の完了記録を審査・引
         catch(error){await db.exec('rollback to savepoint storage_call;release savepoint storage_call');throw error}
       },
     }
+    await t.test('別法人で同じメールの停止が届くと旧審査を再利用できない',async()=>{
+      await db.exec('begin')
+      try{
+        const shared=await sharedRecipient(fixture,crm,sample)
+        let saving=false,stops=0
+        const owner=worker(intercept(fixture,async writer=>{
+          if(!saving)return
+          assert.equal(await writer.record(shared.ref,0,{...shared.evidence,stopped:true}),1)
+          stops++
+        },()=>false))
+        await owner.prepare()
+        await owner.review()
+        const saved=await receipt(db)
+        saving=true
+        await assert.rejects(owner.handoff(),e=>e instanceof CrmReadError && e.reason==='permission')
+        assert.equal(stops,1)
+        assert.equal(await crm.growth(sales,lead),'stopped')
+        assert.deepEqual(await receipt(db),{...saved,held:true})
+        assert.equal(await crm.record(shared.ref,1,{...shared.evidence,resume_reason:'合成の解除'}),2)
+        assert.equal(await crm.growth(sales,lead),'unknown')
+        assert.deepEqual(await receipt(db),{...saved,held:true})
+      }finally{await db.exec('rollback')}
+    })
+    for(const [stage,sqlstate,anchor] of [
+      ['審査','55P03','lock table only bao_evidence.entries'],
+      ['審査','40001','insert into test_growth.verdicts'],
+      ['引渡し','40P01','from bao_jobs.work'],
+      ['引渡し','57014','as "intakeOn"'],
+    ] as const)await t.test(stage+'の中断 '+sqlstate+' は同じ受付と判断を残して再照合',async()=>{
+      await db.exec('begin')
+      try{
+        // Static SQLSTATEs exercise the driver's error propagation, not a
+        // second connection. The PostgreSQL suite tests an actual lock wait.
+        if(sqlstate==='57014')await db.exec("set local lock_timeout='37ms'")
+        if(sqlstate==='40001')await db.exec("set local statement_timeout='73ms'")
+        let saving=false,failures=0,barrier=false,written=false,bound=0
+        const owner=worker({...fixture,transaction:run=>fixture.transaction(tx=>run({
+          async query<T>(sql:string,params?:unknown[]){
+            if(saving){
+              if(sql.startsWith('select singleton from test_growth.limits') && !bound){
+                const limits=await tx.query<{ms:number}>(`select setting::integer as ms from pg_catalog.pg_settings
+                  where name='lock_timeout'`)
+                bound=limits.rows[0].ms
+              }
+              if(sql==='lock table only bao_evidence.entries in share mode')barrier=true
+              if((barrier||sqlstate==='40001'||sqlstate==='40P01') && sql.includes(anchor)){
+                failures++
+                await tx.query(`do $$begin raise exception using errcode='${sqlstate}';end$$`)
+              }
+            }
+            const result=await tx.query<T>(sql,params)
+            if(saving && (sql.startsWith('insert into test_growth.verdicts')||sql.startsWith('update test_growth.drafts set handed_at')))written=true
+            return result
+          }
+        }))})
+        await owner.prepare()
+        const review=stage==='審査'
+        if(!review)await owner.review()
+        const saved=await receipt(db)
+        saving=true
+        await assert.rejects(review?owner.review():owner.handoff(),e=>e instanceof CrmReadError && e.reason==='unavailable')
+        assert.equal(failures,1)
+        assert.equal(bound,sqlstate==='57014'?37:sqlstate==='40001'?73:pilot.timeoutMs)
+        assert.equal(written,sqlstate==='55P03'||sqlstate==='57014')
+        assert.deepEqual(await receipt(db),saved)
+        saving=false
+        if(review)await owner.review()
+        await owner.handoff()
+        const after=await receipt(db)
+        assert.ok(after.handed && after.assessment)
+        assert.deepEqual(after,{...saved,original:after.assessment,assessment:after.assessment,handed:after.handed})
+        if(!review)assert.deepEqual(after.assessment,saved.assessment)
+      }finally{await db.exec('rollback')}
+    })
     for(const stage of ['審査','引渡し'])for(const change of changes)
       await t.test(stage+'の保存直前に'+change+' → 旧稿保留、復帰後の再利用0件',async()=>{
         await db.exec('begin')

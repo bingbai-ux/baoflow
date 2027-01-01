@@ -49,7 +49,7 @@ function session(project){
 const require=createRequire(import.meta.url)
 const {claimDraft,currentEvent,currentRecord,exerciseConnection,isolatedJob,setupArchive}=require('./fixtures/growth-archive.ts')
 const {growthCrmCommands}=require('./fixtures/growth-crm.ts')
-const {openCrmDraft,nextFollow}=require('./fixtures/growth-crm-save.ts')
+const {openCrmDraft,nextFollow,sharedRecipient}=require('./fixtures/growth-crm-save.ts')
 const {CrmReadError}=require('../src/lib/growth/crm.ts')
 const {salesClock}=require('../src/lib/growth/clock.ts')
 const {id,pilot,mockPlanner,accepted,reviewer,alternateIdentity,director,datedOutcome,campaignCosts}=require('./fixtures/growth.ts')
@@ -497,7 +497,21 @@ async function crmWithdrawal(project,reopen=false){
     step='isolated CRM and job setup'
     const pid=Number(await first.sql(bootstrap)),writerPid=Number(await second.sql(bootstrap))
     assert.ok([pid,writerPid].every(n=>Number.isSafeInteger(n)&&n>0)&&pid!==writerPid)
-    const left=exerciseConnection(first.sql),right=exerciseConnection(second.sql)
+    let expectTimeout=false,timedOut=0
+    const left=exerciseConnection(async statement=>{
+      if(!expectTimeout || statement!=='lock table only bao_evidence.entries in share mode')return first.sql(statement)
+      // psql exits on any uncaught error. Translate only an actual PostgreSQL
+      // 55P03 into the driver's error type; any other outcome fails the run.
+      assert.equal(await first.sql("select setting from pg_catalog.pg_settings where name='lock_timeout'"),String(pilot.timeoutMs))
+      await first.sql(`do $wait$
+        begin
+          ${statement};
+          raise exception 'expected a lock timeout';
+        exception when sqlstate '55P03' then return;
+        end $wait$`)
+      timedOut++
+      throw Object.assign(Error('Lock timeout'),{code:'55P03'})
+    }),right=exerciseConnection(second.sql)
     const {account}=require('./fixtures/growth.ts')
     // Only the empty sandbox: synthetic identities, initial assignments and
     // client in one fixture transaction. No grants, passwords or real users.
@@ -556,6 +570,25 @@ async function crmWithdrawal(project,reopen=false){
     assert.deepEqual(await receipt(left),saved)
 
     const view=()=>sample.worker(left).flow.reopen(sample.event,sales)
+    if(!reopen){
+      step='bounded wait for a stop on another company sharing the same contact'
+      const shared=await sharedRecipient(left,writer,sample)
+      await second.sql('begin')
+      assert.equal(await writer.record(shared.ref,0,{...shared.evidence,stopped:true}),1)
+      assert.equal(await writer.growth(sales,lead),'stopped')
+      expectTimeout=true
+      const pending=worker.handoff().then(()=>null,error=>error)
+      await waitForLock(second,pid)
+      const failure=await pending
+      expectTimeout=false
+      assert.equal(timedOut,1)
+      assert.ok(failure instanceof CrmReadError && failure.reason==='unavailable')
+      assert.deepEqual(await receipt(left),saved)
+      await second.sql('rollback')
+      assert.equal(await writer.growth(sales,lead),'allowed')
+      assert.deepEqual(await view(),{text:draft.text,revision:draft.revision,handed:false,decision:'recommend'})
+      assert.deepEqual(await receipt(left),saved)
+    }
     if(reopen){
       step='final CRM read waits for a rolled-back stop'
       await second.sql('begin')
@@ -590,7 +623,7 @@ async function crmWithdrawal(project,reopen=false){
 }
 
 await isolated(crmWithdrawal)
-console.log('PASS CRM save: #9 transfer rollback and cross-enquiry stop commit, 2 verified waits; #11 1 completed draft, original verdict preserved, 0 handoffs even after regrant. Sandbox removed.')
+console.log('PASS CRM save: transfer rollback, cross-company shared contact timeout and cross-enquiry stop commit, 3 verified waits. One completed draft, original verdict preserved, 0 handoffs even after regrant. Sandbox removed.')
 await isolated(project=>crmWithdrawal(project,true))
 console.log('PASS CRM reopen: waited for #9 stop rollback and commit on another enquiry. Original review preserved, no text after stop or regrant. Sandbox removed.')
 await isolated(marketing)

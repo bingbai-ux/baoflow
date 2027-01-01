@@ -76,6 +76,7 @@ function transport(pg:PGlite){
 
 const restricted={canContact:false,canOrder:false}
 const held=(reason:string)=>({...restricted,status:'hold',permission:null,reason})
+const noTask=(reason:string)=>({action:null,reason})
 const checked=(permission:string,evidenceVersion:number,leadVersion=3,dueOn:string|null=null)=>({
   ...restricted,status:'checked',permission,phase:'deal',dueOn,leadVersion,evidenceVersion,
 })
@@ -95,6 +96,7 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
       await t.test('許諾記録前は0版の未確認。同じ案件に許可を補わない',async()=>{
         assert.deepEqual(await read({...ids,lead,evidenceVersion:0}),checked('unknown',0))
         assert.deepEqual(await inbox.intake(ids.dealId),checked('unknown',0))
+        assert.deepEqual(await inbox.next(ids.dealId),noTask('営業案内は保留'))
         assert.deepEqual(await read({...ids,lead,evidenceVersion:1}),held('stale'))
       })
       return crm.record(lead,revision,data)
@@ -126,13 +128,63 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
       const count=calls.length
       assert.deepEqual(await inbox.open(target.dealId),{...restricted,state:'hold',next:null,reason:'unavailable'})
       assert.deepEqual(await inbox.intake(target as never),held('mismatch'))
+      assert.deepEqual(await inbox.next(target as never),noTask('案件と相談の照合が必要です'))
       assert.equal(calls.length,count)
+      const intakeCalls=calls.splice(0)
+      assert.deepEqual(await inbox.next(target.dealId),{action:'案件で次の工程を確認',reason:null})
+      assert.deepEqual(calls.slice().sort(),intakeCalls.sort())
       assert.deepEqual(await crm.evidence(leadId,clientId),before)
     })
+    await t.test('次の操作は対象案件の見積だけで判断。相談全体の見積段階を流用しない',()=>variant(async()=>{
+      const other=await crm.save({action:'project',lead_id:leadId,version:String(lead.version),client_id:clientId,
+        contact_id:contactId,deal_name:'同じ相談で見積を提示した別案件',channel:'assisted'})
+      assert.ok(other.deal_id)
+      await pg.exec('reset role')
+      await pg.query("insert into price_offers(deal_id,status,round) values($1,'sent',1)",[other.deal_id])
+      await pg.exec('set role authenticated')
+      const summary=await inbox.intake(target.dealId)
+      assert.ok(summary.status==='checked'&&summary.phase==='quote')
+      assert.deepEqual(await inbox.next(target.dealId),{action:'案件で次の工程を確認',reason:null})
+      assert.deepEqual(await inbox.next(other.deal_id),{action:'見積への回答を確認',reason:null})
+      await pg.exec('reset role')
+      await pg.query("insert into order_agreements(id,deal_id,status,agreed_at,seq) values($1,$2,'agreed',now(),1)",
+        [id(828),target.dealId])
+      await pg.exec('set role authenticated')
+      const agreed=await inbox.intake(other.deal_id)
+      assert.ok(agreed.status==='checked'&&agreed.phase==='contract')
+      assert.deepEqual(await inbox.next(target.dealId),{action:'案件で次の工程を確認',reason:null})
+      assert.deepEqual(await inbox.next(other.deal_id),{action:'見積への回答を確認',reason:null})
+    }))
+    await t.test('対応の自由文・日付・連絡先を出さず、相談での確認だけを案内',()=>variant(async()=>{
+      await crm.save({action:'follow',lead_id:leadId,version:String(lead.version),...nextFollow,
+        next_action:'合成の非公開予定 private@example.invalid',note:'合成の未公開メモ'})
+      assert.deepEqual(await inbox.next(target.dealId),{action:'相談に記録した次の対応を確認',reason:null})
+    }))
+    await t.test('社内利用のみ、または元の連絡先が変わり許可を確認できない場合は操作なし',async()=>{
+      for(const mode of ['internal','changed'])await variant(async()=>{
+        if(mode==='internal')await crm.record(lead,1,{...evidence,purpose:'internal'})
+        else{
+          await pg.exec('reset role')
+          const updated=await pg.query("update client_contacts set email='changed@example.invalid' where id=$1",[contactId])
+          assert.equal(updated.affectedRows,1)
+          await pg.exec('set role authenticated')
+        }
+        assert.deepEqual(await inbox.next(target.dealId),noTask('営業案内は保留'))
+      })
+    })
+    await t.test('照合中の停止と確定した停止を区別し、予定があっても案内を止める',()=>variant(async()=>{
+      const current=await follow(lead.version)
+      const ref={...lead,version:current.version}
+      controls.afterGrowth=async()=>{await crm.record(ref,1,{...evidence,stopped:true})}
+      assert.deepEqual(await inbox.next(target.dealId),noTask('照会中に記録が変わりました'))
+      controls.afterGrowth=undefined
+      assert.deepEqual(await inbox.next(target.dealId),noTask('連絡停止中'))
+    }))
     await t.test('未認証、別担当、照合中の本人変更、担当になった管理者にも原稿・受付を返さない',()=>variant(async()=>{
       const viewer=async()=>({actor:reviewer.actorId,db})
       const prior=calls.length
       assert.deepEqual(await readSalesIntake(target,async()=>null),held('unassigned'))
+      assert.deepEqual(await createCaseInbox(null,async()=>null).next(target.dealId),noTask('担当を確認できません'))
       assert.equal(calls.length,prior)
       assert.deepEqual(await readSalesIntake(target,viewer),held('unassigned'))
       let attempt=0
@@ -140,9 +192,11 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
       const moved=await follow(lead.version,reviewer.actorId)
       assert.deepEqual(await read(target),held('unassigned'))
       assert.deepEqual(await inbox.intake(target.dealId),held('unassigned'))
+      assert.deepEqual(await inbox.next(target.dealId),noTask('担当を確認できません'))
       await pg.query("select set_config('test.actor',$1,true)",[reviewer.actorId])
       const current={...target,lead:{...lead,version:moved.version}}
       assert.deepEqual(await readSalesIntake(current,viewer),held('unassigned'))
+      assert.deepEqual(await createCaseInbox(null,viewer).next(target.dealId),noTask('担当を確認できません'))
     }))
     await t.test('別の受付、法人、案件、宛先、古い版を拒否',async()=>{
       for(const change of [{requestId:sample.event.eventId},{dealId:id(821)},
@@ -162,6 +216,7 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
       const current={...target,lead:{...lead,version:linked.version}}
       assert.deepEqual(await read({...current,dealId:prior}),held('linked'))
       assert.deepEqual(await inbox.intake(prior),held('linked'))
+      assert.deepEqual(await inbox.next(prior),noTask('後から関連付けた案件です'))
       assert.deepEqual(await read(current),checked('allowed',1,linked.version))
     }))
     await t.test('履歴の1ページちょうどと超過。途中の活動が1件欠ければ保留',()=>variant(async()=>{
@@ -195,6 +250,7 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
         controls.fail=source
         assert.deepEqual(await read(target),held('unavailable'))
         assert.deepEqual(await inbox.intake(target.dealId),held('unavailable'))
+        assert.deepEqual(await inbox.next(target.dealId),noTask('受付を取得できません'))
       }
       controls.fail=''
       controls.noCount=true

@@ -1,6 +1,6 @@
-import type { GrowthDecision } from '../contracts/work'
+import type { GrowthDecision, NextTask } from '../contracts/work'
 import { decisions } from '../leads/evidence'
-import type { Phase } from '../leads/lead'
+import { nextLeadTask, type Phase } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
 import type { CrmTarget } from './crm'
 import { requireTool } from './engine'
@@ -73,7 +73,28 @@ async function project({actor,db}:Staff,leadId:string,dealId:string,version:numb
 
 // Server-only. A checked intake reports current CRM state, never a draft,
 // job receipt or authority to contact. Revalidate atomically at a later save.
-export async function readSalesIntake(target:CrmTarget|string,identify:typeof staffForLeads=staffForLeads){
+export function readSalesIntake(target:CrmTarget|string,identify:typeof staffForLeads=staffForLeads){
+  return inspect(target,identify,'intake')
+}
+
+type Task=Readonly<(Pick<NextTask,'action'>&{reason:null})|(Pick<NextTask,'reason'>&{action:null})>
+const reasons={
+  unassigned:'担当を確認できません',mismatch:'案件と相談の照合が必要です',
+  stale:'照会中に記録が変わりました',linked:'後から関連付けた案件です',unavailable:'受付を取得できません',
+} satisfies Record<Reason,string>
+
+// A task is an internal pointer only. The #9 follow-up date and free-text
+// instruction are either both null or both present. Never fetch the latter.
+export async function readSalesTask(dealId:string,identify:typeof staffForLeads=staffForLeads):Promise<Task>{
+  if(!canonicalId(dealId))return {action:null,reason:reasons.mismatch}
+  const view=await inspect(dealId,identify,'task')
+  if(view.status==='hold')return {action:null,reason:reasons[view.reason]}
+  if(view.permission!=='allowed')return {action:null,reason:decisions[view.permission]}
+  const action=view.dueOn===null?nextLeadTask({phase:view.phase,next_action:null}):'相談に記録した次の対応を確認'
+  return {action,reason:null}
+}
+
+async function inspect(target:CrmTarget|string,identify:typeof staffForLeads,mode:'intake'|'task'){
   try{
     requireTool('sales','read-lead')
     if(typeof window!=='undefined')throw new Hold('unassigned')
@@ -106,12 +127,14 @@ export async function readSalesIntake(target:CrmTarget|string,identify:typeof st
     const current=await identify()
     if(!current||current.actor!==actor)throw new Hold('unassigned')
     const {db}=current
+    const cases=db.from('sales_lead_cases')
+    const fields='archived,mismatched,missing_evidence,linked_at'
+    const selection=mode==='task'?cases.select(`${fields},quoted,agreed`):cases.select(fields)
     const [after,deal,record]=await Promise.all([
       assigned(current,leadId,clientId,version),
       db.from('deals').select('id,sales_user_id').eq('id',dealId).eq('client_id',clientId).eq('contact_id',contactId)
         .gte('created_at',opened).lte('created_at',linked).maybeSingle(),
-      db.from('sales_lead_cases').select('archived,mismatched,missing_evidence,linked_at')
-        .eq('lead_id',leadId).eq('deal_id',dealId).maybeSingle(),
+      selection.eq('lead_id',leadId).eq('deal_id',dealId).maybeSingle(),
     ])
     if(before.phase!==after.phase||before.dueOn!==after.dueOn)throw new Hold('stale')
     if(deal.error||record.error)throw new Hold('unavailable')
@@ -119,6 +142,15 @@ export async function readSalesIntake(target:CrmTarget|string,identify:typeof st
     const c=record.data
     if(deal.data?.id!==dealId||c?.archived!==false||c.mismatched!==false||
       c.missing_evidence!==false||c.linked_at!==linked)throw new Hold('mismatch')
+    // The queue aggregates the entire enquiry. A sibling's quote or agreement
+    // cannot determine the next task for this particular deal.
+    let phase=after.phase
+    if(mode==='task'){
+      if(!('quoted' in c)||!('agreed' in c)||typeof c.quoted!=='boolean'||typeof c.agreed!=='boolean')
+        throw new Hold('unavailable')
+      if((c.quoted&&phase==='deal')||(c.agreed&&phase!=='contract'&&phase!=='repeat'))throw new Hold('stale')
+      phase=c.agreed?'contract':c.quoted?'quote':'deal'
+    }
 
     const scope={p_lead_id:leadId,p_client_id:clientId}
     const result=await db.rpc('phase1_lead_growth',{...scope,p_contact_id:contactId})
@@ -137,7 +169,7 @@ export async function readSalesIntake(target:CrmTarget|string,identify:typeof st
     const latest=decision(state.decision)
     if((permission==='allowed'&&(!evidenceVersion||latest!=='allowed'))||
       (latest==='stopped'&&permission!=='stopped'))throw new Hold('stale')
-    return {...restricted,status:'checked',permission,...after,evidenceVersion} as const
+    return {...restricted,status:'checked',permission,...after,phase,evidenceVersion} as const
   }catch(error){
     const reason=error instanceof Hold?error.reason:'unavailable'
     return {...restricted,status:'hold',reason,permission:null} as const

@@ -11,6 +11,26 @@ import { sales } from './standard-cup'
 export type CrmCommands=ReturnType<typeof growthCrmCommands>
 export const nextFollow={owner_id:sales.actorId,due_on:'2027-01-06',next_action:'営業の資料を照合'}
 
+// A distinct synthetic company and recipient with the original company's
+// e-mail address. Only #9's own contact-key comparison can connect them.
+export async function sharedRecipient(db:ExerciseDB,crm:CrmCommands,sample:Awaited<ReturnType<typeof openCrmDraft>>){
+  const clientId=id(986),name='合成の別法人'
+  await db.query('insert into clients(id,company_name) values ($1,$2)',[clientId,name])
+  await db.query(`insert into client_contacts(client_id,name,email,is_primary)
+    select $1,'別法人の窓口',email,true from client_contacts where id=$2 and client_id=$3 and email is not null`,
+    [clientId,sample.target.lead.contactId,sample.target.lead.clientId])
+  const opened=await crm.save({...nextFollow,action:'open',company_name:name,client_id:clientId,
+    source:'sales',title:'共有する窓口の停止'})
+  const contact=await crm.one<{id:string;tag:string}>(`select c->>'id' as id,c->>'tag' as tag
+    from jsonb_array_elements(phase1_lead_evidence($1,$2,null,null)->'contacts') c`,
+    [opened.lead_id,clientId])
+  assert.notEqual(clientId,sample.target.lead.clientId)
+  assert.notEqual(contact.id,sample.target.lead.contactId)
+  assert.notEqual(opened.lead_id,sample.target.lead.leadId)
+  return {ref:{leadId:opened.lead_id,clientId,contactId:contact.id,version:opened.version},
+    evidence:{...sample.evidence,contact_id:contact.id,contact_tag:contact.tag}}
+}
+
 export async function openCrmDraft(crm:CrmCommands,validUntil?:string){
   const requestId=id(970)
   const opened=await crm.save({action:'open',company_name:account.name,client_id:account.clientId,
