@@ -49,17 +49,19 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +      const production={showCase,issued:exerciseIssuedCosts,drafts:[initialExpense,revisedExpense] as const,
          invalidated:AbortSignal.any([usageGrant.signal,endReview.signal,endUse.signal,registered.invalidated,
            photoDuty.invalidated,adPlacement.invalidated])}
-@@ -616,19 +622,19 @@
+@@ -630,19 +636,21 @@
            assert.ok(unverified.state==='hold'&&!('observation' in unverified)&&!unverified.canSpend)
            await deniedReads()
 -          assert.deepEqual(checks,{placement:4,use:4,grants:3,files:3})
-+          assert.deepEqual(checks,{placement:8,use:8,grants:7,files:7})
++          // One additional manager lookup with the sales record revoked.
++          // It rechecks the creative grant, then stops before cost or fee reads.
++          assert.deepEqual(checks,{placement:9,use:9,grants:8,files:8})
            expectReads(1)
            // Active approval for the registered photo cannot replace the
            // absent signature, production allocation or accounting costs.
            assert.deepEqual(await reopen().reconcile(dealId),unconfirmedCosts)
 -          assert.deepEqual(checks,{placement:5,use:5,grants:4,files:4})
-+          assert.deepEqual(checks,{placement:9,use:9,grants:8,files:8})
++          assert.deepEqual(checks,{placement:10,use:10,grants:9,files:9})
            expectReads(2)
            endReview.abort()
            assert.deepEqual(await readPlacement(manager,director),held)
@@ -67,9 +69,9 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
            assert.deepEqual(await readPlacement(manager,director),held)
            await deniedReads()
 -          assert.deepEqual(checks,{placement:7,use:7,grants:5,files:4})
-+          assert.deepEqual(checks,{placement:11,use:11,grants:9,files:8})
++          assert.deepEqual(checks,{placement:12,use:12,grants:10,files:9})
            assert.deepEqual(await reopen().reconcile(dealId),unconfirmedCosts)
 -          assert.deepEqual(checks,{placement:8,use:8,grants:5,files:4})
-+          assert.deepEqual(checks,{placement:12,use:12,grants:9,files:8})
++          assert.deepEqual(checks,{placement:13,use:13,grants:10,files:9})
            expectReads(2)
          }finally{records=previous}

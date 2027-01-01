@@ -220,7 +220,7 @@ try{
       checks.push(['creative-entry','src/app/(main)/deals/[id]/page.tsx',
         '239211d86c88036ef43351a4efc5034706a2d895','722330d2d284cd1c33da2666f168758e8b0d9d13'])
       checks.push(['creative-material','tests/fixtures/growth-creative-pg.ts',
-        '764ddecfa84e6975cc7f9f7c4917e75f224cc9af','280c62d2441192372ad65f89949036fde70cfdbe'])
+        '764ddecfa84e6975cc7f9f7c4917e75f224cc9af','968c0f90a8cecb554b6469c218f01415c422f901'])
       checks.push(['creative-auth','tests/growth-postgres.integration.mjs',
         '5e1ae6ed56a2fbed51302c320ecefe2721e6d401','2ded1decc2ddb9b76b0a1965d8772e2b2ef2328d'])
       const verifier=git(['show',tree+':tests/hq-creative-screen.mjs'])
