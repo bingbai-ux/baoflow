@@ -169,8 +169,9 @@ async function exercise(workdir){
   /** @type {Receipt|'none'} */
   let receipt='none'
   let writes=0
-  /** @param {typeof operator} session */
-  function bind(session){
+  /** @param {typeof operator} session @param {AbortController} [expireAtSave] */
+  function bind(session,expireAtSave){
+    const lookup=expireAtSave??origin
     /** @type {import('../src/lib/growth/operations-inbox.ts').OperationsHandoffOwner} */
     const roster={
       async current(actor,id){
@@ -181,9 +182,10 @@ async function exercise(workdir){
       async replacement(actor,id){
         if(id!==dealId||actor!==(await session.identify()).actor||
           (actor!==sales.id&&actor!==replacement.id))return null
-        return {link:{absent,recipient:assignment},revoked:origin.signal}
+        return {link:{absent,recipient:assignment},revoked:lookup.signal}
       },
-      async transaction(actor,id,run){
+      async transaction(actor,id,run,stop){
+        assert.ok(stop instanceof AbortSignal&&!stop.aborted)
         const original=await roster.current(actor,id)
         if(!original||actor!==replacement.id||original.receipt!=='none')return 'changed'
         const pinned=await work(session.db)
@@ -197,7 +199,12 @@ async function exercise(workdir){
         if(result!=='saved')return result
         assert.deepEqual(await work(session.db),pinned)
         assert.equal((await session.identify()).actor,actor)
-        assert.ok(staged&&receipt==='none'&&!revoked.aborted)
+        assert.ok(staged&&receipt==='none'&&!revoked.aborted&&!lookup.signal.aborted)
+        // Only the predecessor lookup expires here. The appointment is
+        // unchanged. Discard the staged receipt before the one save point.
+        expireAtSave?.abort()
+        if(stop.aborted)return 'changed'
+        assert.ok(!lookup.signal.aborted)
         receipt=staged
         writes++
         return 'saved'
@@ -219,6 +226,10 @@ async function exercise(workdir){
   internal(pending,'pending')
   assert.ok(pending.status==='pending'&&pending.next.reassigned&&pending.next.takenAt===null&&
     pending.next.firstResponseMinutes===null&&!('version' in pending)&&!('work' in pending.next))
+  const expired=new AbortController()
+  const held=await bind(next,expired).confirmHandoff(dealId,{kind:'take',version:offer.version})
+  assert.ok(expired.signal.aborted&&!revoked.aborted&&held.status==='hold'&&held.reason==='changed')
+  assert.ok(receipt==='none'&&writes===0)
   const linked=await receiver.lookupReplacement(dealId)
   internal(linked,'take')
   assert.ok(linked.status==='take'&&linked.version===offer.version&&linked.next.reassigned)
