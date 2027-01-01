@@ -112,23 +112,33 @@ function compare(source:CupSubmissionSource,proof:Proof) {
   }
 }
 
-// Server-side only. Both reads must use the same authenticated customer, not
-// a staff proof read. This result is never an upload scope or a release token.
+async function customerProof(reader:CupSubmissionReader,{dealId,orderId,variantId}:CupSubmissionKey){
+  const {rows,error}=structuredClone(await reader.readProofs(dealId,orderId))
+  if(error!==null||!Array.isArray(rows)||rows.length!==1)return null
+  const [proof]=rows
+  if(proof.role!=='client'||proof.dealId!==dealId||proof.orderId!==orderId||proof.variantId!==variantId||
+    typeof proof.started!=='boolean'||!Array.isArray(proof.history))return null
+  return proof
+}
+
+// Both readers must use the same authenticated customer throughout. Production
+// starts and proof decisions can change independently of the purchase order.
 export async function readCupSubmission(owner:ClientScope,key:CupSubmissionKey,reader:CupSubmissionReader) {
   try {
     const {dealId,variantId,orderId}=key
     if (owner.role!=='client'||![owner.actorId,owner.clientId,dealId,variantId,orderId].every(id)) return blocked()
     const who={...owner}, target={dealId,variantId,orderId}
     const initial=structuredClone(await reader.load({...target}))
-    if (!visible(who,target,initial)) return blocked()
-    const {rows,error}=structuredClone(await reader.readProofs(dealId,orderId))
-    if (error!==null||!Array.isArray(rows)||rows.length!==1) return blocked()
-    const [proof]=rows
-    if (proof.role!=='client'||proof.dealId!==dealId||proof.orderId!==orderId||proof.variantId!==variantId||
-        typeof proof.started!=='boolean'||!Array.isArray(proof.history)) return blocked()
+    if (!same(who,owner)||!visible(who,target,initial)) return blocked()
+    const proof=await customerProof(reader,target)
+    if (!proof||!same(who,owner)) return blocked()
     const current=await reader.load({...target})
-    if (!visible(who,target,current)) return blocked()
-    return same(initial,current)?compare(initial,proof):quote('changed')
+    if (!same(who,owner)||!visible(who,target,current)) return blocked()
+    if (!same(initial,current)) return quote('changed')
+    const latest=await customerProof(reader,target)
+    if (!latest||!same(who,owner)||!visible(who,target,current)) return blocked()
+    if (!same(initial,current)||!same(proof,latest)) return quote('changed')
+    return compare(initial,latest)
   } catch {
     return blocked()
   }

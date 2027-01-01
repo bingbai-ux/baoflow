@@ -61,7 +61,7 @@ test('only a matching client proof and a separate review can account for all sev
       return {rows:[proof],error:null}
     },
   })
-  assert.deepEqual(reads,['case','proofs','case'])
+  assert.deepEqual(reads,['case','proofs','case','proofs'])
   assert.deepEqual(result,quote('matched',[]))
   assert.deepEqual({source,proof},original)
 })
@@ -169,5 +169,87 @@ test('a case is re-read after fetching the proof and does not reuse a stale view
       return {rows:[proof],error:null}
     }})
     assert.deepEqual(result,change==='artwork'?quote('changed'):denied)
+  }
+})
+
+test('a production start, return or replacement while reloading the order invalidates the earlier proof',async()=>{
+  for (const change of ['started','return','V2','decision','revision','diagram','removed']) {
+    const {source,proof}=sample()
+    const before=structuredClone(source)
+    let loads=0,reads=0
+    const result=await readCupSubmission(buyer,key,{
+      async load(){
+        if(++loads===2){
+          const first=proof.history[0]
+          if(change==='started')proof.started=true
+          if(change==='return')first.decisions[0].verdict='return'
+          if(change==='V2')proof.history.unshift({...first,id:id(55),version:'V2',digest:'e'.repeat(64),decisions:[]})
+          if(change==='decision')first.decisions.pop()
+          if(change==='revision')proof.revision=id(56)
+          if(change==='diagram')proof.diagram=null
+          if(change==='removed')proof.history=[]
+        }
+        return source
+      },
+      async readProofs(deal,order){
+        assert.deepEqual([deal,order],[key.dealId,key.orderId])
+        reads++
+        return {rows:[proof],error:null}
+      },
+    })
+    assert.deepEqual(result,quote('changed'),change)
+    assert.deepEqual([loads,reads],[2,2])
+    assert.deepEqual(source,before)
+  }
+})
+
+test('either customer proof read must uniquely match this case and order, with no fallback on error',async()=>{
+  const {source,proof}=sample()
+  for(const failOn of [1,2]){
+    for(const change of ['missing','duplicate','role','deal','variant','order','error','offline']){
+      let calls=0
+      const result=await readCupSubmission(buyer,key,{
+        load:async()=>source,
+        async readProofs(){
+          if(++calls!==failOn)return {rows:[proof],error:null}
+          if(change==='offline')throw Error('unavailable')
+          const next=structuredClone(proof)
+          if(change==='role')next.role='staff'
+          if(change==='deal')next.dealId=id(58)
+          if(change==='variant')next.variantId=id(59)
+          if(change==='order')next.orderId=id(60)
+          return {rows:change==='missing'?[]:change==='duplicate'?[proof,proof]:[next],
+            error:change==='error'?'internal diagnostic':null}
+        },
+      })
+      assert.deepEqual(result,denied,change)
+      assert.equal(calls,failOn)
+    }
+  }
+})
+
+test('a simultaneous change to the customer and version takes priority over any proof guidance',async()=>{
+  for(const step of ['case','proof']){
+    const {source,proof}=sample()
+    const owner={...buyer,actorId:String(buyer.actorId)}
+    let calls=0,reads=0
+    const result=await readCupSubmission(owner,key,{
+      async load(){
+        if(++calls===2 && step==='case'){
+          source.agreement.seq++
+          return {...source,viewer:{...buyer,actorId:id(61)}}
+        }
+        return source
+      },
+      async readProofs(){
+        if(++reads===2 && step==='proof'){
+          owner.actorId=id(62)
+          proof.revision=id(63)
+        }
+        return {rows:[proof],error:null}
+      },
+    })
+    assert.deepEqual(result,denied,step)
+    assert.equal(reads,step==='case'?1:2)
   }
 })
