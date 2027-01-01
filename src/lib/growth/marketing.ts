@@ -25,6 +25,10 @@ export type CampaignReceipt=Readonly<{
   flow:SalesFlow;owner:StaffScope;requestId:string;ref:OrderRef
   costs:Pick<CampaignCosts,'revision'>&{read:()=>Measurement}
 }>
+// A stored adoption is read through inspectProduction. Do not construct a
+// new draft generator or a mutable SalesFlow merely to observe its costs.
+export type PostedReceipt=Omit<CampaignReceipt,'flow'>&Readonly<{origin:'adopted';flow:null}>
+export type PostedCheck=Readonly<{job:JobRequest;lead:LeadRef;day:string;approval:CampaignCheck}>
 
 const restricted={canContact:false,canOrder:false,proposalJpy:null} as const
 function requireMatch(ok:unknown):asserts ok{
@@ -49,25 +53,27 @@ function checkExpenses(input:Measurement,acquisition:number,seen:Set<number>){
   requireMatch(extra===acquisition&&included<=facts.costJpy)
 }
 
-function selected(receipt:CampaignReceipt){
+function selected(receipt:CampaignReceipt|PostedReceipt){
   const {flow,owner,requestId,ref,costs}=receipt
   const key=stableRecord([owner,requestId,ref])
   return {flow,owner,requestId,ref,costs,unchanged:()=>flow===receipt.flow&&costs===receipt.costs&&
     key===stableRecord([receipt.owner,receipt.requestId,receipt.ref])}
 }
 
-async function observe(scope:StaffScope,receipt:ReturnType<typeof selected>,expenses:Set<number>,proofs:Set<string>,posting?:CampaignPosting){
+async function observe(scope:StaffScope,receipt:ReturnType<typeof selected>,expenses:Set<number>,proofs:Set<string>,
+  posting?:CampaignPosting,posted?:PostedCheck){
   const {flow,owner,requestId,ref,costs}=receipt
   requireMatch(receipt.unchanged())
-  let approval:CampaignCheck|undefined
-  const observation=await flow.campaign(owner,requestId,(lead,day)=>{
+  let approval=posted?.approval
+  const measure=(lead:LeadRef,day:string)=>{
     const revision=costs.revision()
     requireMatch(revision!==null&&Number.isSafeInteger(revision)&&revision>0)
     const input=costs.read()
     const {job,facts,conditions,invalidated}=input
     requireMatch(input.revision===revision&&invalidated instanceof AbortSignal&&!invalidated.aborted&&
       job.kind==='draft'&&job.request_id===requestId&&job.owner_id===owner.actorId&&
-      job.source_id===(flow.campaignId??lead.leadId)&&job.revision===lead.version&&input.day===day&&
+      (posted?stableRecord(job)===stableRecord(posted.job):job.source_id===(flow?.campaignId??lead.leadId))&&
+      job.revision===lead.version&&input.day===day&&
       stableRecord(facts.ref)===stableRecord(ref)&&facts.state==='recognized'&&(facts.returnedNetJpy===0||posting))
     requireRecordedSale(facts,day)
     const stamp=stableRecord(input),authority=facts.referralAuthority
@@ -94,8 +100,10 @@ async function observe(scope:StaffScope,receipt:ReturnType<typeof selected>,expe
         return !invalidated.aborted&&invalidated===input.invalidated&&authority===input.facts.referralAuthority&&
           stableRecord(input)===stamp&&receipt.unchanged()
       }}
-  },undefined,check=>{approval=check})
-  requireMatch(approval&&observation.unchanged())
+  }
+  const observation=flow?await flow.campaign(owner,requestId,measure,undefined,check=>{approval=check}):
+    posted&&posting?measure(posted.lead,posted.day):null
+  requireMatch(approval&&observation&&observation.unchanged())
   return {...observation,approval}
 }
 
@@ -107,7 +115,7 @@ export type CampaignValues=Observation['values']
 // Optional continuation inside the same consent and expense checks. Only a
 // separate execution can add an observation. Never recycle either example.
 type FollowUp=()=>Promise<{
-  receipt:CampaignReceipt|null;posting?:CampaignPosting
+  receipt:CampaignReceipt|PostedReceipt|null;posting?:CampaignPosting;posted?:PostedCheck
   recheck:(result:Pick<Observation,'job'|'lead'|'day'|'wonOn'|'values'|'revision'|'period'>|null)=>Promise<()=>void>
 }>
 async function compare(actor:StaffScope,baseline:CampaignReceipt,trial:CampaignReceipt,
@@ -134,10 +142,11 @@ async function compare(actor:StaffScope,baseline:CampaignReceipt,trial:CampaignR
     const execution=work?.receipt
     const observations=[previous,next]
     if(execution){
-      requireMatch(execution.flow instanceof SalesFlow&&execution.owner.role==='sales'&&canonicalId(execution.requestId)&&
+      requireMatch((work.posted?execution.flow===null&&execution.origin==='adopted'&&work.posting:
+        execution.flow instanceof SalesFlow)&&execution.owner.role==='sales'&&canonicalId(execution.requestId)&&
         [left,right].every(r=>r.flow!==execution.flow&&r.costs!==execution.costs&&r.requestId!==execution.requestId&&
           r.ref.dealId!==execution.ref.dealId&&r.ref.agreementId!==execution.ref.agreementId))
-      const actual=await observe(scope,selected(execution),expenses,proofs,work?.posting)
+      const actual=await observe(scope,selected(execution),expenses,proofs,work.posting,work.posted)
       requireMatch(actual.day===previous.day)
       observations.push(actual)
     }

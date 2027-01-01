@@ -1,4 +1,4 @@
-// Invoked only inside the existing --sales-assigned disposable exercise.
+// Invoked only inside the --sales-assigned or --creative-revision disposable exercise.
 // The three logins come from local Auth. The separate private connection
 // stays with the same CRM owner throughout, including the review transaction.
 import assert from 'node:assert/strict'
@@ -7,7 +7,9 @@ import type { StaffScope } from '../../src/lib/contracts/work'
 import { databaseTime } from '../../src/lib/growth/clock'
 import { createCaseCreativeHandoff } from '../../src/lib/growth/creative-handoff'
 import { connectAssignedCreative, type AssignedCreative } from '../../src/lib/growth/creative-owner'
+import { assignedCrmTarget } from '../../src/lib/growth/crm-account'
 import { AgentExercise } from '../../src/lib/growth/engine'
+import type { DraftAssignment } from '../../src/lib/growth/job-store'
 import type { openCrmDraft } from './growth-crm-save'
 import { accepted, director, mockPlanner, pilot, reviewer } from './growth'
 import { pair } from './growth-creative'
@@ -17,7 +19,7 @@ type Identify=NonNullable<Parameters<typeof createCaseCreativeHandoff>[1]>
 type Sample=Awaited<ReturnType<typeof openCrmDraft>>
 
 export async function exerciseCreativeCase(db:AssignedCreative['db'],sample:Sample,
-  writerLogin:Identify,reviewLogin:Identify,directorLogin:Identify){
+  writerLogin:Identify,reviewLogin:Identify,directorLogin:Identify,revise=false){
   const start=await databaseTime(db)
   const {left,right,choice}=await pair(start)
   const target=structuredClone(sample.target)
@@ -39,8 +41,11 @@ export async function exerciseCreativeCase(db:AssignedCreative['db'],sample:Samp
     clientId:lead.clientId,contactId:lead.contactId,leadId:lead.leadId,evidenceVersion,
     authorizationRevision:left.live.record.authorizationRevision,invalidated} as const
 
-  function connection(identify:Identify,expected:StaffScope){
-    const host:AssignedCreative={db,writer:writerLogin,planning:{
+  let records:AssignedCreative['records']
+  const initial={assignment,event,writerLogin}
+  function connection(identify:Identify,expected:StaffScope,edition=initial){
+    const {assignment,event,writerLogin}=edition
+    const host:AssignedCreative={db,writer:writerLogin,records,planning:{
       async plan(_,actor,deal,id){
         assert.deepEqual(actor,expected)
         return deal===dealId&&id===campaignId?plan:null
@@ -55,10 +60,10 @@ export async function exerciseCreativeCase(db:AssignedCreative['db'],sample:Samp
         select id::text,attempts from bao_jobs.work
         where auth.uid()=owner_id and owner_id=$1 and kind='draft'
           and request_id=$2 and source_id=$3 and revision=$4 limit 2`,
-        [sales.actorId,requestId,campaignId,event.revision])
+        [sales.actorId,event.eventId,campaignId,event.revision])
       if(rows.length!==1)return null
       return {dealId,revoked:revoked.signal,stopped:invalidated.aborted,jobId:rows[0].id,
-        campaignId,campaignRevision:1,rootId:requestId,requestId,revision:event.revision,
+        campaignId,campaignRevision:1,rootId:requestId,requestId:event.eventId,revision:event.revision,
         writerId:sales.actorId,reviewerId:reviewer.actorId,directorId:director.actorId,attempt:rows[0].attempts}
     },async current(_,actor,selected){
       // The campaign, catalog and marketing grant remain synthetic. Actor,
@@ -69,7 +74,7 @@ export async function exerciseCreativeCase(db:AssignedCreative['db'],sample:Samp
         baseline:left.receipt,trial:right.receipt,choice,original:left.original}
       const {evidence,...sampleRecord}=left.live.record
       assert.ok(evidence)
-      const record={...sampleRecord,ownerId:sales.actorId,reviewerId:reviewer.actorId,ref:lead,evidenceVersion}
+      const record={...sampleRecord,ownerId:sales.actorId,reviewerId:reviewer.actorId,ref:event.lead,evidenceVersion}
       return {campaign,event,assignment,record,product,policy:pilot,invalidated}
     }}
     return connectAssignedCreative(host,dealId,identify)
@@ -93,6 +98,99 @@ export async function exerciseCreativeCase(db:AssignedCreative['db'],sample:Samp
   assert.equal((await author().save(dealId,submission.version,{action:'submit'})).state,'saved')
   const submitted=await author().open(dealId)
   assert.ok(submitted.state==='submitted'&&submitted.action===null&&!('text' in submitted))
+
+  if(revise){
+    const independent=connection(reviewLogin,reviewer).desk
+    const first=await independent.open(dealId)
+    assert.ok(first.state==='submitted'&&first.action==='review'&&first.version&&first.text)
+    const returned=await independent.save(dealId,first.version,{action:'return',
+      review:{...accepted,decision:'revise',note:'使用時期と数量の確認を先に示してください。'}})
+    assert.equal(returned.state,'saved')
+    assert.equal((await writer().lookup()).stage,'returned')
+    const stale=first.version
+    // The caller completes the ordinary #9 follow-up, signs in again and
+    // admits its own next sales request. Do not edit an old scope in place.
+    return {requestId,async resume(next:DraftAssignment,operator:Identify,admin:Identify,manager:Identify){
+      const current=await assignedCrmTarget(db,sales.actorId,dealId)
+      assert.deepEqual(current,{...target,lead:{...lead,version:lead.version+1}})
+      assert.notEqual(next.requestId,assignment.requestId)
+      assert.deepEqual(next,{...assignment,target:current,requestId:next.requestId})
+      const revisedId=randomUUID()
+      const updated={assignment:next,writerLogin:operator,event:{...event,eventId:revisedId,
+        occurredAt:new Date(await databaseTime(db)).toISOString(),lead:current.lead,revision:current.lead.version}}
+      const write=()=>connection(operator,sales,updated)
+      const review=()=>connection(admin,reviewer,updated).desk
+      assert.equal(await write().register(),'registered')
+      assert.equal(await write().register(),'existing')
+      assert.equal(await write().produce(engine,mockPlanner),'recorded')
+      assert.equal(await write().produce(retry,mockPlanner),'lookup')
+      assert.deepEqual([engine.history.length,engine.units,retry.history.length,retry.units],[2,4,0,0])
+      const edited=await write().desk.open(dealId)
+      assert.ok(edited.state==='returned'&&edited.version&&edited.action==='resubmit'&&
+        edited.submittedRevision===lead.version&&edited.draftRevision===current.lead.version)
+      assert.equal((await write().desk.save(dealId,edited.version,{action:'resubmit'})).state,'saved')
+      const adopt={action:'adopt',review:accepted} as const
+      assert.equal((await review().save(dealId,stale,adopt)).state,'hold')
+      const pending=await review().open(dealId)
+      assert.ok(pending.state==='submitted'&&pending.version&&pending.action==='review'&&pending.text&&
+        pending.text!==first.text&&pending.submittedRevision===current.lead.version)
+      assert.equal((await write().desk.save(dealId,pending.version,adopt)).state,'hold')
+      assert.equal((await review().save(dealId,pending.version,adopt)).state,'saved')
+      for(const desk of [write().desk,review(),connection(manager,director,updated).desk]){
+        const view=await desk.open(dealId)
+        assert.ok(view.state==='adopted'&&view.history&&view.adoptedRevision===current.lead.version&&
+          view.action===null&&!('text' in view)&&!view.canContact&&!view.canPublish&&!view.canOrder&&!view.canSpend)
+        assert.deepEqual(view.history.map(s=>[s.role,s.stage,s.revision]),[
+          ['director','briefed',null],['writer','submitted',lead.version],['reviewer','returned',lead.version],
+          ['writer','resubmitted',current.lead.version],['reviewer','adopted',current.lead.version]])
+      }
+      // The media adapter is synthetic. This case has no won order or
+      // charge. A recorded zero click count is not a zero amount spent.
+      const active=await connection(manager,director,updated).store.current(director,campaignId)
+      assert.ok(active?.link?.stage==='adopted')
+      const at=await databaseTime(db)
+      const execution={campaignId,revision:1,requestId:revisedId,draftRevision:current.lead.version,
+        directorId:director.actorId,ownerId:sales.actorId,dealId,adoptedSeal:active.link.edition.seal,
+        adoptedVersion:active.version,medium:'web',mediaRevision:1,evidenceId:randomUUID(),
+        executedAt:at,observedAt:at}
+      const reads={media:0,link:0,cost:0}
+      records={
+        async media(actor,deal,id){
+          reads.media++
+          assert.deepEqual([actor,deal,id],[director,dealId,campaignId])
+          return {execution:structuredClone(execution),impressions:12,clicks:0,invalidated}
+        },
+        async attribution(actor,deal,id){
+          reads.link++
+          assert.deepEqual([actor,deal,id],[director,dealId,execution.evidenceId])
+          return {execution:structuredClone(execution),target:current,visits:null,discussions:null,
+            wonOn:null,costRevision:null,ref:null,invalidated}
+        },
+        async expenses(){reads.cost++;return null},
+        get accounting():never{throw Error('No accounting assignment on this case')},
+      }
+      for(const desk of [write().desk,review()]){
+        const v=await desk.open(dealId)
+        assert.ok(v.state==='adopted'&&v.observation===null&&!('measurement' in v))
+      }
+      assert.deepEqual(reads,{media:0,link:0,cost:0})
+      const metrics=await connection(manager,director,updated).desk.open(dealId)
+      assert.ok(metrics.state==='adopted'&&metrics.measurement==='hold'&&metrics.observation&&
+        metrics.observation.impressions===12&&metrics.observation.clicks===0&&
+        metrics.observation.visits===null&&metrics.observation.values===null)
+      assert.deepEqual(reads,{media:1,link:1,cost:0})
+      const {rows}=await db.query(`select request_id,revision::integer,status,attempts,result_id,
+        creative_archive->>'rootId' as root,creative_archive#>>'{copy,previous}' as prior,
+        creative_archive#>>'{copy,assessment,decision}' as decision,
+        creative_archive#>>'{copy,assessment,reviewerId}' as reviewer
+        from bao_jobs.work where kind='draft' and owner_id=auth.uid() and source_id=$1 order by revision`,[campaignId])
+      const done={root:requestId,status:'done',attempts:1,reviewer:reviewer.actorId}
+      assert.deepEqual(rows,[
+        {...done,request_id:requestId,result_id:requestId,revision:lead.version,decision:'revise',prior:null},
+        {...done,request_id:revisedId,result_id:revisedId,revision:current.lead.version,decision:'recommend',prior:requestId}])
+      return revisedId
+    }}
+  }
 
   // Lose only the acknowledgement. Observe the committed adoption with
   // new stores and independent logins, without submitting a second decision.

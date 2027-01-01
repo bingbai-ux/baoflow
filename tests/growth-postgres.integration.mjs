@@ -12,7 +12,8 @@ import { mock } from 'node:test'
 
 const evidenceOnly=process.argv.length===3&&process.argv[2]==='--sales-evidence'
 const recoveryOnly=process.argv.length===3&&process.argv[2]==='--sales-recovery'
-const assignedOnly=recoveryOnly||(process.argv.length===3&&process.argv[2]==='--sales-assigned')
+const creativeRevision=process.argv.length===3&&process.argv[2]==='--creative-revision'
+const assignedOnly=recoveryOnly||creativeRevision||(process.argv.length===3&&process.argv[2]==='--sales-assigned')
 const workflowOnly=assignedOnly||(process.argv.length===3&&process.argv[2]==='--sales-workflow')
 if((process.argv.length!==2&&!workflowOnly&&!evidenceOnly) || process.env.BAO_TEST_STACK!=='isolated')
   throw Error('Use only the dedicated BAO test VM without arguments')
@@ -1191,13 +1192,22 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   phase('review',verdict)
   assert.deepEqual(verdict,saved)
   assert.deepEqual(await submit(independent,open),denied)
-  let creativeId=null
+  let creativeId=null,returned=null,revisedId=null,proposed=null
   if(assignedOnly){
     const {exerciseCreativeCase}=require('./fixtures/growth-creative-pg.ts')
     const manager=await signInDirector()
     try{
-      step='case / creative admission, independent adoption and original receipt'
-      creativeId=await exerciseCreativeCase(left,sample,operator.identify,independent.identify,manager.identify)
+      step=creativeRevision?'case / original creative returned for revision':
+        'case / creative admission, independent adoption and original receipt'
+      const first=await exerciseCreativeCase(left,sample,operator.identify,independent.identify,manager.identify,creativeRevision)
+      if(creativeRevision){
+        assert.equal(typeof first.resume,'function')
+        returned=first
+        creativeId=first.requestId
+      }else{
+        assert.equal(typeof first,'string')
+        creativeId=first
+      }
     }finally{await manager.signOut()}
   }
   await independent.signOut()
@@ -1269,8 +1279,10 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
     const staff=await login.identify()
     assert.equal(staff.actor,assignment.reviewerId)
     const {acceptSalesAssignment}=require('../src/lib/growth/sales-owner.ts')
-    const proposed={...structuredClone(assignment),requestId:randomUUID()}
-    proposed.target.lead.version=revision
+    const {assignedCrmTarget}=require('../src/lib/growth/crm-account.ts')
+    const current=await assignedCrmTarget(left,assignment.ownerId,dealId)
+    assert.deepEqual(current,{...target,lead:{...lead,version:revision}})
+    proposed={...assignment,requestId:randomUUID(),target:current}
     await left.transaction(async tx=>{
       await tx.query("select set_config('request.jwt.claim.sub',$1,true)",[staff.actor])
       assert.equal(await acceptSalesAssignment(tx,proposed),proposed.requestId)
@@ -1296,6 +1308,27 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   assert.deepEqual(history.data,[{request_id:used,actor_id:sales.actorId,owner_id:sales.actorId,
     deal_id:null,version:revision,next_action:form.nextAction,due_on:form.dueOn}])
   assert.deepEqual(await submit(fresh,lookup),entry)
+  if(creativeRevision){
+    // An explicit new sales admission is required by the registeredAt check.
+    // Keep that receipt queued. No second sales copy, reservation or charge.
+    step='case / explicit new sales admission after verified follow-up'
+    assert.ok(returned&&proposed)
+    const next=connectAssignedSales({...assignedSource(left,proposed,async()=>{
+      assert.fail('next sales copy not requested')
+    },revoked.signal),ownerId:proposed.ownerId,dealId})
+    const owner=createSalesWorkflow(next.runtime,fresh.identify)
+    assert.deepEqual(await owner.request(dealId),admission)
+    assert.deepEqual(await owner.lookup(dealId),admission)
+    step='case / resubmit the returned creative and independently adopt the new edition'
+    const admin=await signInReviewer(),manager=await signInDirector()
+    try{
+      revisedId=await returned.resume(proposed,fresh.identify,admin.identify,manager.identify)
+      assert.ok(revisedId&&revisedId!==creativeId)
+    }finally{
+      await manager.signOut()
+      await admin.signOut()
+    }
+  }
   step='case / stop on the shared contact hides the follow-up and blocks resubmission'
   const previous=assignedOnly?2:0
   assert.equal(await writer.record(another,previous,{...evidence,stopped:true}),previous+1)
@@ -1310,11 +1343,20 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   await fresh.signOut()
   if(!assignedOnly)assert.equal(attempts,1)
   assert.equal(calls,before+1)
-  const {rows}=await left.query("select status,attempts,result_id from bao_jobs.work where kind='draft'")
+  const {rows}=await left.query("select request_id,status,attempts,result_id from bao_jobs.work where kind='draft'")
   const expected=[assignment.requestId]
   if(assignedOnly){assert.ok(creativeId);expected.push(creativeId)}
-  assert.deepEqual(rows.sort((a,b)=>a.result_id.localeCompare(b.result_id)),
-    expected.sort((a,b)=>a.localeCompare(b)).map(result_id=>({status:'done',attempts:1,result_id})))
+  if(creativeRevision)expected.push(revisedId)
+  const receipts=expected.map(result_id=>({request_id:result_id,status:'done',attempts:1,result_id}))
+  if(creativeRevision){
+    receipts.push({request_id:proposed.requestId,status:'queued',attempts:0,result_id:null})
+    const next=await left.query(`select id from bao_jobs.work where kind='draft' and request_id=$1
+      and source_id=$2 and revision=$3 and owner_id=auth.uid() and sales_archive is null
+      and creative_archive is null and lease_until is null`,[proposed.requestId,lead.leadId,revision])
+    assert.equal(next.rows.length,1)
+  }
+  const compare=(a,b)=>a.request_id.localeCompare(b.request_id)
+  assert.deepEqual(rows.sort(compare),receipts.sort(compare))
 }
 
 async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReviewer=null,signInDirector=null){
@@ -1745,6 +1787,7 @@ console.log('PASS CRM desk: 3 real commits followed by synthetic late acknowledg
 if(!evidenceOnly){
 await isolated((project,seller,admin,manager)=>crmWithdrawal(project,'workflow',seller,admin,manager),'both')
 console.log(recoveryOnly?'PASS assigned recovery / two backends, one consultation and one expired attempt. Stop and transfer closed old grants. Explicit referral pending after new login. No generation or reservation.':
+  creativeRevision?'PASS creative revision / one CRM follow, authenticated next assignment, next sales receipt queued only, original returned and revised copy independently adopted. No publication or contact.':
   assignedOnly?'PASS assigned workflow / #9 independent assignment, #11 isolated sales and creative tickets, three logins, independent adoption after reply loss. CRM follow and new login. Synthetic evidence only.':
   'PASS case workflow / logged-in consultation, admission, shared claim, review, re-login, sales handoff, next action and stop. No live AI or contact.')
 }

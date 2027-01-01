@@ -9,7 +9,7 @@ import { readCreativeReceipt } from './creative-receipt'
 import { draftInput } from './editorial'
 import { requireActive } from './job-store'
 import { requireConsent, type LeadEvent } from './lead'
-import type { CampaignReceipt } from './marketing'
+import type { CampaignReceipt, PostedReceipt } from './marketing'
 import type { SalesSource } from './sales'
 
 type Assignment=NonNullable<Awaited<ReturnType<CreativeStore['current']>>>
@@ -31,7 +31,7 @@ export interface CaseCreativeStore extends CreativeStore{
   // from the expense source itself. Revoke on corrections, including undo.
   measurement?(actor:StaffScope,dealId:string,evidenceId:string):Promise<Readonly<{
     campaignId:string;revision:number;evidenceId:string;adoptedVersion:number;adoptedSeal:string
-    receipt:CampaignReceipt;invalidated:AbortSignal
+    receipt:CampaignReceipt|PostedReceipt;invalidated:AbortSignal
   }>|null>
 }
 function check(ok:unknown):asserts ok{
@@ -87,7 +87,8 @@ export async function checkCreativeCase(scope:Scope,assigned:Assignment){
       target.lead.leadId,target.lead.clientId,target.lead.contactId,
       target.evidenceVersion,record.authorizationRevision,...(media?[media.stamp]:[])],
     version:[identity,scopeVersion,stamp],
-    async receipt(store:CaseCreativeStore,actor:StaffScope,row:Report,identify:Parameters<typeof readCampaignPosting>[1]){
+    async receipt(store:Pick<CaseCreativeStore,'measurement'|'accounting'>,actor:StaffScope,row:Report,
+      identify:Parameters<typeof readCampaignPosting>[1]){
       current()
       const {link}=assigned
       const use=row.attribution

@@ -5,6 +5,7 @@ import type { StaffScope } from '../contracts/work'
 import { staffForLeads } from '../leads/repository'
 import { bindingRecord, stableRecord, validTime, type Assessment, type Binding } from './archive'
 import { inspectProduction, readCampaignTask, type Campaign, type CampaignReader } from './campaign'
+import { campaignRecords, type CampaignRecords } from './campaign-records'
 import { checkCreativeCase, type CaseCreativeStore } from './case-creative'
 import type { CreativePlanReader } from './creative-plan'
 import { databaseTime } from './clock'
@@ -281,11 +282,13 @@ export function createCreativeHandoff(store:CreativeStore|null=null,identify=sta
 
 // Only the case number is supplied by the caller. A missing resolver never
 // makes it a campaign number or enables the standalone exercise path.
-export function createCaseCreativeHandoff(store:CaseCreativeStore|null=null,identify=staffForLeads){
-  return handoff(store,identify,store)
+export function createCaseCreativeHandoff(store:CaseCreativeStore|null=null,identify=staffForLeads,
+  records?:CampaignRecords){
+  return handoff(store,identify,store,records)
 }
 
-function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:CaseCreativeStore|null){
+function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:CaseCreativeStore|null,
+  records?:CampaignRecords){
   async function login(){
     const staff=await identify()
     check(staff&&canonicalId(staff.actor))
@@ -310,10 +313,17 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
     // Verify the adopted edition and its full review history before reading
     // the director's media and cost records. Neither writer nor reviewer
     // needs either source to inspect the handoff.
+    let recordsForCase:ReturnType<typeof campaignRecords>|undefined
+    if(director&&stage==='adopted'&&records!==undefined){
+      check(project?.media&&scope)
+      recordsForCase=campaignRecords(records,actor,scope.target,project.media.medium,assigned)
+    }
+    const reports=recordsForCase??store
+    const measurements=recordsForCase??byCase
     const report=director?await readCampaignTask(id,{
       assigned:async principal=>principal.actorId===directorId?c:null,
-      report:stage==='adopted'&&store.report?(id,revision)=>store.report!(id,revision):undefined,
-      receipt:project&&byCase?(principal,row)=>project.receipt(byCase,principal,row,identify):undefined,
+      report:stage==='adopted'&&reports.report?(id,revision)=>reports.report!(id,revision):undefined,
+      receipt:project&&measurements?(principal,row)=>project.receipt(measurements,principal,row,identify):undefined,
     },identify):null
     if(report)check(report.state===(work?'production':'brief'))
 
@@ -321,6 +331,7 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
       const current=await login()
       check(current.actorId===actor.actorId&&current.role===actor.role)
     })
+    recordsForCase?.confirm()
     const view={...limits,state:stage,action,version:action?token:null,option:choice.option,
       purpose:choice.purpose,brandVersion:choice.brandVersion,specRevision:choice.specRevision,
       rightsUntil:choice.validUntil,use:choice.use,selectedRevision:choice.revision,

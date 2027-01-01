@@ -6,6 +6,7 @@ import type { StaffScope } from '../contracts/work'
 import type { Evidence } from '../leads/evidence'
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
+import type { CampaignRecords } from './campaign-records'
 import { salesClock } from './clock'
 import { createCaseCreativeHandoff } from './creative-handoff'
 import type { CreativeRecoveryDuty } from './creative-recovery'
@@ -24,7 +25,8 @@ type Source=Readonly<{
   record:Omit<Opportunity,'evidence'>;product:Product
 }>
 
-export interface AssignedCreative extends Omit<CreativeHost,'resolve'|'resolveRecovery'> {
+export interface AssignedCreative extends Omit<CreativeHost,'resolve'|'resolveRecovery'|'report'|'measurement'|'accounting'> {
+  records?:CampaignRecords
   writer:Session
   // Independently stored selection, product and editorial use. For writes
   // pin them through commit and revoke even on a temporary withdrawal.
@@ -86,8 +88,6 @@ export function connectAssignedCreative(service:AssignedCreative,dealId:string,i
   check(typeof window==='undefined'&&canonicalId(dealId))
   const host:CreativeHost={
     db:service.db,planning:service.planning,
-    report:service.report?.bind(service),measurement:service.measurement?.bind(service),
-    get accounting(){return service.accounting},
     async resolveRecovery(tx,action){
       const operator=await login(identify)
       const duty=await service.duty(tx,operator,dealId,action)
@@ -139,5 +139,5 @@ export function connectAssignedCreative(service:AssignedCreative,dealId:string,i
     },
   }
   const worker=connectCreativeCase(host)
-  return {...worker,desk:createCaseCreativeHandoff(worker.store,identify)}
+  return {...worker,desk:createCaseCreativeHandoff(worker.store,identify,service.records)}
 }

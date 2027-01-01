@@ -8,7 +8,8 @@ import type { CrmTarget } from './crm'
 import { draftInput, renderPlan, withinRights } from './editorial'
 import { checkDraft } from './engine'
 import { canonicalId, requireConsent, type LeadEvent } from './lead'
-import { readCreativeTask, type CampaignReceipt, type CampaignValues, type CreativeChoice, type Original } from './marketing'
+import { readCreativeTask, type CampaignReceipt, type CampaignValues, type CreativeChoice, type Original,
+  type PostedReceipt, type PostedCheck } from './marketing'
 import { axes, conditions, requireReview } from './review'
 import { creativeTicket } from './creative-receipt'
 
@@ -40,7 +41,7 @@ export interface CampaignReader {
   report?(id:string,revision:number):Promise<Report|null>
   // For a case, resolve the independent expense source only after matching
   // the report to the reviewed job. Do not substitute a preloaded outcome.
-  receipt?(actor:StaffScope,report:Report):Promise<{receipt:CampaignReceipt;posting:CampaignPosting}|null>
+  receipt?(actor:StaffScope,report:Report):Promise<{receipt:CampaignReceipt|PostedReceipt;posting:CampaignPosting}|null>
 }
 
 function check(value:unknown):asserts value{
@@ -117,6 +118,25 @@ export async function inspectProduction(work:Production,campaign:Campaign,review
 const limits={canContact:false,canOrder:false,canPublish:false,canSpend:false,effectJpy:null,proposalJpy:null} as const
 const held={...limits,state:'hold',next:null} as const
 type Copy=Awaited<ReturnType<typeof inspectProduction>>
+// The case has already verified its adoption history and accounting link.
+// Reopen precisely this assessment before reading costs and again after
+// all other approvals. Keep the same JST decision day as the comparisons.
+async function postedCheck(work:Production,current:Copy):Promise<PostedCheck>{
+  const {source,event}=work
+  const {job,assessment}=current
+  check(assessment?.decision==='recommend'&&assessment.requestId===job.request_id)
+  const start=source.now(),day=dateInJapan(new Date(start))
+  let verify=await current.recheck()
+  const active=()=>{
+    verify()
+    const at=source.now()
+    check(at>=start&&dateInJapan(new Date(at))===day)
+  }
+  active()
+  return {job,lead:event.lead,day,approval:{
+    async reread(){verify=await current.recheck();active()},current:active,
+  }}
+}
 type Progress={read?:()=>{quality:Copy['quality'];next:Copy['next']|null
   observation:(Pick<Report,'impressions'|'clicks'>&{observedOn:string;values:CampaignValues|null
     executedOn?:string;visits?:number|null;discussions?:number|null;accounting?:CampaignPosting['values']})|null}}
@@ -144,7 +164,7 @@ export async function readCampaignTask(id:string,reader:CampaignReader,identify=
       const current=work&&await inspectProduction(work,campaign)
       const report=current?.quality.decision==='recommend'&&reader.report?await reader.report(id,revision):null
       const resolve=reader.receipt
-      let receipt:CampaignReceipt|null=null,posting:CampaignPosting|undefined
+      let receipt:CampaignReceipt|PostedReceipt|null=null,posting:CampaignPosting|undefined,posted:PostedCheck|undefined
       const signal=report?.invalidated
       const stamp=stableRecord(report)
       if(report){
@@ -164,12 +184,17 @@ export async function readCampaignTask(id:string,reader:CampaignReader,identify=
         const link=report.attribution
         if(link)check([link.visits,link.discussions].every(v=>v===null||Number.isSafeInteger(v)&&v>=0)&&
           (receipt?link.discussions!==0&&link.costRevision===receipt.costs.revision():link.costRevision===null))
-        if(receipt)check(receipt.flow.campaignId===id&&receipt.requestId===current.job.request_id&&
-          receipt.owner.actorId===current.job.owner_id&&stableRecord(receipt.flow.reviews.at(-1))===stableRecord(current.assessment))
+        if(receipt){
+          check(receipt.requestId===current.job.request_id&&receipt.owner.actorId===current.job.owner_id)
+          if(receipt.flow===null){
+            check(receipt.origin==='adopted'&&posting&&link&&resolve)
+            posted=await postedCheck(work,current)
+          }else check(receipt.flow.campaignId===id&&stableRecord(receipt.flow.reviews.at(-1))===stableRecord(current.assessment))
+        }
       }
-      return {receipt,posting,async recheck(measured){
+      return {receipt,posting,posted,async recheck(measured){
         check(await director()===actorId)
-        const finish=await current?.recheck()
+        const finish=posted?undefined:await current?.recheck()
         if(measured)check(work&&current&&report&&stableRecord(measured.job)===stableRecord(current.job)&&
           stableRecord(measured.lead)===stableRecord(work.event.lead)&&
           measured.wonOn>=dateInJapan(new Date(report.executedAt))&&
