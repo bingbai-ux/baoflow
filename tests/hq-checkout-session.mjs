@@ -325,8 +325,19 @@ async function lockedOrder(db,assignment,first){
 
 // First checkout uses only the assigned quoting case and its authenticated
 // buyer. None of the delivered order, its proof or its grants are inputs.
-async function checkInitialPurchase(session,foreign,buyer,dealId){
+async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain){
+  const {customerWorkspace}=await import('../src/lib/portal/customer-workspace.ts')
+  const {initialCupFixture}=await import('./fixtures/product-initial.ts')
+  const {readInitialCupProof}=await import('../src/lib/product/initial-proof.ts')
+  const {createCheckoutCustody}=await import('../src/lib/commerce/checkout-custody.ts')
   const {clientId,actorId}=buyer
+  const workspace=await customerWorkspace(session)
+  const selected=workspace.deals.filter(d=>d.id===dealId)
+  requireFact(workspace.actorId===actorId&&workspace.companyId===clientId&&selected.length===1&&
+    selected[0].simple_status==='quoting'&&selected[0].last_activity_at,'initial visible quote')
+  // The customer activity date selects the proof. The owner query below
+  // independently binds the purchase review to the actual deal update.
+  const cup=await initialCupFixture({buyer,dealId,lastActivityAt:selected[0].last_activity_at})
   const assignment={dealId,clientId,actorId}
   const statement=boundStatement(checkoutBuyerSql,{sourceId:dealId,clientId,actorId})
   const other=await foreign.auth.getUser()
@@ -342,17 +353,21 @@ async function checkInitialPurchase(session,foreign,buyer,dealId){
     // Fresh synthetic IDs and terms only for this exercise. The review
     // snapshots selected terms once, before any provider is consulted.
     const issued=Date.now(),until=hours=>new Date(issued+hours*3600000).toISOString()
-    const sku='EXERCISE-INITIAL-CUP',specRevision=randomUUID(),catalogId=randomUUID()
-    const factoryId=randomUUID(),packingRevision=randomUUID(),priceRevision=randomUUID(),quoteId=randomUUID()
+    const {product,factory,packing,issuerId,inspectionEdition,proofId,proofVersion,decisionId,
+      materialRevision,packingRevision}=cup
+    const inspection={issuerId,inspectionEdition,proofId,proofVersion,decisionId,materialRevision,packingRevision}
+    const {sku,specRevision,catalogId}=product
+    const {factoryId}=factory
+    requireFact(sku===paperCup.sku&&packing.unitsPerCarton===carton.unitsPerCarton&&
+      same(packing,factory.packing)&&packing.packingRevision===packingRevision,'initial adoption and carton')
+    const priceRevision=randomUUID(),quoteId=randomUUID()
     const basis=reference=>({kind:'approved',reference:'exercise-initial-'+reference})
-    const product={...paperCup,sku,specRevision,catalogId,basis:basis('product-1')}
-    const packing={...carton,sku,specRevision,packingRevision,basis:basis('packing-1')}
-    const factory={factoryId,packing}
     const tier=priceBook.tiers.find(entry=>entry.quantity===100)
     requireFact(tier?.grossJpy===2787&&tier.unit===product.unit,'synthetic initial tier')
     const price={sku,specRevision,packingRevision,priceRevision,clientId,unit:product.unit,currency:'JPY',
       basis:basis('price-1'),expiresAt:until(1),tiers:[{...tier,specRevision,priceRevision,quoteId}]}
-    const design={sku,specRevision,clientId,id:randomUUID(),revision:'D1',rights:'cleared'}
+    // Separate synthetic purchase grant. The print decision confers no right to buy.
+    const design={...cup.design,rights:'cleared'}
     const subject={assignment,dealUpdatedAt,purpose:'purchase',reviewRevision:'exercise-initial-review-1'}
     const editions={adoption:'exercise-catalog-A1',pricing:'exercise-price-P1',
       rights:'exercise-licence-G1',delivery:'exercise-shipping-D1'}
@@ -360,9 +375,12 @@ async function checkInitialPurchase(session,foreign,buyer,dealId){
       deliveryPriceRevision:price.priceRevision,rates:{direct:0,taxPercent:10,inbound:null,perCarton:null,
         perDispatch:null,cartonMonth:null,perDelivery:null}}
     const approved=structuredClone({assignment,purpose:'purchase',revision:subject.reviewRevision,status:'approved',
-      designs:[design],approval:{adopted:[{product,factory,price}],editions},
+      designs:[design],approval:{adopted:[{product,factory,price}],editions,inspection},
       lines:[{...delivery,catalogId,design,packingRevision,priceRevision,quoteIds:[quoteId]}]})
-    let active,transactions=0
+    // Synthetic issuer only. Stage an exact transition on the existing
+    // inspection and publish it only after the read-only owner transaction.
+    let stored={...assignment,issuerId,inspectionEdition,confirmation:null}
+    let staged,active,transactions=0
     // Each publication has its own server-side reader, frozen edition,
     // deadline and cancellation. Never fill a missing record from a request.
     function publication(revision,validUntil,record){
@@ -397,6 +415,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId){
         requireFact(!active&&same(owner,buyer),'assigned initial buyer')
         await begin()
         transactions++
+        staged=structuredClone(stored)
         active={async query(sql,values){
           requireFact(sql===checkoutBuyerSql&&same(values,[dealId,clientId,actorId]),'only initial buyer lookup')
           return {rows:[await db.query(statement,'read current initial buyer')]}
@@ -405,11 +424,12 @@ async function checkInitialPurchase(session,foreign,buyer,dealId){
           const value=await run(active)
           validate()
           await db.query('commit;select true','initial read only')
+          stored=staged
           return value
         }catch(error){
           await db.query('rollback;select true','close held read')
           throw error
-        }finally{active=undefined}
+        }finally{active=undefined;staged=undefined}
       },
     }
     const host=createCheckoutPublications(source)
@@ -432,7 +452,54 @@ async function checkInitialPurchase(session,foreign,buyer,dealId){
       [approval,...publications].every(p=>p.count()===2),'fresh initial checkout and grant')
     requireFact((await port.prepare([{item:0,quantity:101,planId:null}],'transfer')).state==='quote',
       'unapproved initial quantity is quote-only')
+    const withIssuer=login=>{
+      const bound=(sql,owner,id)=>requireFact(active&&sql===active&&same(owner,buyer)&&id===dealId,
+        'initial issuer on assigned transaction')
+      const custody=createCheckoutCustody({
+        async proof(sql,owner,id){
+          bound(sql,owner,id)
+          return readInitialCupProof(login,id,cup.source)
+        },
+        async lock(sql,owner,id){
+          bound(sql,owner,id)
+          return {rows:[structuredClone(staged)]}
+        },
+        async replace(sql,before,next){
+          bound(sql,buyer,before.dealId)
+          const prior=staged.confirmation
+          requireFact(same(before,staged)&&(prior===null?next.issued.status==='accepted':
+            prior.issued.status==='accepted'&&same(next,{...prior,issued:{...prior.issued,status:'cancelled'}})),
+          'single synthetic initial confirmation or its exact cancellation')
+          staged={...staged,confirmation:structuredClone(next)}
+          return {rows:[structuredClone(staged)]}
+        },
+      })
+      return bindOwnerCheckout(login,dealId,createCheckoutPublications({...source,custody}))
+    }
+    const initial=withIssuer(session)
+    const reviewed=await initial.inspect()
+    requireFact(reviewed.state==='approved'&&reviewed.canAccept,'verified print and purchase targets')
+    const terms=await initial.prepare(picks,'transfer')
+    requireFact(terms.state==='prepared'&&terms.canAccept&&terms.totalJpy===2787,'one initial quantity')
+    const saved=await initial.accept(terms.fingerprint)
+    requireFact(saved.state==='review'&&stored.confirmation?.issued.requestId===saved.requestId&&
+      stored.confirmation.draft.requestId===saved.requestId&&stored.confirmation.draft.lines[0].quantity===100,
+      'paired synthetic initial confirmation')
+    requireFact((await withIssuer(foreign).receipt()).state==='lookup','foreign initial receipt withheld')
+    const fresh=await loginAgain()
+    try{
+      const reopened=withIssuer(fresh)
+      requireFact(same(await reopened.receipt(),saved),'initial receipt from fresh owner login')
+      const cancelled=await reopened.cancel(saved.requestId)
+      requireFact(same(cancelled,{state:'cancelled',requestId:saved.requestId})&&
+        same(await withIssuer(fresh).receipt(),cancelled)&&
+        (await withIssuer(fresh).inspect()).state==='blocked','initial cancellation retained without reissue')
+    }finally{requireFact(!(await fresh.auth.signOut({scope:'local'})).error,'close initial receipt session')}
     requireFact((await port.inspect()).state==='approved','new inspection before withdrawal')
+    const retained=structuredClone(stored)
+    cup.withdraw()
+    requireFact((await withIssuer(session).receipt()).state==='lookup'&&same(stored,retained),
+      'withdrawn initial proof withheld without rewriting the confirmation')
     const reads=rights.count()
     rights.withdraw()
     requireFact((await port.prepare(picks,'transfer')).state==='quote'&&
@@ -461,9 +528,9 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
   await seen.confirm(()=>session)
   requireFact(same(seen.owner,buyer)&&seen.orderId===orderId&&seen.receivedCount===3&&
     prior.agreementId===first.a.id,'assigned three inspections')
-  await checkInitialPurchase(session,foreign,buyer,assignment.dealId)
-  requireFact(same(prior,await recorded())&&same(first,await originals(ctx)),'initial preview left receipt and original intact')
-  console.log('PASS HQ first checkout / signed-in quoting case. Independent synthetic publications checked twice for 100 units, 2787 JPY. Upload, pending decision and 101 units quote only. Other buyer and revoked grant held. No receipt.')
+  await checkInitialPurchase(session,foreign,buyer,assignment.dealId,loginAgain)
+  requireFact(same(prior,await recorded())&&same(first,await originals(ctx)),'synthetic initial confirmation left reorder and original intact')
+  console.log('PASS HQ first checkout / signed-in quote. Synthetic proof and purchase grant, 100 units 2787 JPY. One simulated confirmation, fresh login lookup and cancellation. Upload, pending and 101 quote only. Other buyer, proof and grant withdrawal held. No reorder receipt.')
   const recovery=ctx.purchaseRecovery===true
   const service=await serve(path,assignment,buyer,first,terms,prior,recovery)
   after(()=>service.close())
