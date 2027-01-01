@@ -3,8 +3,8 @@
 // carton edition, assigned target and private receipt remain test fixtures.
 // No customer can request a staff projection or supply the owner or selection.
 import {PGlite} from '@electric-sql/pglite'
-import {rmSync} from 'node:fs'
-import {exerciseIssuer,issuerPath} from './hq-portal-issuer.mjs'
+import {verifyCustomerIssuer} from './hq-checkout-session.mjs'
+import {exerciseIssuer} from './hq-portal-issuer.mjs'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {customerWorkspace} from '../src/lib/portal/customer-workspace.ts'
 import {canReorder} from '../src/lib/commerce/reorder-eligibility.ts'
@@ -269,11 +269,7 @@ async function verifyPortalRecord(ctx,buyer,session,first,after){
   const authority={dealId,company,variant:first.v.id,revision:first.v.spec_revision,proofId:ctx.proofId,
     quoteId:first.q.id,pack:orderId,product:first.v.product_id,terms:first.o.id}
   const issue=projection(first,buyer,authority)
-  // Only the approved checkout exercise transfers the same temporary
-  // PGlite directory from the fixture to the signed-in server and back.
-  const directory=ctx.approved?issuerPath(true):undefined
-  if(directory)after(()=>{verify(issuerPath()===directory,'dedicated sample');rmSync(directory,{recursive:true})})
-  let db=new PGlite(directory)
+  let db=new PGlite()
   after(async()=>{if(!db.closed)await db.close()})
   await prepareCase(db,buyer)
   await db.exec('create table exercise_inspection(id uuid primary key, observed jsonb not null, authority jsonb not null, active boolean not null, sample jsonb not null)')
@@ -309,34 +305,19 @@ async function verifyPortalRecord(ctx,buyer,session,first,after){
   rollBack=false
   const latest=await open(session).prepare()
   verify(latest.state==='ready' && latest.version===checked.version,'unchanged after rollback')
-  let accepted
-  if(ctx.approved){
-    await db.close()
-    const receipt=await ctx.showPortal(session,'save')
-    db=new PGlite(directory)
-    accepted=await open(session).receipt()
-    verify(accepted.state==='review' && accepted.requestId===receipt,'visible checkout receipt')
-    await original()
-  }else accepted=await open(session).accept(input)
-  const expected=ctx.approved?1:2 // One earlier rollback. The page writes through the server, not this adapter.
+  const accepted=await open(session).accept(input)
+  const expected=2 // Rollback followed by one successful confirmation.
   const rows=await saved()
   verify(accepted.state==='review' && attempts===expected && rows.length===1 && rows[0].issued.requestId===accepted.requestId &&
     same(rows[0].draft.lines,[issue.signed.line]),'single accepted check and one draft')
   verify(!(await session.auth.signOut({scope:'local'})).error,'first sign out')
-  const image=directory?null:await db.dumpDataDir('none')
+  const image=await db.dumpDataDir('none')
   await db.close()
-  db=directory?new PGlite(directory):new PGlite({loadDataDir:image})
+  db=new PGlite({loadDataDir:image})
   verify((await open(foreign).receipt()).state==='held','different login')
   const mine=await loginAgain()
   verify(same(await open(mine).receipt(),accepted) && (await open(mine).accept(input)).state==='held' &&
     attempts===expected && same(rows,await saved()),'fresh login by case only and no resend')
-  if(ctx.approved){
-    await db.close()
-    const second=await ctx.showPortal(mine,'lookup')
-    db=new PGlite(directory)
-    verify(accepted.requestId===second && same(rows,await saved()),'second browser read same receipt')
-    console.log('PASS HQ approved purchase / real portal, current customer, one review and one issuance, fresh login by case')
-  }
   const cancelled=await open(mine).cancel(accepted.requestId)
   const kept=await saved()
   verify(cancelled.state==='cancelled' && (await open(mine).receipt()).state==='held' &&
@@ -363,6 +344,7 @@ async function runJourney(ctx,after){
   const initial=projection(first,buyer)
   await checkPayments(ctx,initial.signed.ref)
   await checkDeliveries(ctx,initial.signed.ref)
+  if(ctx.approved)return verifyCustomerIssuer(ctx,buyer,active,first,after,originals,projection)
   if(ctx.business)return verifyPortalRecord(ctx,buyer,active,first,after)
   let db=new PGlite()
   after(()=>db.close())

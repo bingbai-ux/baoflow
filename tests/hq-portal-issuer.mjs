@@ -1,8 +1,11 @@
 // Test-only projection. The customer never supplies signed records or a
 // connection. The isolated server can only reopen a prepared synthetic case.
-import {lstatSync,mkdirSync,realpathSync} from 'node:fs'
+import {lstatSync,realpathSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
+import {createConnection} from 'node:net'
+import {createInterface} from 'node:readline'
+import {createPortalIssuer} from '../src/lib/commerce/portal-issuer.ts'
 import {stableStamp} from '../src/lib/commerce/checkout.ts'
 import {caseTransaction,caseId} from './fixtures/commerce-db.ts'
 
@@ -10,7 +13,7 @@ const same=(a,b)=>stableStamp([a])===stableStamp([b])
 function requireCase(ok){
   if(!ok)throw Error('No active isolated checkout')
 }
-export function issuerPath(seed=false){
+export function issuerPath(){
   const root=realpathSync(process.cwd())
   const run=process.env.BAO_TEST_PROJECT
   requireCase(process.env.BAO_TEST_STACK==='isolated' && process.env.BAO_TEST_BUILT==='1' &&
@@ -18,11 +21,9 @@ export function issuerPath(seed=false){
     process.env.NEXT_PUBLIC_APP_URL==='http://127.0.0.1:3200' &&
     process.env.NEXT_PUBLIC_SUPABASE_URL==='http://127.0.0.1:56081' &&
     dirname(root)===realpathSync(tmpdir()) && basename(root).startsWith('bao-hq-review-'))
-  const file=join(root,'.hq-issuer-'+run)
-  if(seed)mkdirSync(file,{mode:0o700})
-  requireCase(lstatSync(file).isDirectory() && realpathSync(file)===file &&
-    (lstatSync(file).mode & 0o077)===0)
-  return file
+  const folder=realpathSync(tmpdir())
+  requireCase((lstatSync(folder).mode & 0o077)===0)
+  return join(folder,run)
 }
 
 // The existing exercise_review is the only store for the draft and issuance.
@@ -78,32 +79,54 @@ export function exerciseIssuer(store){
   }}
 }
 
-// One temporary database, transferred between a synthetic fixture and the
-// local Next server. Never open the same PGlite directory concurrently.
-let active=false
-export const checkoutFixture=exerciseIssuer({
-  async open(){
-    const dir=issuerPath()
-    requireCase(!active)
-    active=true
+// Only the disposable checkout patch imports this transport. The isolated
+// browser server may send fixed operations to its test process over a private
+// local socket. It never accepts a database address, query or credentials.
+const statement='select bao_spec.purchase_confirmation($1,$2,$3,$4,$5,$6) as confirmation'
+export const checkoutFixture=createPortalIssuer({
+  async ownerDb(owner,run){
+    const channel=createConnection(issuerPath())
+    const stop=new AbortController()
+    channel.on('error',()=>stop.abort())
+    channel.on('close',()=>stop.abort())
+    channel.setTimeout(14000,()=>channel.destroy())
+    const input=createInterface({input:channel})
+    const lines=input[Symbol.asyncIterator]()
+    async function call(method,values){
+      requireCase(!stop.signal.aborted)
+      channel.write(JSON.stringify([method,values])+'\n')
+      const line=await lines.next()
+      requireCase(!line.done)
+      const response=JSON.parse(line.value)
+      requireCase(response.ok===true)
+      return response.value
+    }
     try{
-      // The same native Node package used by the isolated fixture must
-      // resolve its own WASM. A browser bundle rewrites its file URLs.
-      const fromWorkspace=process.getBuiltinModule('node:module').createRequire(join(process.cwd(),'package.json'))
-      const {PGlite}=fromWorkspace('@electric-sql/pglite')
-      const db=new PGlite(dir)
-      await db.waitReady
-      return db
-    }catch(error){active=false;throw error}
+      const assignment=await call('begin',owner)
+      const result=await run({
+        assignment,
+        async query(sql,values){
+          requireCase(sql===statement)
+          return {rows:[{confirmation:await call('pair',values)}]}
+        },
+        async facts(){
+          const facts=await call('facts',null)
+          return {...facts,invalidated:stop.signal}
+        },
+      })
+      await call('commit',null)
+      return result
+    }finally{
+      // Server-side close without an explicit commit always rolls back.
+      input.close()
+      channel.destroy()
+    }
   },
-  async evidence(sql,claim){
-    const {rows}=await sql.query('select sample from exercise_inspection where id=$1 and active',[claim.observed.sourceId])
-    const source=rows.length===1 && rows[0].sample
-    requireCase(source && same(source.authority,claim.authority))
-    return {...source,shop:{...source.shop,nowMs:Date.now()}}
+  async target(sql,owner,source){
+    const a=sql.assignment
+    requireCase(a.actorId===owner.actorId&&a.clientId===owner.clientId&&a.sourceId===source)
+    return a.dealId
   },
-  async close(db){
-    await db.close()
-    active=false
-  },
+  async evidence(sql){return sql.facts()},
+  now:()=>Date.now(),
 })

@@ -11,6 +11,19 @@ const tracks={product,commerce,finance,growth,enterprise}
 const base='87483f88980ba9a2ce25ae975ea8410ca56094b1'
 const perf='e101c8297b90c0f60157662c3f9fb981ac2296c7'
 const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
+// New, explicitly assigned slices of #9 and #11. Keep the inherited base
+// and performance snapshots intact and admit only these reviewed additions.
+const owners=[
+  [phase1,'fa6b6ab30b66615f07a9b4a8aa535b99ff7dcb9c',{
+    'scripts/phase1/purchase-confirmation.sql':'d1fa8fc0f6c69d49d0d4136dcb07cba3932315c0',
+    'scripts/phase1/sales-scope.sql':'ac7360d5390c036f7fd1fab292faaed56585a69c',
+    'tests/phase1-purchase-confirmation.test.mjs':'692fc9e674da771977ab523f7dc1ee56105a296d',
+  }],
+  [perf,'9174901cf0ef6c0e7be2694723e61b00de1f850a',{
+    'scripts/perf/jobs/draft.sql':'2e125b0a757297ecbc69f8c630b555c0174d65d5',
+    'tests/performance-draft.test.mjs':'ab33cd04fc123e1b983d036e149224c3d5f2c6c4',
+  }],
+]
 const fixed=/^[a-f0-9]{40}$/
 const isSample=['--html','--history','--sales'].includes(mode)
 if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--action-probe','--action-candidate','--reorder-candidate','--business-candidate','--purchase-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history','--sales'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
@@ -54,6 +67,17 @@ function applyDiff(contents){
 let tree
 try{
   git(['read-tree',result],index)
+  for (const [original,sha,expected] of owners){
+    assert.equal(git(['merge-base',original,sha]),original)
+    assert.deepEqual(files(original,sha).sort(),Object.keys(expected).sort())
+    for (const [file,hash] of Object.entries(expected)){
+      assert(!occupied.has(file)&&!git(['ls-tree',result,'--',file]),'Owner collision '+file)
+      assert.match(git(['ls-tree',sha,'--',file]),/^100644 blob /)
+      assert.equal(git(['rev-parse',sha+':'+file]),hash,'Review owner file '+file)
+      occupied.add(file)
+    }
+    applyDiff(execFileSync('git',['diff','--binary','--no-ext-diff',original,sha,'--'],{env,maxBuffer:1024*1024}))
+  }
   for (const [name,sha] of Object.entries(tracks)){
     assert.equal(git(['merge-base',sha,base]),base)
     assert.equal(git(['merge-base',sha,gate]),base,'A track now shares later commits with the integration branch')
