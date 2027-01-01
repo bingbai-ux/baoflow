@@ -4,6 +4,7 @@
 import {createHash,randomUUID} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
+import {todayInJapan} from '../src/lib/process/stages.ts'
 import {readCupFactoryFit} from '../src/lib/product/quality-quote.ts'
 
 /** @typedef {import('../src/lib/product/quality-quote.ts').ReadCupFactoryEvidence} Read */
@@ -93,7 +94,7 @@ export async function checkFactorySuspension(input){
         const auth=await staff.auth.getUser()
         check(!auth.error&&auth.data.user?.id===actorId,'same sales owner for site release')
         const clear=await staff.rpc('phase1_record_factory_review',{p_factory:factoryId,p_id:randomUUID(),
-          p_revision:7,p_review:{kind:'all',decision:'cleared',reviewed_on:new Date().toISOString().slice(0,10),
+          p_revision:7,p_review:{kind:'all',decision:'cleared',reviewed_on:todayInJapan(),
             evidence:'SYNTH-SITE-ONLY',action:'SYNTH-RELEASE'}})
         check(!clear.error&&clear.data===8,'record a separate synthetic site clearance')
         const latest=await staff.rpc('phase1_factory_choices',{}, {count:'exact'})

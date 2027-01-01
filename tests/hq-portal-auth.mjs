@@ -384,12 +384,17 @@ async function checkQuality(ctx,{a,q,f,v}){
         releaseRevision:release.revision,submissionId:release.submission_id,releaseVersion}
     })
     // The authorization and decision are independent synthetic records.
+    // The factory review dialog stamps its inspection in Japan. Neither
+    // an appointment nor a renewed order may predate that evidence.
+    const issuedOn=todayInJapan()
+    verify([selected,updated].every(row=>[row.audit,row.equipment,row.correction]
+      .every(doc=>doc.issuedOn<=issuedOn)),'factory decision follows both technical reviews')
     const reviewerId=randomUUID()
     const grant={scope:'cup-order-reapproval',dealId,orderId,factoryId:f.factory_id,reviewerId,id:randomUUID(),
-      revision:1,status:'verified',issuedOn:ctx.asOf,validThrough:updated.audit.validThrough}
+      revision:1,status:'verified',issuedOn,validThrough:updated.audit.validThrough}
     const authority={...grant,sha256:digest(grant)}
     const record={original:allocation,current:updated,lots:[target.lot],shipments,reviewerId,authority,decision:'approved',
-      id:randomUUID(),revision:1,status:'verified',issuedOn:ctx.asOf,validThrough:updated.audit.validThrough}
+      id:randomUUID(),revision:1,status:'verified',issuedOn,validThrough:updated.audit.validThrough}
     const renewal={...record,sha256:digest(record)}
     const reviewed={...revised,reapproval:async request=>same(request,scope)?[structuredClone(renewal)]:null,
       authority:async request=>same(request,scope)?[structuredClone(authority)]:null}
