@@ -31,6 +31,70 @@ export interface CreativeDispatch {
   }):Promise<{id:string}|null>
 }
 
+// These are two server-owned reads on the writer, not a cached supervisor
+// flag. The appointment points at the exact retirement edition for this
+// unstarted attempt. Each owner must hold its current record through ACK,
+// invalidate even on a temporary change and return null on an unresolved
+// earlier decision. No local process state can establish a durable stop.
+type HeldAttempt=Omit<Start,'appointmentId'|'appointmentRevision'> &
+  Pick<Pin,'transaction'|'invalidated'|'confirmed'> & Readonly<{retirementRevision:number}>
+export type AssignedDraftSources=Readonly<{
+  retirement(tx:Transaction):Promise<HeldAttempt & Pick<Pin,'legacyStopped'|'legacyInUse'>|null>
+  appointment(tx:Transaction):Promise<HeldAttempt & Start & Readonly<{action:'claim-draft'|'lookup'|'recover'}>|null>
+}>
+
+// Bind only the start capability. Original lookup has its own authorization
+// and must remain available if either of these owners cannot be reached.
+export function bindAssignedDraftPin(sources:AssignedDraftSources|null):CreativeDispatch['pin']{
+  const missing=async()=>null
+  if(typeof window!=='undefined'||!sources)return missing
+  const {retirement,appointment}=sources
+  if(typeof retirement!=='function'||typeof appointment!=='function'||Object.is(retirement,appointment))return missing
+  const bound=()=>sources.retirement===retirement&&sources.appointment===appointment
+  return async tx=>{
+    if(!tx||typeof tx.query!=='function'||!bound())return null
+    const stop=await retirement.call(sources,tx)
+    if(!stop||!bound())return null
+    const {jobId,ownerId,requestId,sourceId,revision,retirementRevision}=stop
+    if(typeof jobId!=='string'||!/^[1-9]\d*$/.test(jobId)||![ownerId,requestId,sourceId].every(canonicalId)||
+      !Number.isSafeInteger(revision)||revision<=0||!Number.isSafeInteger(retirementRevision)||retirementRevision<=0)return null
+    function hold(row:HeldAttempt){
+      const {invalidated,confirmed}=row
+      return ()=>row.transaction===tx&&row.invalidated===invalidated&&invalidated instanceof AbortSignal&&
+        !invalidated.aborted&&typeof confirmed==='function'&&row.confirmed===confirmed&&
+        row.jobId===jobId&&row.ownerId===ownerId&&row.requestId===requestId&&row.sourceId===sourceId&&
+        row.revision===revision&&row.attempt===0&&row.retirementRevision===retirementRevision
+    }
+    const held=hold(stop)
+    const stopped=()=>bound()&&held()&&stop.legacyStopped===true&&stop.legacyInUse===0
+    if(!stopped())return null
+    const work=await appointment.call(sources,tx)
+    if(!work||Object.is(work,stop)||!stopped())return null
+    const {appointmentId,appointmentRevision}=work
+    if(!canonicalId(appointmentId)||!Number.isSafeInteger(appointmentRevision)||appointmentRevision<=0)return null
+    const assigned=hold(work)
+    if(!assigned()||work.action!=='claim-draft')return null
+    const changed=new AbortController()
+    const invalidated=AbortSignal.any([stop.invalidated,work.invalidated,changed.signal])
+    const current=()=>{
+      if(!stopped()||!assigned()||work.action!=='claim-draft'||work.appointmentId!==appointmentId||
+        work.appointmentRevision!==appointmentRevision)changed.abort()
+      return !invalidated.aborted
+    }
+    return Object.freeze({
+      jobId,ownerId,requestId,sourceId,revision,attempt:0,appointmentId,appointmentRevision,
+      transaction:tx,action:'claim-draft',invalidated,
+      get legacyStopped(){return current()},
+      get legacyInUse(){return stop.legacyInUse},
+      confirmed(){
+        if(current()&&stop.confirmed()===true&&current()&&work.confirmed()===true&&current())return true
+        changed.abort()
+        return null
+      },
+    } as const)
+  }
+}
+
 export class AssignedClaimUnconfirmed extends Error {
   readonly next='lookupRecovery'
   constructor(){super('別の照会担当者が元の制作受付だけを確認してください')}

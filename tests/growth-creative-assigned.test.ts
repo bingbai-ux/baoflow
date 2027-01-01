@@ -3,7 +3,7 @@ import test from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
 import type { StaffScope } from '../src/lib/contracts/work'
 import { databaseTime } from '../src/lib/growth/clock'
-import { AssignedClaimUnconfirmed,bindCreativeDispatch,readAssignedDraftOriginal,type CreativeDispatch } from '../src/lib/growth/creative-assigned'
+import { AssignedClaimUnconfirmed,bindAssignedDraftPin,bindCreativeDispatch,readAssignedDraftOriginal,type CreativeDispatch } from '../src/lib/growth/creative-assigned'
 import type { Transaction } from '../src/lib/growth/crm-save'
 import { connectIssuedCreativeService,type CreativeIssuer } from '../src/lib/growth/creative-issuer'
 import type { AssignedCreative } from '../src/lib/growth/creative-owner'
@@ -71,6 +71,37 @@ test('別接続で任命元が保持する受付だけを照合し、後着の�
   withdraw=true
   await assert.rejects(match(second,original))
   assert.deepEqual([reads,claims],[6,0])
+})
+
+test('制作の取得は同じ未着手の受付・停止版・作業任命を確定応答まで別々に確認する',async()=>{
+  const tx:Transaction={query:async()=>assert.fail('取得前の照合でジョブには触れない')}
+  const retired=new AbortController(),assigned=new AbortController()
+  const stop={...original,transaction:tx,attempt:0 as const,retirementRevision:7,legacyStopped:true,legacyInUse:0,
+    invalidated:retired.signal,confirmed:():boolean|null=>true}
+  const work={...original,transaction:tx,attempt:0 as const,retirementRevision:7,action:'claim-draft' as const,
+    invalidated:assigned.signal,confirmed:()=>true}
+  const pin=bindAssignedDraftPin({retirement:async()=>stop,appointment:async()=>work})
+  assert.equal(await bindAssignedDraftPin(null)(tx),null)
+  assert.equal(await pin({...tx}),null)
+  stop.legacyInUse=1
+  assert.equal(await pin(tx),null)
+  stop.legacyInUse=0
+  for(const grant of [null,{...work,action:'lookup' as const},{...work,retirementRevision:6},{...work,requestId:id(816)}]){
+    assert.equal(await bindAssignedDraftPin({retirement:async()=>stop,appointment:async()=>grant})(tx),null)
+  }
+  const live=await pin(tx)
+  assert.ok(live?.legacyStopped&&live.confirmed())
+  work.appointmentRevision++
+  assert.equal(live.legacyStopped,false)
+  assert.ok(live.invalidated.aborted)
+  const uncertain=await bindAssignedDraftPin({retirement:async()=>({...stop,confirmed:()=>null}),appointment:async()=>work})(tx)
+  assert.ok(uncertain?.legacyStopped)
+  assert.equal(uncertain.confirmed(),null)
+  assert.ok(uncertain.invalidated.aborted)
+  const active=await pin(tx)
+  retired.abort()
+  assert.ok(active?.invalidated.aborted)
+  assert.equal(await pin(tx),null)
 })
 
 // Invoked by the isolated #11 + #16 review with the existing candidate.sql,
@@ -148,12 +179,18 @@ export async function verifyAssignedDraft(candidate:string,draft:string,
           assert.equal(tx,connection)
           return {...original,invalidated,jobId:mode==='wrong'?'99':original.jobId}
         },
-        async pin(tx){
-          assert.equal(tx,connection)
-          return {...original,transaction:tx,action:'claim-draft',attempt:0,
-            appointmentRevision:mode==='old'?1:2,legacyStopped:true,legacyInUse:0,
-            invalidated:worker.signal,confirmed:()=>mode==='unknown'?null:committed}
-        },
+        pin:bindAssignedDraftPin({
+          async retirement(tx){
+            assert.equal(tx,connection)
+            return {jobId:'1',ownerId,requestId,sourceId:campaignId,revision:2,attempt:0,transaction:tx,
+              retirementRevision:7,legacyStopped:true,legacyInUse:0,invalidated,confirmed:()=>committed}
+          },
+          async appointment(tx){
+            assert.equal(tx,connection)
+            return {...original,transaction:tx,action:'claim-draft',attempt:0,retirementRevision:7,
+              appointmentRevision:mode==='old'?1:2,invalidated:worker.signal,confirmed:()=>mode==='unknown'?null:committed}
+          },
+        }),
       }
       const planning={plan:async()=>plan,permit:async()=>permit}
       const service:CreativeIssuer['service']={
