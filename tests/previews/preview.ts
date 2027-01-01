@@ -6,7 +6,7 @@ import { readFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-export type Preview = 'product' | 'commerce' | 'finance' | 'growth' | 'handoff' | 'hq-history'
+export type Preview = 'product' | 'commerce' | 'finance' | 'growth' | 'handoff' | 'hq-history' | 'hq-sales'
 const styles = ['design-system/fc-tokens.css', 'src/styles/workspace.css', 'src/styles/task-guidance.css']
 const reset = `*{box-sizing:border-box}body,h1,h2,h3,p,ul,ol,dl,dd,figure{margin:0}
   button,select,input,textarea{font:inherit;color:inherit}button:enabled,summary{cursor:pointer}
@@ -59,7 +59,7 @@ async function historyScreen(withRecipient=false){
 
 export async function previewHtml(name: Preview, recipient=false) {
   if(recipient)assert.equal(name,'hq-history')
-  if (!['product','commerce','finance','growth','handoff','hq-history'].includes(name)) throw Error('Unknown exercise')
+  if (!['product','commerce','finance','growth','handoff','hq-history','hq-sales'].includes(name)) throw Error('Unknown exercise')
   // Only the explicit integration run needs the five independent review branches.
   const history=name==='hq-history'
   const screens = history ? await historyScreen(recipient) : name === 'handoff' ? `import Product,{blankShape} from './tests/previews/product'
@@ -108,7 +108,7 @@ export async function previewHtml(name: Preview, recipient=false) {
   const mark=name==='handoff'||history?'':`<header class="preview-bar"><span aria-hidden="true" class="login-mark">B</span><strong>BAO Connect</strong>
   <span>模擬データ · 外部送信なし</span></header>`
   return `<!doctype html><html lang="ja"><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="${policy}">
-  <meta name="viewport" content="width=device-width,initial-scale=1"><title>BAO Connect · ${history?'再注文の見本':'検証用'}</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1"><title>BAO Connect · ${history?'再注文の見本':name==='hq-sales'?'営業の引取と次の対応':'検証用'}</title>
   <style>${[reset,...sheets,...extra].join('\n').replace(/<\/style/gi,'<\\/style')}</style>
   <body class="preview">${mark}<div id="root"></div>
   <script>${script.text.replace(/<\/script/gi,'<\\/script')}</script></body></html>`

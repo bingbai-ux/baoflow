@@ -12,10 +12,10 @@ const base='87483f88980ba9a2ce25ae975ea8410ca56094b1'
 const perf='e101c8297b90c0f60157662c3f9fb981ac2296c7'
 const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 const fixed=/^[a-f0-9]{40}$/
-const isSample=mode==='--html'||mode==='--history'
-if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--action-probe','--action-candidate','--reorder-candidate','--business-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
+const isSample=['--html','--history','--sales'].includes(mode)
+if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--action-probe','--action-candidate','--reorder-candidate','--business-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history','--sales'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
     process.argv.length!==(isSample?9:8)||isSample&&!out?.endsWith('.html')){
-  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--action-probe|--action-candidate|--reorder-candidate|--business-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
+  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--action-probe|--action-candidate|--reorder-candidate|--business-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history|--sales <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
 }
 const env={PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,LANG:process.env.LANG,
   NEXT_TELEMETRY_DISABLED:'1',SUPABASE_TELEMETRY_DISABLED:'1',GIT_TERMINAL_PROMPT:'0'}
@@ -26,7 +26,7 @@ assert.equal(git(['status','--porcelain','--untracked-files=no']),'','Commit or 
 assert.equal(git(['merge-base',gate,base]),base)
 assert.equal(git(['merge-base',base,phase1]),phase1)
 const files=(a,b)=>git(['diff','--no-renames','--name-only',a,b]).split('\n')
-const images=/^docs\/(?:hq\/(?:cup-wide|cup-phone|compare|cart|growth|guide|case|portal|stock|finance|receipt|sites)|hq-history\/(?:order|expiry|portal-wide|repeat-wide|review-mobile|quote-mobile))\.png$/
+const images=/^docs\/(?:hq\/(?:cup-wide|cup-phone|compare|cart|growth|guide|case|portal|stock|finance|receipt|sites)|hq-history\/(?:order|expiry|portal-wide|repeat-wide|review-mobile|quote-mobile)|hq-sales\/(?:review-wide|plan-mobile|lookup-mobile))\.png$/
 const changed=files(base,gate)
 for(const file of changed.filter(f=>images.test(f))){
   assert.match(git(['ls-tree',gate,'--',file]),/^100644 blob /)
@@ -222,7 +222,7 @@ if(mode!=='--tree'){
       execFileSync(process.execPath,['--import','tsx','--input-type=module','-e',
         "import {writeFile} from 'node:fs/promises'; import {previewHtml} from './tests/previews/preview.ts'; "+
         "await writeFile(process.argv[1],await previewHtml(process.argv[2]),{flag:'wx'})",destination,
-        mode==='--history'?'hq-history':'handoff'],
+        mode==='--history'?'hq-history':mode==='--sales'?'hq-sales':'handoff'],
         {env,cwd:path,stdio:'inherit'})
       console.log('Offline file',destination)
     }

@@ -53,16 +53,23 @@ for(const file of screenshots){
   assert([320,360,390,1280].includes(data.readUInt32BE(16)),file)
 }
 assert.equal(doc.split('\n').filter(l=>/^\| \[.+?\]\(hq\/.+?\.png\) \| #/.test(l)).length,10)
-// History is an independent optional exercise, outside the original 11 entries.
-const historyImages=['order','expiry','portal-wide','repeat-wide','review-mobile','quote-mobile'].map(name=>'docs/hq-history/'+name+'.png')
-assert.deepEqual([...files].filter(f=>f.startsWith('docs/hq-history/')).sort(),[...historyImages].sort())
-for(const [index,file] of historyImages.entries()){
-  const data=readFileSync(file)
-  const hash=createHash('sha256').update(data).digest('hex')
-  assert(data.length>1000&&data.length<500000&&data.toString('hex',0,8)==='89504e470d0a1a0a',file)
-  assert.deepEqual([data.readUInt32BE(16),data.readUInt32BE(20)],[[1280,900],[390,844],[1280,900],[1280,900],[390,924],[390,844]][index],file)
-  assert(doc.split('\n').some(line=>line.includes(']('+file.slice(5)+')')&&line.includes(hash)),file)
+// These exercises are separate from the 11 regular entries and from each other.
+function checkExercise(group,images) {
+  const prefix='docs/hq-'+group+'/'
+  const paths=Object.keys(images).map(name=>prefix+name+'.png')
+  assert.deepEqual([...files].filter(f=>f.startsWith(prefix)).sort(),[...paths].sort())
+  for(const [name,dimensions] of Object.entries(images)){
+    const file=prefix+name+'.png'
+    const data=readFileSync(file)
+    const hash=createHash('sha256').update(data).digest('hex')
+    assert(data.length>1000&&data.length<500000&&data.toString('hex',0,8)==='89504e470d0a1a0a',file)
+    assert.deepEqual([data.readUInt32BE(16),data.readUInt32BE(20)],dimensions,file)
+    assert(doc.split('\n').some(line=>line.includes(']('+file.slice(5)+')')&&line.includes(hash)),file)
+  }
 }
+checkExercise('history',{order:[1280,900],expiry:[390,844],'portal-wide':[1280,900],
+  'repeat-wide':[1280,900],'review-mobile':[390,924],'quote-mobile':[390,844]})
+checkExercise('sales',{'review-wide':[1280,900],'plan-mobile':[390,844],'lookup-mobile':[390,844]})
 // Check the actual review menu against the ledger, including the interactive-only study.
 const navigation=readFileSync('tests/previews/hq-navigation.tsx','utf8').split('const entries={')[1]?.split('} as const')[0]
 const menu=Array.from(navigation?.matchAll(/^  \w+:\['([^']+)'/gm)??[],m=>m[1])
@@ -142,6 +149,6 @@ function visit(file){
   done.add(file)
 }
 for(const file of input)visit(file)
-console.log('Verified 6 separate history images against the linked digests')
+console.log('Verified separate history and sales images against the linked digests')
 console.log('Verified',ids.length,'IDs,',menu.length,'mock entries,',screenshots.length,'images,',
   input.length,'source files,',Array.from(graph.values()).flat().length,'runtime links,',erased,'type links, no new routes or migrations')
