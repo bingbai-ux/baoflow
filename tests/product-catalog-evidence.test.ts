@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { adoptedCup, book, otherId, digest, filmProposal } from './fixtures/product-adoption'
+import { adoptedCup, book, otherId, digest, filmEditions, filmProposal } from './fixtures/product-adoption'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { CupDesigner } from '../src/components/product/cup-designer'
 import { cupReplyExample } from './fixtures/product-reply'
@@ -215,6 +215,88 @@ test('フィルムの材質・幅・厚みと最低数量を一度登録。図�
   source=null
   assert.equal((await candidate(preview)).state,'held')
   assert.deepEqual([writes,decisions],[1,0])
+})
+
+test('フィルムの図面は登録済みの同一規格に別版で追加。社内比較の採用後も元の登録が必要',async()=>{
+  const {base,next,id}=await filmEditions()
+  let role='admin',actor=id(24),source=base
+  const db={auth:{getUser:async()=>({data:{user:{id:actor}}})},
+    from:()=>({select:()=>({eq:()=>({count:1,data:[{id:actor,role}]})})})} as unknown as SupabaseClient
+  type Entry=NonNullable<Awaited<ReturnType<FilmCatalogStore['read']>>>
+  const records=new Map<string,Entry>()
+  const store:FilmCatalogStore={
+    read:async key=>records.get(key)??null,forQuote:async()=>null,
+    proposal:async key=>source.id===key?source:null,
+    async register(expected,by){
+      if(by!==actor||records.has(expected.id))return 'conflict'
+      assert.deepEqual(expected,source)
+      if(expected.registration)assert.deepEqual(records.get(base.id),{original:base,decision:null})
+      records.set(expected.id,{original:structuredClone(expected),decision:null})
+      return 'saved'
+    },
+    async decide(expected,decision){
+      assert.deepEqual(records.get(base.id),{original:base,decision:null})
+      assert.deepEqual(expected,records.get(next.id))
+      assert.equal(decision.actorId,actor)
+      records.set(next.id,{...expected,decision})
+      return 'saved'
+    },
+  }
+  const {candidate,review}=bindFilmCatalog(db,store)
+  const inspect={id:next.id,action:'inspect'} as const
+  source=next
+  assert.equal((await candidate(inspect)).state,'held')
+  async function register(item:FilmCatalogOriginal){
+    source=item
+    const check=await candidate({id:item.id,action:'inspect'})
+    assert.equal(check.state,'candidate')
+    const save={id:item.id,action:'register',candidateKey:check.candidateKey} as const
+    const result=await candidate(save)
+    assert.equal(result.state,'registered')
+    assert.deepEqual(await candidate(save),result)
+  }
+  await register(base)
+  const original=await review({id:base.id,action:'inspect'})
+  assert.equal(original.state,'review')
+  assert.equal((await review({id:base.id,action:'adopt',reviewKey:original.reviewKey})).state,'held')
+  for(const item of [{...next,id:base.id},{...next,registration:undefined},{...next,diagram:null},
+    {...next,diagram:{...next.diagram!,version:'C'}},{...next,expiresAt:'2101-01-01T00:00:00Z'}]){
+    source=item
+    assert.equal((await candidate({id:item.id,action:'inspect'})).state,'held')
+  }
+  source=next
+  for(const row of [{page:2},{row:3},{version:'F2'},{specRevision:id(26)},{quantityUnit:'m' as const}]){
+    records.set(base.id,{original:{...base,row:{...base.row,...row}},decision:null})
+    assert.equal((await candidate(inspect)).state,'held')
+  }
+  records.set(base.id,{original:base,decision:null})
+  await register(next)
+  assert.equal(records.size,2)
+  const checked=await review(inspect)
+  assert.equal(checked.state,'review')
+  assert.equal(checked.checked.state,'checked')
+  const adopt={id:next.id,action:'adopt',reviewKey:checked.reviewKey} as const
+  role='sales'
+  assert.equal((await review(adopt)).state,'held')
+  role='admin'
+  actor=id(25)
+  assert.equal((await review(adopt)).state,'held')
+  actor=id(24)
+  records.set(base.id,{original:{...base,minimumUnits:200},decision:null})
+  assert.equal((await review(adopt)).state,'held')
+  assert.equal(records.get(next.id)?.decision,null)
+  records.set(base.id,{original:base,decision:null})
+  const result=await review(adopt)
+  assert.equal(result.state,'adopted')
+  assert.deepEqual([result.drawingVerified,result.physicalVerified,result.rightsVerified,
+    result.publish,result.purchase,result.manufacture],[false,false,false,false,false,false])
+  assert.deepEqual(records.get(base.id),{original:base,decision:null})
+  assert.equal(records.get(next.id)?.decision?.action,'adopt')
+  records.delete(base.id)
+  const missing=await bindFilmCatalog(db,store).review(inspect)
+  assert.equal(missing.state,'review')
+  assert.equal(missing.checked.state,'held')
+  assert.doesNotMatch(JSON.stringify(missing),/sha256|pdf|reading/)
 })
 
 test('登録済み紙カップの図面と許可は別版に追加し、採用後も見積の指定と元の登録を照合する',async()=>{

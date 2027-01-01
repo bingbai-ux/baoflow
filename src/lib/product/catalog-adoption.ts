@@ -22,17 +22,18 @@ type Authority = Pick<Located, 'factoryId'|'specRevision'|'sha256'> & Readonly<{
 }>
 // The adapter attests to the current *originals*, including drawing custody
 // and the intersection of their validity periods. This is not a form payload.
-type CatalogBasis = Readonly<{
-  id:string; current:boolean; published:boolean; validFrom:string; expiresAt:string
+type RegisteredEdition=Readonly<{id:string;validFrom:string;expiresAt:string}>
+type CatalogBasis = RegisteredEdition & Readonly<{
+  current:boolean; published:boolean
   row:Pick<Located,'factoryId'|'version'|'page'|'row'>; pdf:Uint8Array|null
+  // Only the supplier-side owner may link newly arrived evidence to one
+  // registered candidate. Never take this pointer from the reviewer.
+  registration?:RegisteredEdition
 }>
 export type CupCatalogOriginal = CatalogBasis & Readonly<{
   row:Located; reading:Reading; cartonCells:readonly CupCatalogCell<'approved'>[]
   product:Product; carton:FactoryPacking & {materialRevision?:string}; minimumUnits:number
   material?:CupMaterial
-  // A later supplier edition can add the drawing to one registered item.
-  // The owner supplies this reference, never the request or the buyer.
-  registration?:Pick<CatalogBasis,'id'|'validFrom'|'expiresAt'>
   drawing:Drawing|null; rights:Authority|null
   // Optional for ordinary catalog records. If present, these dimensions
   // and the exact material are included in the administrator's fingerprint.
@@ -242,21 +243,29 @@ async function inspectSpecification(o:CupCatalogOriginal) {
 
 // Only add previously missing evidence. Compare the complete registered row,
 // including the actual PDF, material and carton, not just the SKU or labels.
-async function matchesRegistration(o:CupCatalogOriginal,store:Pick<PrintCatalog,'read'>){
+async function linkedEdition<T extends CatalogBasis>(o:T,store:Pick<CatalogDecisions<T>,'read'>,
+  additions:(base:T)=>Partial<T>|null){
   const {registration,...edition}=o
   if(registration===undefined)return true
-  if(!registration||!id(registration.id)||registration.id===o.id||!o.material||
+  if(!registration||!id(registration.id)||registration.id===o.id||
     !(productTimestamp(registration.validFrom)<=productTimestamp(o.validFrom)&&
       productTimestamp(o.expiresAt)<=productTimestamp(registration.expiresAt)))return false
   const prior=structuredClone(await store.read(registration.id))
   if(!prior||prior.decision!==null||!currentCatalog(prior.original))return false
   const base=prior.original
-  if(base.registration!==undefined||base.drawing!==null||base.rights!==null||
-    base.product.specification.drawing!==null||(base.studio&&!same(base.studio,o.studio)))return false
-  const expected={...base,id:o.id,validFrom:o.validFrom,expiresAt:o.expiresAt,drawing:o.drawing,rights:o.rights,
-    product:{...base.product,specification:{...base.product.specification,drawing:o.product.specification.drawing}},
-    ...(o.studio?{studio:o.studio}:{})}
-  return same(registration,{id:base.id,validFrom:base.validFrom,expiresAt:base.expiresAt})&&same(edition,expected)
+  if(base.registration!==undefined||!same(registration,{id:base.id,validFrom:base.validFrom,expiresAt:base.expiresAt}))return false
+  const extra=additions(base)
+  return !!extra&&same(edition,{...base,id:o.id,validFrom:o.validFrom,expiresAt:o.expiresAt,...extra})
+}
+
+function matchesRegistration(o:CupCatalogOriginal,store:Pick<PrintCatalog,'read'>){
+  return linkedEdition(o,store,base=>{
+    if(!o.material||base.drawing!==null||base.rights!==null||base.product.specification.drawing!==null||
+      (base.studio&&!same(base.studio,o.studio)))return null
+    return {drawing:o.drawing,rights:o.rights,
+      product:{...base.product,specification:{...base.product.specification,drawing:o.product.specification.drawing}},
+      ...(o.studio?{studio:o.studio}:{})}
+  })
 }
 
 async function unchangedCup(entry:Entry<CupCatalogOriginal>,store:Pick<PrintCatalog,'read'>){
@@ -510,13 +519,22 @@ export interface FilmCatalogStore extends CatalogDecisions<FilmCatalogOriginal>,
   forQuote(key:FilmLineKey):Promise<readonly FilmLink[]|null>
 }
 const filmOnly={...restricted,drawingVerified:false,physicalVerified:false,rightsVerified:false} as const
-async function inspectFilm(o:FilmCatalogOriginal){
+function matchesFilmRegistration(o:FilmCatalogOriginal,store:Pick<FilmCatalogStore,'read'>){
+  return linkedEdition(o,store,base=>{
+    if(base.diagram!==null||base.specification.drawing!==null)return null
+    // A drawing does not fill in missing roll properties or change the unit.
+    return {diagram:o.diagram,specification:{...base.specification,drawing:o.specification.drawing}}
+  })
+}
+
+async function inspectFilm(o:FilmCatalogOriginal,store:Pick<FilmCatalogStore,'read'>){
   if(o.purpose!=='film-comparison' || !currentCatalog(o))return held('source')
   const {row,diagram,specification,minimumUnits}=o
   const draft=await draftFactoryFilm(row,o.pdf,o.reading,specification,minimumUnits)
   if(draft.state!=='draft')return held('specification')
   if(!diagram || !id(diagram.id) || typeof diagram.sha256!=='string' ||
     !artworkDigest.test(diagram.sha256) || diagram.version!==specification.drawing?.version)return held('drawing')
+  if(!await matchesFilmRegistration(o,store))return held('changed')
   return {state:'checked',unit:row.quantityUnit,minimumUnits,sku:row.sku,
     fields:{...specification.fields},...filmOnly} as const
 }
@@ -524,7 +542,8 @@ async function inspectFilm(o:FilmCatalogOriginal){
 export function bindFilmCatalog(db:SupabaseClient,store?:FilmCatalogStore|null){
   const decisions=catalogDecisions(db,store,inspectFilm)
   async function candidate(input:CandidateIntent){
-    const result=await catalogCandidate(db,store,input,'film-candidate',async o=>{
+    const result=await catalogCandidate(db,store,input,'film-candidate',async(o,source)=>{
+      if(o.registration!==undefined)return inspectFilm(o,source)
       if(o.purpose!=='film-comparison'||o.diagram!==null||!o.pdf||!o.reading||!o.current||!o.published)return held('source')
       if(!currentCatalog(o))return held('expired')
       const draft=await draftFilmCandidate(o.row,o.pdf,o.reading,o.specification,o.minimumUnits)
@@ -533,7 +552,7 @@ export function bindFilmCatalog(db:SupabaseClient,store?:FilmCatalogStore|null){
       const {layers,width,thickness}=specification.fields
       return {sku:row.sku,specRevision:row.specRevision,unit:row.quantityUnit,minimumUnits,
         fields:{layers,width,thickness},pendingFields:specIssues(specification)}
-    })
+    },matchesFilmRegistration)
     return {...result,...filmOnly}
   }
   async function review(intent:Intent){
@@ -559,7 +578,8 @@ export function bindFilmCatalog(db:SupabaseClient,store?:FilmCatalogStore|null){
         original.row.quantityUnit!==line.key.quantityUnit || original.minimumUnits!==line.minimumUnits ||
         !same(original.specification,line.specification) || !same(original.diagram,line.diagram))return blocked
       if(!same(links,await store.forQuote({...line.key})) || !same(current.entry,await store.read(decision.originalId)) ||
-        !same(line,await selectedFilmLine(db,selected)) || !same(selection,selected) || !currentCatalog(original))return blocked
+        !same(line,await selectedFilmLine(db,selected)) || !same(selection,selected) ||
+        !await matchesFilmRegistration(original,store) || !currentCatalog(original))return blocked
       return {state:'adopted',decisionId:decision.id,questions:line.questions,...filmOnly} as const
     }catch{return blocked}
   }

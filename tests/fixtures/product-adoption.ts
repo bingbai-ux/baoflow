@@ -47,6 +47,38 @@ export async function filmProposal(){
   return {proposal,cells,fields,id}
 }
 
+// The full roll row and the later drawing are independent synthetic documents.
+// The shorter filmProposal above still lacks the other roll specifications.
+export async function filmEditions(){
+  const id=(n:number)=>'40000000-0000-4000-8000-'+String(n).padStart(12,'0')
+  const catalog=await PDFDocument.create(),page=catalog.addPage([1350,800])
+  const properties:[string,string|number,string,string?][]=[
+    ['layers','PET/PE',''],['width',350,'mm'],['thickness',60,'µm'],['pitch',200,'mm'],['length',500,'m'],
+    ['weight',10,'kg'],['outer',230,'mm'],['core',76,'mm'],['side','外巻き','','outside'],
+    ['winding','図面で指定','','see drawing'],['view','print up',''],['seal','inside PE',''],['machine','TEST',''],
+    ['tape','なし','','none'],['splice',0,''],['mark','left 5mm',''],['diagram','ROLL-TEST-B',''],['use','dry food',''],
+  ]
+  page.drawText('SKU | '+properties.map(([field,,unit])=>field+' '+unit).join(' | ')+' | minimum kg',{y:700,size:9})
+  page.drawText('ROLL-350 | '+properties.map(([,value,,label])=>label??String(value)).join(' | ')+' | 100',{y:680,size:9})
+  const pdf=await catalog.save()
+  const row={kind:'synthetic' as const,factoryId:id(1),version:'F1',sha256:digest(pdf),page:1,row:2,
+    sku:'ROLL-350',specRevision:id(20),quantityUnit:'kg' as const}
+  const fields=Object.fromEntries(properties.map(([key,value])=>[key,value]))
+  const cells=properties.concat([['minimumUnits',100,'kg']]).map(([field,value,unit],i)=>
+    ({...row,field,value:String(value),unit,column:i+2,legible:true}))
+  const base:FilmCatalogOriginal={id:id(21),current:true,published:true,purpose:'film-comparison',
+    validFrom:'2026-01-01T00:00:00Z',expiresAt:'2100-01-01T00:00:00Z',pdf,row,reading:{from:1,to:1,cells},
+    diagram:null,specification:{...emptySpec('film'),fields},minimumUnits:100}
+  const drawing=await PDFDocument.create()
+  drawing.addPage().drawText('Synthetic comparison only: ROLL-TEST-B / left 5mm')
+  const next:FilmCatalogOriginal={...structuredClone(base),id:id(22),
+    validFrom:'2026-10-01T00:00:00Z',expiresAt:'2099-01-01T00:00:00Z',
+    registration:{id:base.id,validFrom:base.validFrom,expiresAt:base.expiresAt},
+    diagram:{id:id(23),version:'B',sha256:digest(await drawing.save())},
+    specification:{...structuredClone(base.specification),drawing:{number:'ROLL-TEST',version:'B',position:'left'}}}
+  return {base,next,id}
+}
+
 export async function adoptedCup(drawingDigest='9'.repeat(64)){
   // All records, including the approval and permission, are simulated in memory.
   const {a,first,bytes}=await book()
