@@ -4,8 +4,7 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import type { StaffScope } from '../../src/lib/contracts/work'
-import { caseCampaign } from '../../src/lib/growth/campaign-case'
-import { createIssuedCampaignSource } from '../../src/lib/growth/creative-issuer'
+import { connectCaseCampaign } from '../../src/lib/growth/creative-issuer'
 import { databaseTime } from '../../src/lib/growth/clock'
 import { createCaseCreativeHandoff } from '../../src/lib/growth/creative-handoff'
 import { createCreativeLibrary, type CreativeLibraryRecords } from '../../src/lib/growth/creative-library'
@@ -198,14 +197,14 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
   }
   function readSummary(identify:Identify,expected:StaffScope,edition:typeof initial,assets:AssignedCreative['assets'],
     crm:Pick<ExerciseDB,'query'>|undefined,publication:NonNullable<AssignedCreative['publication']>,media=records){
-    const source=createIssuedCampaignSource(async(login,selected)=>{
+    const lookup=connectCaseCampaign(dealId,expected.actorId,async(login,selected)=>{
       if(login.actor!==expected.actorId||selected!==dealId)return null
       const {host,session}=sources(expected,edition,assets,crm,publication,media)
       if(!host.quota)return null
       const issued={dealId,invalidated,service:{...host,quota:host.quota}}
       return {session,read:()=>approval===host.approval?issued:null}
     },identify)
-    return caseCampaign(dealId,expected.actorId,source,identify)
+    return lookup()
   }
   function connection(identify:Identify,expected:StaffScope,edition=initial,assets?:AssignedCreative['assets'],
     crm?:Pick<ExerciseDB,'query'>){

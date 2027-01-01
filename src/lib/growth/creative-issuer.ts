@@ -1,7 +1,7 @@
 // Private case service. Pin the set of issuers, never the data they return.
 // Each owner still reads its own current original on the supplied transaction.
 import { staffForLeads } from '../leads/repository'
-import type { CampaignSummarySource } from './campaign-case'
+import { caseCampaign, type CampaignCaseDisplay, type CampaignSummarySource } from './campaign-case'
 import { stableRecord } from './archive'
 import { readAssignedDraftOriginal, type CreativeDispatch } from './creative-assigned'
 import { connectCreativeService } from './creative-owner'
@@ -234,6 +234,17 @@ export type CreativeCampaignIssuer=Pick<CreativeIssuer,'dealId'|'invalidated'> &
 type ResolveCampaign=(...args:Parameters<CampaignSummarySource>)=>Promise<Readonly<{
   session:CreativeSession;read:()=>CreativeCampaignIssuer|null
 }>|null>
+
+// Bind only the server-selected case and viewer. Each opening, including
+// the breakdown, resolves the current login and issuer without caching a view.
+export function connectCaseCampaign(dealId:string,actorId:string,resolve:ResolveCampaign|null,
+  identify=staffForLeads):()=>Promise<CampaignCaseDisplay>{
+  const source=resolve&&createIssuedCampaignSource(resolve,identify)
+  return async function lookup(){
+    if(arguments.length||!source)return {state:'hidden'}
+    return caseCampaign(dealId,actorId,source,identify)
+  }
+}
 
 export function createIssuedCampaignSource(resolve:ResolveCampaign,identify=staffForLeads):CampaignSummarySource{
   return async(login,dealId)=>{
