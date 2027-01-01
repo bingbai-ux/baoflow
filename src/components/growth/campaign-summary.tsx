@@ -8,6 +8,9 @@ import { WorkDialog } from '../ui/work-dialog'
 import './campaign-summary.css'
 
 export type CampaignSummaryView=CampaignCaseDisplay
+// One-way notification from the host. No case IDs, amounts or permission
+// decisions travel in this event. A fresh server lookup is the only way back.
+const invalidationEvent='bao:campaign-invalidated'
 type Matched=Extract<CampaignSummaryView,{state:'matched'}>
 type Props={initial:CampaignSummaryView;lookupAction:()=>Promise<CampaignSummaryView>}
 type Panel={source:CampaignSummaryView;view:CampaignSummaryView;phase:'summary'|'loading'|'details'}
@@ -65,10 +68,13 @@ export function CampaignLedger({lookupAction}:Pick<Props,'lookupAction'>){
     if(!ledger)return
     const info=ledger.closest('#case-info')
     let generation=0,open=false
-    function hide(){
+    function discard(){
       generation++
-      open=false
       show(null)
+    }
+    function hide(){
+      open=false
+      discard()
     }
     const sync=()=>{
       const visible=ledger.open&&!info?.hasAttribute('hidden')&&!document.hidden
@@ -80,12 +86,16 @@ export function CampaignLedger({lookupAction}:Pick<Props,'lookupAction'>){
         if(generation===key)show(data)
       },()=>{if(generation===key)show({state:'hidden'})})
     }
+    // Keep the current opening consumed. In particular, a duplicate pageshow
+    // cannot initiate a read while the revoked ledger is still on screen.
+    const invalidate=()=>flushSync(discard)
     const leave=()=>flushSync(hide)
     const visible=()=>{if(document.hidden)leave();else sync()}
     const watch=new MutationObserver(sync)
     watch.observe(ledger,{attributes:true,attributeFilter:['open']})
     if(info)watch.observe(info,{attributes:true,attributeFilter:['hidden']})
     document.addEventListener('visibilitychange',visible)
+    window.addEventListener(invalidationEvent,invalidate)
     window.addEventListener('pagehide',leave)
     window.addEventListener('pageshow',sync)
     sync()
@@ -93,6 +103,7 @@ export function CampaignLedger({lookupAction}:Pick<Props,'lookupAction'>){
       generation++
       watch.disconnect()
       document.removeEventListener('visibilitychange',visible)
+      window.removeEventListener(invalidationEvent,invalidate)
       window.removeEventListener('pagehide',leave)
       window.removeEventListener('pageshow',sync)
     }

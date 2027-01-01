@@ -19,16 +19,25 @@ const corrected:Matched={...current,actual:{...current.actual,acquisitionJpy:124
 
 // Mount only the component and its existing dialog. No dev server, account
 // or API. Keep each read pending until we have inspected the intervening DOM.
-test('案件別の採算は照会中に古い金額を隠し、内訳と本体を同じ照合結果に切り替える',async()=>{
+test('案件別の採算は照会中に古い金額を隠し、内訳と本体を同じ照合結果に切り替える',async t=>{
   const bundle=buildSync({bundle:true,write:false,jsx:'automatic',outdir:'memory',stdin:{
     resolveDir:process.cwd(),loader:'tsx',contents:`
       import {createRoot} from 'react-dom/client'
       import {flushSync} from 'react-dom'
-      import {CampaignSummary} from './src/components/growth/campaign-summary'
+      import {CampaignLedger,CampaignSummary} from './src/components/growth/campaign-summary'
       const root=createRoot(document.querySelector('#case'))
       const lookup=()=>new Promise((resolve,reject)=>{
         window.addEventListener('answer',e=>e.detail==='error'?reject(Error()):resolve(e.detail),{once:true})
       })
+      let reads=0
+      const read=()=>new Promise(resolve=>{
+        const n=++reads
+        document.body.dataset.reads=String(n)
+        window.addEventListener('reply-'+n,e=>resolve(e.detail),{once:true})
+      })
+      window.addEventListener('ledger',()=>flushSync(()=>root.render(
+        <div id="case-info"><details open><summary>案件情報</summary><CampaignLedger lookupAction={read}/></details></div>
+      )))
       window.addEventListener('display',e=>flushSync(()=>root.render(
         <CampaignSummary initial={e.detail} lookupAction={lookup}/>
       )))
@@ -100,5 +109,57 @@ test('案件別の採算は照会中に古い金額を隠し、内訳と本体�
     await send('answer',corrected)
     await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>resolve())))
     assert.equal(await section.innerHTML(),'')
+
+    await t.test('開いたままの任命失効で内訳と金額を消し、再入場後も前の照会応答を使わない',async()=>{
+      const heading=section.locator('summary')
+      const reads=()=>page.locator('body').getAttribute('data-reads')
+      const reopen=async()=>{await heading.click();await heading.click()}
+      const reply=async(n:number,data:CampaignSummaryView)=>{
+        await send('reply-'+n,data)
+        await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>resolve())))
+      }
+      const invalidate=async()=>{
+        // Even a fabricated payload can only hide the section. Removal must
+        // be synchronous, including the modal rendered inside the ledger.
+        const absent=await page.evaluate(detail=>{
+          window.dispatchEvent(new CustomEvent('bao:campaign-invalidated',{detail}))
+          return !document.querySelector('.impact-case,dialog')&&document.querySelector('details')?.open
+        },corrected)
+        assert.equal(absent,true)
+      }
+      await send('ledger',null)
+      await heading.waitFor()
+      assert.equal(await reads(),'1')
+      await invalidate()
+      await send('pageshow',null)
+      assert.equal(await reads(),'1')
+      await reopen()
+      assert.equal(await reads(),'2')
+      await reply(1,corrected)
+      assert.equal(await section.locator('.impact-case').count(),0)
+      await reply(2,current)
+      await pending()
+      await reply(3,corrected)
+      await dialog.waitFor()
+      assert.equal(await section.locator('.impact-value').textContent(),'609円')
+      await invalidate()
+      assert.equal(await reads(),'3')
+      await reopen()
+      await reply(4,current)
+      await pending()
+      await invalidate()
+      await reopen()
+      await reply(6,current)
+      await button.waitFor()
+      await reply(5,corrected)
+      assert.equal(await dialog.count(),0)
+      assert.equal(await section.locator('.impact-value').textContent(),'561円')
+      await send('pagehide',null)
+      assert.equal(await section.locator('.impact-case').count(),0)
+      await send('pageshow',null)
+      assert.equal(await reads(),'7')
+      await reply(7,{state:'hidden'})
+      assert.equal(await section.locator('.impact-case').count(),0)
+    })
   }finally{await browser.close()}
 })
