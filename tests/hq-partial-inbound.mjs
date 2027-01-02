@@ -97,7 +97,9 @@ export function partialExercise(staff,colleague,actorId,afterRecord){
         return result
       }
     }})
-    const binding=await partialBooking({...selection,staff:db,actorId})
+    const prior=first===null?null:await w01.postedFirst()
+    check(first===null||prior?.state==='posted'&&same(prior.first,first),'same original after a verified first receipt')
+    const binding=await partialBooking({...selection,staff:db,actorId,first:prior?.first??null})
     const {input}=binding
     if(first!==null)await checkFirstCarton(selection,input)
     // Separate deliberately invalid synthetic attempts. They must leave
@@ -123,7 +125,8 @@ export function partialExercise(staff,colleague,actorId,afterRecord){
     check(same(held,await readSubmittedInboundReceipt(staff,dealId,orderId,wrong)) &&
       same(held,await readSubmittedInboundReceipt(colleague,dealId,orderId,input)),'price and actor must match')
     if(first===null){
-      w01={receipt:structuredClone(receipt),requestKey,lookup:binding.lookup}
+      w01={receipt:structuredClone(receipt),requestKey,lookup:binding.lookup,postedFirst:binding.postedFirst}
+      check(same(await w01.postedFirst(),held),'no first source before warehouse receipt')
       await checkFirstCarton(selection,null)
       await checkWaitingCarton(staff,dealId,orderId)
       // A separate ordinary PO booking fits the remaining quantity but cannot mix methods with W01.
@@ -317,6 +320,7 @@ export async function partialShort({staff,actorId,dealId,company,orderId,agreeme
   }
   const before=await recorded()
   const next=await readCartonSelection(staff,dealId,orderId,readPackingCheck,readInboundQuality)
-  check(same(next,{state:'held'}) && same(await recorded(),before),'W02 held without changing W01 or inventory')
+  check(same(next,{state:'held'}) && same(await booking.postedFirst(),held) &&
+    same(await recorded(),before),'W02 held without changing W01 or inventory')
   console.log('PASS HQ isolated short receipt / QC 100, direct 60, W01 planned 20, posted 19, cartons unknown, W02 held')
 }

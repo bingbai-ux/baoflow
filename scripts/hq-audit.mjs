@@ -104,7 +104,7 @@ const action='src/lib/actions/fulfillment.ts',partialAction='src/lib/actions/par
 assert.deepEqual(git('diff','--name-only',baseline,'HEAD','--','src/app','src/lib/actions','src/lib/supabase','.github').split('\n'),
   [action,partialAction])
 assert.equal(git('ls-tree',baseline,'--',partialAction),'')
-assert.equal(git('rev-parse','HEAD:'+partialAction),'9af4e764d92da30774c0d74f48a0326bc62bafd1')
+assert.equal(git('rev-parse','HEAD:'+partialAction),'532893fbb2447ec5101c4dc4f4c3fad2ff53dad1')
 assert.equal(git('rev-parse',baseline+':'+action),'f44830a6bd0d4ce15eeca8cbafa768501e553e7e')
 assert.equal(git('rev-parse','HEAD:'+action),'21b22277d0280e0e9482c530c9fa97b65bc7053d')
 const area=/^src\/(?:lib|components)\/(contracts|product|commerce|finance|growth)\//
