@@ -97,7 +97,19 @@ function WarehouseReview(){
 // receipt, a permission or a completion mark for the walkthrough underneath.
 function InterruptedDelivery({close}:{close:()=>void}){
   const [order,setOrder]=useState<1|2>(2)
-  const [outcome,show]=useState<'missing'|'confirmed'|'held'|'stale'|'updated'>('missing')
+  const [outcome,show]=useState<'missing'|'confirmed'|'held'|'stale'|'updated'|'reopened'>(()=>
+    window.location.hash==='#reopened'?'reopened':'missing')
+  // The hash only picks a fixed scene in the offline sample. A reload can
+  // never prove a receipt or complete any part of the case underneath it.
+  const paused=outcome==='reopened'||outcome==='held'
+  useEffect(()=>{
+    if(window.location.protocol!=='file:'||(!paused&&outcome!=='missing'))return
+    const restore=window.location.hash==='#reopened'?'#recovery':window.location.hash
+    window.history.replaceState(null,'','#reopened')
+    return ()=>{
+      if(window.location.hash==='#reopened')window.history.replaceState(null,'',window.location.href.split('#')[0]+restore)
+    }
+  },[paused,outcome])
   const [stage,advance]=useState(-1)
   const [checked,check]=useState(false)
   const balance=warehousePlan[stage]
@@ -109,6 +121,7 @@ function InterruptedDelivery({close}:{close:()=>void}){
   const label=order===1?'第1便': '第2便'
   const text=order===1?'第1便の引き継ぎは記録済みです。':
     outcome==='missing'?'引き継ぎ中に通信が切れました。':
+    outcome==='reopened'?'第2便の記録は保留中です。':
     outcome==='held'?'元の受付が見つかりません。':
     outcome==='stale'?'記録済みです。画面の更新に失敗しました。':
     outcome==='updated'?'最新の記録を表示しました。':'同じ受付で引き継ぎを確認しました。'
@@ -121,21 +134,23 @@ function InterruptedDelivery({close}:{close:()=>void}){
         </button>)}
       </div>
       <div className="five-readback" role="status" aria-atomic="true">
-        <span>発注 PO-35　／　{label}　20個・1箱</span>
+        <span>発注 PO-35　／　{label} D-0{order}　20個・1箱</span>
         <strong>{text}</strong>
-        {order===1?<p>国内配送担当へ　受付 R-01</p>:
-          outcome==='held'?<p>第2便の引き継ぎは保留中です。受付 R-02 を運営で照合してください。再送はしません。</p>:
+        {order===1?<p>国内配送担当へ　受付 R-01{paused&&<><br/>第2便 D-02 は保留中です。</>}</p>:
+          outcome==='reopened'?<p>画面を開き直しました。再入力せず、通信が切れた D-02 の記録を確認してください。</p>:
+          outcome==='held'?<p>再入力は保留中です。運営の配送担当に、発注 PO-35 の第2便 D-02 の引き継ぎを確認してください。</p>:
           outcome==='missing'?<p>受付 R-02 を照会します。再送はしません。</p>:
           outcome==='stale'?<p>受付 R-02 は保存されています。第2便の表示だけを更新します。</p>:
           <p>受付 R-02　国内配送担当へ<br/>追加の保存はありません。</p>}
       </div>
       {order===1?<button className="work-primary" onClick={()=>setOrder(2)}>第2便に戻る</button>:
         outcome==='missing'?<button className="work-primary" onClick={()=>show('confirmed')}>D-02 の記録を確認</button>:
+        outcome==='reopened'?<button className="work-primary" onClick={()=>show('held')}>D-02 の履歴を見る</button>:
         outcome==='held'?<button className="work-primary" onClick={()=>show('missing')}>別の例を試す</button>:
         outcome==='stale'?<button className="work-primary" onClick={()=>show('updated')}>D-02 の表示を更新</button>:
         <button className="work-primary" onClick={()=>advance(0)}>同じ発注の倉庫分を見る<ChevronRight/></button>}
       {order===2&&outcome==='missing'&&<div className="five-review-examples">
-        <button type="button" onClick={()=>show('held')}>受付が見つからない例</button>
+        <button type="button" onClick={()=>show('reopened')}>再読込後の例</button>
         <button type="button" onClick={()=>show('stale')}>表示だけ失敗した例</button>
       </div>}
       </>:<>
@@ -163,7 +178,7 @@ function InterruptedDelivery({close}:{close:()=>void}){
             advance(stage+1)
           }}>{shipment}{receiving?' の20個を入庫':' の20個を予定に登録'}</button>}
       </>}
-      <small>操作見本　実際の記録や送信はありません</small>
+      <small>{paused?'再読込後の見本　実際の照会や送信はありません':'操作見本　実際の記録や送信はありません'}</small>
     </div>
   </WorkDialog>
 }
@@ -407,7 +422,7 @@ function Guide({state,jump,open}:{state:Exercise;jump:(n:number)=>void;open:()=>
 type WindowName='history'|'menu'|'confirm'|'recovery'
 const linkStage=(s:Exercise)=>s.unknown?point('release'):s.index
 export default function Five({cup}:{cup:Cup}){
-  const resumeExample=typeof window!=='undefined'&&window.location.hash==='#recovery'
+  const resumeExample=typeof window!=='undefined'&&['#recovery','#reopened'].includes(window.location.hash)
   const [state,set]=useState(()=>openScene(resumeExample?'handover':'case'))
   const [overlay,open]=useState<WindowName|null>(resumeExample?'recovery':null)
   const [lost,interrupt]=useState(false)
