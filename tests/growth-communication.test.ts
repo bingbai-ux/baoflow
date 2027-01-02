@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { bindCommunicationRecords,bindFactoryLinkMatch,bindIssuedCommunication,createCommunicationInbox,
   type CommunicationGuard, type CommunicationIssuers, type CommunicationReader, type CommunicationSources,
-  type FactoryReplyRecords } from '../src/lib/growth/communication'
+  type FactoryReplyRecords, type ScheduledContact } from '../src/lib/growth/communication'
 import { createSalesCase } from '../src/lib/growth/sales-case'
 import { createCaseNext,readCaseSalesRecord, type CaseOperationSource } from '../src/lib/growth/operations-sales'
 import { bindSalesFollow } from '../src/lib/growth/sales-follow'
@@ -43,6 +43,8 @@ function exercise(scheduled=false){
     evidence:{key,version:1,invalidated:revoked.signal,permission:'allowed',approved:client,recorded:client,
       linkId:null,attempt:null,arrival:null,reply:null,manual:null} as Evidence,
     submission:null as null|'accepted'|'unknown'|'rejected'|'attempting',authorRole:'staff',
+    customer:{id:dealId,client_id:String(lead.clientId),contact_id:String(lead.contactId),
+      sales_user_id:String(actorId),archived_at:null,person:{id:String(lead.contactId),client_id:String(lead.clientId)}},
     mailFactory:null as string|null,newer:null as {revision:number;state:string;at:string}|null,
     handoffSource:null as string|null,recent:[] as {id:string;party:string;ownerId:string|null;subject:string;subjectId:string}[],
     outgoing:{...outgoing} as typeof outgoing|null,link:{expires_at:date(3600000),status:'active'},
@@ -95,6 +97,9 @@ function exercise(scheduled=false){
           assert.doesNotMatch(fields,/body|subject|token|address|provider_id/)
           if(table==='phase1_talk_receipts')assert.ok(fields.includes('handoff_source')&&fields.includes(
             'outgoing:deal_communications!communication_id(id,deal_id,author_user_id,author_role,channel,occurred_at)'))
+          if(table==='phase1_talk_receipts'&&fields.includes('customer:deals!deal_id(')&&
+            fields.includes('person:client_contacts!contact_id(id,client_id)'))
+            Object.assign(rows[table] as object,{customer:structuredClone(s.customer)})
           return this
         },
         eq(){return this},is(){return this},in(){return this},gte(){return this},lte(){return this},order(){return this},
@@ -625,6 +630,57 @@ test('営業受付 | 工場への送信受付に明示した引継ぎだけを�
   s.recent=[task]
   s.change=()=>{if(s.reads===second)s.handoffSource=null}
   assert.deepEqual(await check(),denied)
+})
+
+test('営業受付 | 予定と同じ顧客メールだけで受付・到達・返信を区別し、連絡先の会社変更や撤回で履歴を伏せる',async()=>{
+  const {s,ownerDb,identify,reader}=exercise(true)
+  const assigned=new AbortController(),linked=new AbortController(),sent=new AbortController()
+  const closed=async():Promise<never>=>assert.fail('照会のみ')
+  let clientMail:ScheduledContact['clientMail']
+  const source:AssignedSales={ownerId:actorId,dealId,db:{...ownerDb,transaction:run=>run(ownerDb)},
+    policy:pilot,planner:mockPlanner,current:()=>assigned.signal,evidence:closed,budget:closed,expense:closed,delivery:null,
+    communication:{attribution:reader.original}}
+  const resolve=async()=>bindIssuedSales(assignment,()=>source)
+  const record=()=>readCaseSalesRecord(dealId,()=>resolve,identify)
+  const saved=await record()
+  assert.ok(saved.state==='recorded'&&saved.schedule.requestId===scheduleId&&saved.handoff.requestId===key.draftId)
+  assert.equal(saved.history,null)
+  source.scheduledContact=async ids=>{
+    assert.deepEqual(ids,{actorId,dealId,handoffId:key.draftId,scheduleId})
+    return {key,revision:1,scheduleId,rightsUntil:date(3600000),invalidated:linked.signal,clientMail}
+  }
+  assert.deepEqual(await record(),{...saved,history:empty})
+  s.submission='accepted'
+  s.evidence={...s.evidence,attempt}
+  assert.deepEqual(await record(),saved)
+  const matched={attributionVersion:1,attempt,handoffSource:null}
+  for(const change of [{attempt:{...attempt,id:id(976)}},{attempt:{...attempt,revision:4}},
+    {attempt:{...attempt,communication_id:id(977)}},{attributionVersion:2},{handoffSource:id(978)}]){
+    clientMail={...matched,...change}
+    assert.deepEqual(await record(),saved)
+  }
+  clientMail=matched
+  s.newer={revision:attempt.revision+1,state:'accepted',at:date(50)}
+  assert.deepEqual(await record(),{...saved,history:{...empty,submission:'accepted'}})
+  const issued={key,attributionVersion:1,revision:2,attempt,invalidated:sent.signal}
+  s.evidence={...s.evidence,reply}
+  source.communication={
+    async attribution(k){const row=await reader.original(k);return row&&{...row,reply:null}},
+    async dispatch(){return {...issued,request}},
+    async outcome(){return {revision:3,invalidated:sent.signal,result:arrival('delivered').result}},
+    async match(){return {...issued,matchedBy:actorId,updatedAt:reply.updatedAt,
+      mail:{...reply.inbound,communication_id:reply.id}}},
+  }
+  const found={...saved,history:{...empty,submission:'accepted',arrival:'delivered',reply:'matched'}}
+  assert.deepEqual(await record(),found)
+  const last=s.reads+2
+  s.change=()=>{if(s.reads===last)s.customer.person.client_id=id(979)}
+  assert.deepEqual(await record(),saved)
+  assert.equal(s.reads,last)
+  s.customer.person.client_id=lead.clientId
+  assert.deepEqual(await record(),found)
+  linked.abort()
+  assert.deepEqual(await record(),saved)
 })
 
 test('営業受付 | 予定保存後も元の引取と発注だけで受付・到達・返信を再読。担当、許諾、対応版の変化で保留',async()=>{

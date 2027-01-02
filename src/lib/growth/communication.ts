@@ -311,7 +311,15 @@ type ScheduledOrder=Readonly<{
   orderId:string;factoryId:string;agreementRevision:string;specRevision:string
   attributionVersion:number;handoffSource:string|null;attempt:Attempt|null;linkId:string|null
 }>
-export type ScheduledContact=Version & Readonly<{key:Key;scheduleId:string;rightsUntil:string;order?:ScheduledOrder}>
+// A customer's company and contact are already pinned in key.target.lead.
+// Only the schedule owner can associate that edition with one particular
+// attempt. A shared destination or the newest receipt is not such a match.
+type ScheduledClientMail=Readonly<{
+  attributionVersion:number;attempt:Attempt;handoffSource:string|null
+}>
+export type ScheduledContact=Version & Readonly<{
+  key:Key;scheduleId:string;rightsUntil:string;order?:ScheduledOrder;clientMail?:ScheduledClientMail
+}>
 type SavedContactReader=(target:CrmTarget)=>Promise<ScheduledContact|null>
 async function scope(reader:CommunicationReader,actorId:string,dealId:string,
   saved:SavedContactReader|undefined,pins:AbortSignal[],scheduledOnly:boolean){
@@ -330,7 +338,7 @@ async function scope(reader:CommunicationReader,actorId:string,dealId:string,
       same(target,{...key.target,lead:{...key.target.lead,version:key.target.lead.version+1}}))
     pins.push(invalidated)
     requireActive(...pins)
-    return {key,source,review:null,rightsUntil,scheduleId,revision,order:row.order}
+    return {key,source,review:null,rightsUntil,scheduleId,revision,order:row.order,clientMail:row.clientMail}
   }
   check(job&&matchesIntake(job,target)&&job.status==='done'&&job.result_id===job.draft_id&&job.lease_until===null)
   const review=await reader.salesResult(dealId)
@@ -342,15 +350,16 @@ async function scope(reader:CommunicationReader,actorId:string,dealId:string,
   return {key,source,review,rightsUntil:review.rightsUntil,attempt:job.attempts}
 }
 
-async function history(db:Session['db'],file:Evidence,saved?:Pick<ScheduledContact,'order'>){
+async function history(db:Session['db'],file:Evidence,saved?:Pick<ScheduledContact,'order'|'clientMail'>){
   const {key:{actorId,target:{lead,dealId},receivedAt},approved:a,attempt,arrival,reply,manual,linkId}=file
+  const clientMail=saved?.clientMail
   const now=Date.now()
   check(file.permission==='allowed'&&Number.isSafeInteger(file.version)&&file.version>0&&
     same(a,file.recorded)&&canonicalId(a.recipientId)&&Array.isArray(a.attachments)&&a.attachments.length===0)
   // The current talk transport is text only. An order-specific factory
   // authorization is separate from a customer's sales consent.
   if(a.party==='factory'){
-    check(a.purpose==='order'&&a.language==='zh'&&canonicalId(a.orderId))
+    check(clientMail===undefined&&a.purpose==='order'&&a.language==='zh'&&canonicalId(a.orderId))
     const order=await db.from('factory_purchase_orders')
       .select('id,deal_id,factory_id,status,agreement_revision:snapshot->>agreement_revision,spec_revision:snapshot->>spec_revision')
       .eq('id',a.orderId).eq('deal_id',dealId).maybeSingle()
@@ -370,7 +379,17 @@ async function history(db:Session['db'],file:Evidence,saved?:Pick<ScheduledConta
       if(reply)check(Number.isSafeInteger(file.replyRevision)&&(file.replyRevision??0)>0&&
         (reply.channel!=='link'||canonicalId(reply.postId??'')))
     }
-  }else check(!saved?.order&&a.party==='client'&&a.purpose==='growth'&&a.language==='ja'&&a.recipientId===lead.contactId)
+  }else{
+    check(!saved?.order&&a.party==='client'&&a.purpose==='growth'&&a.language==='ja'&&a.recipientId===lead.contactId)
+    if(saved){
+      if(!attempt)check(clientMail===undefined)
+      else{
+        check(clientMail&&clientMail.attributionVersion===file.version&&same(clientMail.attempt,attempt)&&
+          (clientMail.handoffSource===null||canonicalId(clientMail.handoffSource)))
+        if(reply)check(Number.isSafeInteger(file.replyRevision)&&(file.replyRevision??0)>0)
+      }
+    }
+  }
   const receipts=await talkStatus(db,dealId)
   check(receipts)
   const latest=receipts.find(r=>r.party===a.party&&r.factoryId===(a.party==='factory'?a.recipientId:null))
@@ -396,15 +415,24 @@ async function history(db:Session['db'],file:Evidence,saved?:Pick<ScheduledConta
     // #9 writes the accepted outgoing message and receipt at the same
     // instant. Read both through the staff login and the exact FK. This
     // establishes the sender, never a provider result or a matched reply.
-    const {data:r,error}=await db.from('phase1_talk_receipts')
-      .select(`id,deal_id,revision,party,factory_id,status,created_at,created_by,finished_at,communication_id,handoff_source,
-        outgoing:deal_communications!communication_id(id,deal_id,author_user_id,author_role,channel,occurred_at)`)
-      .eq('deal_id',dealId).eq('id',attempt.id).maybeSingle()
+    const fields=`id,deal_id,revision,party,factory_id,status,created_at,created_by,finished_at,communication_id,handoff_source,
+        outgoing:deal_communications!communication_id(id,deal_id,author_user_id,author_role,channel,occurred_at)`
+    // Read the current company and contact through the receipt's own deal FK.
+    // The contact can be reassigned without changing the ID kept on the deal.
+    const clientFields=`${fields},customer:deals!deal_id(id,client_id,contact_id,sales_user_id,archived_at,person:client_contacts!contact_id(id,client_id))` as const
+    const table=db.from('phase1_talk_receipts')
+    const {data:r,error}=clientMail?
+      await table.select(clientFields).eq('deal_id',dealId).eq('id',attempt.id).maybeSingle():
+      await table.select(fields).eq('deal_id',dealId).eq('id',attempt.id).maybeSingle()
     check(!error&&r?.id===attempt.id&&r.deal_id===dealId&&r.created_by===actorId&&r.revision===attempt.revision&&
       (!saved?.order||r.handoff_source===saved.order.handoffSource)&&
       r.communication_id===attempt.communication_id&&r.party===a.party&&r.factory_id===latest.factoryId&&
       instant(r.created_at)>=receivedAt&&
       (r.status==='attempting'?r.finished_at===null:instant(r.finished_at)>=instant(r.created_at)&&instant(r.finished_at)<=now))
+    if(clientMail)check(r.handoff_source===clientMail.handoffSource&&'customer' in r&&same(r.customer,{
+      id:dealId,client_id:lead.clientId,contact_id:lead.contactId,sales_user_id:actorId,archived_at:null,
+      person:{id:lead.contactId,client_id:lead.clientId},
+    }))
     // talk_status returns only the newest receipt for this destination.
     // Another accepted email cannot replace the exact attributed message.
     // Keep a later unresolved attempt on hold, including during a reread.
