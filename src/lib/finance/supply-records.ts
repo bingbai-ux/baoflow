@@ -250,7 +250,7 @@ type CupLineKey=Readonly<{
 }>
 type AdoptionPin=Readonly<{key:CupLineKey;originalId:string;decisionId:string}>
 type ReadForStock=(selection:Readonly<{id:string;order:string}>)=>Promise<(AdoptionPin & Report['master'] &
-  Pick<Purchase,'salesId'|'orderId'|'agreementRevision'>)|null>
+  Pick<Purchase,'salesId'|'orderId'|'agreementRevision'> & Readonly<{invalidated?:AbortSignal}>)|null>
 type WarehouseCatalog=(assignment:Assignment)=>Promise<(AdoptionPin & Readonly<{
   purchase:Purchase;adopted:Report['adopted'];invalidated:AbortSignal
 }>)|null>
@@ -265,8 +265,9 @@ export function bindOrderedStockCatalog(readForStock:ReadForStock,warehouse:Ware
       const {salesId,dealId,orderId,from}=assignment
       if(![salesId,dealId,orderId].every(id)||!isoDay(from))return null
       const row=await warehouse({salesId,dealId,orderId,from})
-      if(!row||!(row.invalidated instanceof AbortSignal)||row.invalidated.aborted)return null
+      if(!row)return null
       const {purchase,adopted,key,originalId,decisionId,invalidated}=row
+      if(!(invalidated instanceof AbortSignal)||invalidated.aborted)return null
       // companyId is the deal's client_id, never a billing company.
       if(purchase.salesId!==salesId||purchase.dealId!==dealId||purchase.orderId!==orderId||purchase.from!==from||
         ![purchase.clientId,purchase.agreementId,purchase.agreementRevision,purchase.itemId,purchase.updatedAt,
@@ -275,14 +276,22 @@ export function bindOrderedStockCatalog(readForStock:ReadForStock,warehouse:Ware
         key.companyId!==purchase.clientId||key.variantId!==purchase.variantId||key.specRevision!==purchase.specRevision)return null
       const pinned=stableSnapshot(row)
       const selected=await readForStock({id:dealId,order:orderId})
-      if(!selected||row.invalidated!==invalidated||invalidated.aborted||stableSnapshot(row)!==pinned||
+      if(!selected)return null
+      const adoption=selected.invalidated
+      if(('invalidated' in selected&&!(adoption instanceof AbortSignal))||adoption?.aborted||
+        row.invalidated!==invalidated||invalidated.aborted||stableSnapshot(row)!==pinned||
         assignment.salesId!==salesId||assignment.dealId!==dealId||assignment.orderId!==orderId||assignment.from!==from||
         selected.salesId!==salesId||selected.orderId!==orderId||selected.agreementRevision!==purchase.agreementRevision||
         selected.originalId!==originalId||selected.decisionId!==decisionId||stableSnapshot(selected.key)!==stableSnapshot(key))return null
       const master={product:selected.product,packing:selected.packing}
       if(!stockAdoption(purchase,adopted,master))return null
       const catalog={adopted,master,offer:{...master,price:null}}
-      return {rows:[structuredClone({purchase,records:{catalog}})],invalidated}
+      const rows=[structuredClone({purchase,records:{catalog}})]
+      // The supplier edition can be withdrawn while the warehouse link
+      // stays valid. Retain both lifetimes outside the comparable facts.
+      const withdrawal=adoption?AbortSignal.any([invalidated,adoption]):invalidated
+      if(selected.invalidated!==adoption||row.invalidated!==invalidated||withdrawal.aborted)return null
+      return {rows,invalidated:withdrawal}
     }catch{return null}
   }
 }

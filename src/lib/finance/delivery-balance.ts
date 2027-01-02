@@ -448,6 +448,34 @@ function orderStock(db:SupabaseClient,reference:OrderRef,today:string,choice:Sto
   },dispatchFrom!==undefined)
 }
 
+// An order fully assigned to direct delivery has no warehouse owner.
+// Exclude it only if the PO also has no conflicting inbound booking or
+// receipt. A cancelled booking still has to prove it was never received.
+async function directOrders(db:SupabaseClient,ref:OrderRef,ids:string[]){
+  type Inbound=PurchaseRegister['plans'][number]
+  type Plan=Pick<Inbound,'id'|'client_id'|'deal_id'|'purchase_order_id'|'status'|'received_by'|'received_at'> &
+    {inbound_shipment_items:Pick<Inbound['inbound_shipment_items'][number],
+      'id'|'shipment_id'|'received_quantity'|'received_cartons'>[]}
+  const excluded:Plan[]=[]
+  for(let start=0;start<ids.length;start+=64){
+    const orders=ids.slice(start,start+64)
+    const plans=await readPages<Plan>((from,to)=>db.from('inbound_shipments')
+      .select('id,client_id,deal_id,purchase_order_id,status,received_by,received_at,'+
+        'inbound_shipment_items(id,shipment_id,received_quantity,received_cartons)',
+      {count:'exact'}).in('purchase_order_id',orders).order('id').range(from,to).returns<Plan[]>())
+    check(!plans.error,reason)
+    for(const plan of plans.rows){
+      const [line]=plan.inbound_shipment_items
+      check(orders.includes(plan.purchase_order_id)&&plan.deal_id===ref.dealId&&plan.client_id===ref.clientId&&
+        stockId.test(plan.id)&&plan.status==='cancelled'&&plan.received_at===null&&plan.received_by===null&&
+        plan.inbound_shipment_items.length===1&&stockId.test(line.id)&&line.shipment_id===plan.id&&line.received_quantity===null&&
+        line.received_cartons===null,reason)
+      excluded.push(plan)
+    }
+  }
+  return stableSnapshot(excluded)
+}
+
 // Both the stock selector and the forecast start at the same signed order.
 // A configured record owner can choose its reporting period only after the
 // agreement and selected purchase have been identified.
@@ -465,7 +493,16 @@ async function assignedCase<T>(db:SupabaseClient,dealId:string,
     return await checkDelivery(db,assignment.ref,asOf,async(view,{first,scope,ref,recheck})=>{
       check(scope.role==='sales' && scope.actorId===assignment.actor && scope.revision===assignment.revision,reason)
       const rows=view.lines.map((_,i)=>stockLine(view,first,scope,i))
-      return read(ref,rows,periodFor,recheck,scope.issuerId)
+      const warehouse=rows.filter(row=>row.link.due>0)
+      check(warehouse.length>0,reason)
+      if(warehouse.length===rows.length)return read(ref,rows,periodFor,recheck,scope.issuerId)
+      const direct=rows.filter(row=>row.link.due===0).map(row=>row.order.id)
+      check(warehouse.length+direct.length===rows.length,reason)
+      const before=await directOrders(db,ref,direct)
+      return read(ref,warehouse,periodFor,async()=>{
+        await recheck()
+        check(await directOrders(db,ref,direct)===before,reason)
+      },scope.issuerId)
     },true)
   }catch{return {state:'held'} as const}
 }
@@ -479,7 +516,6 @@ export function readCaseStockItem<T>(db:SupabaseClient,dealId:string,from:string
     check(ref.clientId===clientId && stockId.test(itemId),reason)
     const pending=[]
     for(const row of rows){
-      if(row.link.due===0)continue // Fully direct, no warehouse allocation.
       const {finish,purchase}=await prepareLine(db,ref,row,period,{source:'catalog',itemId})
       check(purchase,reason)
       pending.push({finish,purchase})

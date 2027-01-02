@@ -327,7 +327,7 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
     const entry={key,originalId:'original',decisionId:'adopted'}
     const adoption={...entry,...master,salesId:actor,orderId:purchase.orderId,agreementRevision:'rev'}
     const withdrawn=new AbortController()
-    let current=adoption,signal=withdrawn.signal
+    let current:typeof adoption&{invalidated?:AbortSignal}=adoption,signal=withdrawn.signal
     const issue=bindOrderedStockCatalog(async selection=>{
       assert.deepEqual(selection,{id:ref.dealId,order:purchase.orderId})
       return current
@@ -352,10 +352,33 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
     current=adoption
     withdrawn.abort()
     assert.equal(await records.catalog(purchase),null)
-    signal=new AbortController().signal
+    const warehouse=new AbortController()
+    signal=warehouse.signal
     assert.ok(await records.catalog(purchase))
     assert.equal(found.invalidated.aborted,true)
     assert.equal(await lookup(buyer,purchase.itemId),null)
+
+    const supplier=new AbortController()
+    current={...adoption,invalidated:supplier.signal}
+    const linked=await records.catalog(purchase)
+    assert.ok(linked)
+    assert.deepEqual(linked.record,snapshot.record)
+    const use=bindStockUsageCatalog(buyer,purchase,linked,records)
+    const displayed=await use(buyer,purchase.itemId)
+    assert.ok(displayed&&!displayed.invalidated.aborted)
+    supplier.abort()
+    assert.ok(!signal.aborted&&displayed.invalidated.aborted)
+    assert.equal(await records.catalog(purchase),null)
+    current={...adoption,invalidated:new AbortController().signal}
+    assert.equal(await use(buyer,purchase.itemId),null)
+    const reissued=await records.catalog(purchase)
+    assert.ok(reissued&&!reissued.invalidated.aborted)
+    current={...adoption,invalidated:undefined}
+    assert.equal(await records.catalog(purchase),null)
+    current={...adoption,get invalidated(){return new AbortController().signal}}
+    assert.equal(await records.catalog(purchase),null)
+    warehouse.abort()
+    assert.ok(reissued.invalidated.aborted)
   })
   await t.test('本人の在庫商品を採用版で再読。許諾・申告・売価を渡さず、同一在庫の版違いは保留',async()=>{
     const purchase={...ref,salesId:actor,orderId:uuid(4),agreementRevision:'rev',variantId:'cup',specRevision:'spec',
@@ -617,6 +640,29 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
     const {orderId,...expected}=view.orders[1]
     assert.deepEqual(await readPurchaseSupply(db,ref.dealId,orderId,received,second),expected)
     const held={state:'held'}
+    await suite.test('同じ案件の全量直送は倉庫の対象外。直送分の入庫や照会中の追加は保留',async()=>{
+      const mixed=twoOrders()
+      mixed.shipment_plans[2]={...plan('p3',60),order_id:uuid(4)}
+      mixed.fulfillment_inspections[4].accepted=mixed.shipment_customer_receipts[4].quantity=60
+      const called:string[]=[]
+      const source={from:received,forOrder:(id:string)=>{called.push(id);return id===orderId?second:null}}
+      const show=(selected:string,hook?:Hook)=>readCaseSupply(local(mixed,hook,actor).db,ref.dealId,
+        {orderId:selected,resolve:()=>source})
+      assert.deepEqual(await show(orderId),held)
+      const duplicate=mixed.inbound_shipments[0]
+      mixed.inbound_shipments=mixed.inbound_shipments.filter(p=>p.purchase_order_id===orderId)
+      mixed.inbound_shipment_items=mixed.inbound_shipment_items.filter(p=>p.inbound_shipments.purchase_order_id===orderId)
+      mixed.inventory_items=mixed.inventory_items.filter(item=>item.id===b.itemId)
+      mixed.inventory_transactions=mixed.inventory_transactions.filter(tx=>tx.item_id===b.itemId)
+      mixed.shipment_request_items=[]
+      assert.deepEqual(await show(uuid(4)),held)
+      assert.deepEqual(called,[])
+      assert.deepEqual(await show(orderId),{state:'read',orders:[view.orders[1]]})
+      assert.deepEqual(called,[orderId])
+      assert.deepEqual(await show(orderId,(table,n)=>{
+        if(table==='factory_purchase_orders'&&n===2)mixed.inbound_shipments.push(duplicate)
+      }),held)
+    })
     await suite.test('申告を案件に再照会。異なる商品だけ併記し、同じ全拠点合計の再発行と集計中の撤回を保留',async()=>{
       const stopped=new AbortController()
       function monthly(records:PurchaseSupplyRecords,item:typeof b,consentId:string):PurchaseSupplyRecords{
