@@ -23,13 +23,19 @@ function instrument(input){
   source=replace(source,"  await role('staff')\n  await page.setViewportSize({width:390,height:844})",
     "  await role('staff')\n  await page.setViewportSize({width:390,height:844})\n  const openCase=measureTask(page,'staff-lead-to-project')")
   source=replace(source,'  expect(leadId).toBeTruthy()','  expect(leadId).toBeTruthy()\n  await openCase()')
+  source=replace(source,"  await ok(finance(client,'respond_quote',approved))",`  const createdInvoice=await approveQuote(page,approved,
+    {company,dealId,actorId:sessions.get('client')?.user.id,offerId:offer.id,agreementId:contract.id,
+      revision:contract.snapshot.revision,quoteId:quote.id},
+    ()=>ok(client.from('client_document_packets').select('id,deal_id,client_id,document_type,status,approval_packet_id,snapshot').eq('deal_id',dealId)),
+    ()=>ok(staff.from('client_document_responses').select('packet_id,created_by,decision,note').eq('packet_id',signed.id)))`)
+  source=replace(source,"  const invoice=await packet('invoice')","  const invoice=await packet('invoice')\n  expect(invoice.id).toBe(createdInvoice)")
   source=replace(source,"  const report=await ok(finance(client,'report_payment',{...inv,amount_jpy:1394,paid_on:date(),reference:'TEST-'+uuid()}))",`  const pay=paymentFlow(page,role,dealId,invoice.id,
     ()=>ok(client.rpc('client_finance_context',{p_packet_id:invoice.id})),
     id=>ok(staff.from('client_payment_receipts').select('id,packet_id,report_id,amount_jpy,received_on').eq('report_id',id).single()))
   const report=await pay.report(1394)`)
   source=replace(source,"  await ok(finance(staff,'confirm_receipt',{...inv,report_id:report.report_id,amount_jpy:1394,received_on:date(),bank_reference:'TEST-'+uuid(),bank_confirmed:true}))",
     "  await pay.confirm(report.report_id)")
-  return "import {paymentFlow} from '../hq-five-payment'\nimport {approveFactoryProof,startFactoryProduction} from '../hq-five-proof'\nimport {fiveLogin,limitDesk} from '../hq-five-login'\nimport {observeDesk,measureTask} from '../hq-five-counts'\n"+source
+  return "import {approveQuote} from '../hq-five-quote'\nimport {paymentFlow} from '../hq-five-payment'\nimport {approveFactoryProof,startFactoryProduction} from '../hq-five-proof'\nimport {fiveLogin,limitDesk} from '../hq-five-login'\nimport {observeDesk,measureTask} from '../hq-five-counts'\n"+source
 }
 
 export function cupForms(input,stock){
@@ -40,6 +46,11 @@ export function cupForms(input,stock){
   const {verifyOrderStock}=await import`)
     source=replace(source,'    await verifyOrderStock({staff,','    await verifyOrderStock({warehouse,staff,')
   }else{
+    // Start the lost-reply observation in a blank document, retaining
+    // only the staff sign-in that just succeeded at the real entry.
+    source=replace(source,"  const {openWithLostReply}=await",`  await expect(page).toHaveURL('http://127.0.0.1:3200/')
+  await page.goto('about:blank')
+  const {openWithLostReply}=await`)
     source=replace(source,"  const last=await ok(finance(client,'report_payment',{...inv,amount_jpy:1393,paid_on:date(),reference:'TEST-'+uuid()}))",
       '  const last=await pay.report(1393)')
     source=replace(source,"  const final=await ok(finance(staff,'confirm_receipt',{...inv,report_id:last.report_id,amount_jpy:1393,received_on:date(),bank_reference:'TEST-'+uuid(),bank_confirmed:true}))",
