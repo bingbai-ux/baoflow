@@ -1,9 +1,8 @@
 import {isDeepStrictEqual as same} from 'node:util'
 import {expect,type Page} from '@playwright/test'
 import {measureTask} from './hq-five-counts'
-import {limitDesk} from './hq-five-login'
+import {limitDesk,deskOrigin} from './hq-five-login'
 
-const origin='http://127.0.0.1:3200'
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/
 type Answer={packet_id:string;decision:string;note:string}
 type Scope={company:string;dealId:string;actorId:string|undefined;offerId:string;agreementId:string;revision:string;quoteId:string
@@ -25,6 +24,7 @@ export async function approveQuote(page:Page,approval:Answer,scope:Scope,
   let stage='専用環境と対象の見積'
   try{
     await limitDesk(page.context())
+    const origin=deskOrigin(page)
     const {company,dealId,actorId,offerId,agreementId,revision,quoteId}=scope
     const ids=[company,dealId,actorId,offerId,agreementId,revision,quoteId,approval.packet_id]
     const list='/portal/documents',pair=scope.pendingQuotes===2,start=new URL(page.url())

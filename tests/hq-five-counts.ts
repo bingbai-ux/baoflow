@@ -1,4 +1,5 @@
 import type {Page} from '@playwright/test'
+import {deskOrigin} from './hq-five-login'
 
 // Fixed, task-level counters only. Ignore login, test setup, field contents,
 // route parameters, page text and checks made by the runner itself.
@@ -14,8 +15,9 @@ export async function observeDesk(page:Page){
     if(!count||frame!==page.mainFrame())return
     if(kind==='actions'||kind==='edits')count[kind]++
   })
-  const listen=()=>{
-    if(location.origin!=='http://127.0.0.1:3200')return
+  const origin=deskOrigin(page)
+  const listen=(expected:string)=>{
+    if(location.origin!==expected)return
     // Sign-in and the assigned queue can share a document (router.push).
     // Ignore login interactions at event time, not at document creation.
     function emit(kind:keyof Counts){
@@ -31,9 +33,9 @@ export async function observeDesk(page:Page){
         'textarea,select,input:not([type="checkbox"],[type="radio"],[type="password"],[type="hidden"])'))void emit('edits')
     },true)
   }
-  await page.addInitScript(listen)
+  await page.addInitScript(listen,origin)
   // A new tab opened from the local mailbox has already loaded its first document.
-  if(new URL(page.url()).origin==='http://127.0.0.1:3200')await page.evaluate(listen)
+  if(new URL(page.url()).origin===origin)await page.evaluate(listen,origin)
   observed.add(page)
 }
 

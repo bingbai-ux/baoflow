@@ -344,6 +344,8 @@ if(resume){
   prefix=change(prefix,'  await guest.close()','  // Keep the recipient on the original sign-in screen.')
   const enter="  await buyerPage.getByRole('link',{name:'顧客ポータルで支払条件を確認'}).press('Enter')"
   prefix=change(prefix,enter,`  await expect(buyerPage.getByText('番号 '+contract.snapshot.invoice_number+' ・ 発行日',{exact:false})).toBeVisible()
+  const {prepareContractReturn}=await import('../hq-five-login')
+  const destination=await prepareContractReturn(buyerPage)
 ${enter}`)
   const start=before(example,first).length,end=before(example,last).length+last.length,footer=before(example,tail).length
   if(start<=prefix.length||end<=start||footer<=end)throw Error('Check the signed quote boundary')
@@ -357,7 +359,7 @@ ${enter}`)
   answer=change(answer,'paymentFlow(page,role,dealId,invoice.id,','paymentFlow(buyerPage,role,dealId,invoice.id,')
   example=prefix+`  const {prepareOtherQuote}=await import('../hq-pair-agreement.mjs')
   const {watchOtherQuote}=await import('../hq-five-resume')
-  await expect(buyerPage).toHaveURL('http://127.0.0.1:3200/portal/login')
+  destination.ready()
   await expect(buyerPage.getByRole('heading',{name:'クライアント様ログイン'})).toBeVisible()
   const otherQuote=await prepareOtherQuote({staff,client,external,supplier,company,dealId,cup,issuer,sellerId:issued.id,date,uuid})
   const actorId=sessions.get('client')?.user.id
@@ -368,6 +370,7 @@ ${enter}`)
 ${answer}
   await check.verify(report.report_id,invoice.id)
   await width(buyerPage)
+  destination.verify()
   buyerCheck()
   await guest.close()
   verifyRender()

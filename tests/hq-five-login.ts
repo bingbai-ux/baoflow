@@ -38,6 +38,49 @@ function isolated(){
     throw Error('The disposable BAO login fixture is required')
 }
 
+// Next normalizes a loopback redirect to localhost. Accept only this
+// isolated app's login, on the original tab and after the guest inbox
+// is closed. Never reopen the mailbox or send a request there after sign-in.
+const returned=new WeakSet<Page>()
+const redirected='http://localhost:3200'
+export const deskOrigin=(page:Page)=>returned.has(page)?redirected:app
+export async function prepareContractReturn(page:Page){
+  isolated()
+  const context=page.context()
+  const publicPage=(tab:Page,kind:string)=>{
+    const link=new URL(tab.url())
+    return link.origin===app && link.search==='' && link.hash==='' &&
+      new RegExp('^/external/'+kind+'/[a-f0-9]{64}$').test(link.pathname)
+  }
+  if(!limited.has(context)||!publicPage(page,'invoice')||returned.has(page)||
+    (await context.cookies([app,auth,redirected])).length!==0)throw Error('HQ expected public agreement')
+  for(const tab of context.pages()){
+    if(tab===page)continue
+    if(!publicPage(tab,'(?:offer|confirm)'))throw Error('HQ unexpected guest page')
+    await tab.close()
+  }
+  let blocked=false
+  await context.route('**/*',route=>{
+    const url=new URL(route.request().url())
+    const loginStart=url.href===app+'/portal/documents'&&route.request().isNavigationRequest()&&!returned.has(page)
+    if(loginStart||url.origin===redirected||url.origin===auth||
+        url.origin===app&&!returned.has(page)&&url.pathname.startsWith('/_next/'))return route.continue()
+    blocked=true
+    return route.abort()
+  })
+  const verify=()=>{
+    if(blocked||context.pages().length!==1||context.pages()[0]!==page)throw Error('HQ unexpected contract destination')
+  }
+  return {
+    ready(){
+      verify()
+      if(page.url()!==redirected+'/portal/login')throw Error('HQ isolated redirect changed')
+      returned.add(page)
+    },
+    verify,
+  }
+}
+
 type User={home:string;email:string;password:string}
 const users=new WeakMap<Page,Map<string,User>>()
 
@@ -116,10 +159,10 @@ export function fiveLogin(defaultPage:Page){
     try{
       isolated()
       const account=accounts.get('client'),context=page.context()
-      const login=app+'/portal/login',home=app+'/portal',documents=home+'/documents'
+      const login=redirected+'/portal/login',home=redirected+'/portal',documents=home+'/documents'
       if(!account||account.home!=='/portal'||!actorId||!generated.test(actorId)||!generated.test(company)||
-        actorId===company||context===defaultPage.context()||!limited.has(context)||page.url()!==login||
-        (await context.cookies([app,auth])).length!==0||await page.evaluate(()=>document.referrer!==''))throw Error()
+        actorId===company||!returned.has(page)||context===defaultPage.context()||!limited.has(context)||page.url()!==login||
+        (await context.cookies([app,auth,redirected])).length!==0||await page.evaluate(()=>document.referrer!==''))throw Error()
       stage='form'
       await page.getByRole('heading',{name:'クライアント様ログイン',exact:true}).waitFor({state:'visible'})
       const form=page.locator('form').filter({has:page.locator('#portal-email')})

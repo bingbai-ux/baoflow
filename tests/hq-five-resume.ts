@@ -3,7 +3,9 @@ import type {SupabaseClient} from '@supabase/supabase-js'
 import {expect,type Page} from '@playwright/test'
 import {measureTask} from './hq-five-counts'
 
-const list='/portal/documents',origin='http://127.0.0.1:3200'
+import {deskOrigin} from './hq-five-login'
+
+const list='/portal/documents'
 type Scope={
   company:string;actorId:string|undefined;dealId:string;invoiceNumber:string
   signed:{id:string;snapshot:{number:string;deal_name:string}}
@@ -14,7 +16,7 @@ type Scope={
 // the selected amount. These readers never create a response or a payment.
 export async function watchOtherQuote(page:Page,staff:SupabaseClient,client:SupabaseClient,scope:Scope){
   const {company,actorId,dealId,signed,invoiceNumber,other}=scope
-  const path=list+'/'+signed.id
+  const origin=deskOrigin(page),path=list+'/'+signed.id
   if(page.isClosed()||page.url()!==origin+'/portal/login')throw Error('HQ contract login page not retained')
   if(!actorId)throw Error('HQ contract recipient not recorded')
   if(!invoiceNumber||signed.snapshot.number!==invoiceNumber+'-Q')throw Error('HQ contract quotation number mismatch')

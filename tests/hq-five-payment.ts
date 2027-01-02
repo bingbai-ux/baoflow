@@ -5,7 +5,7 @@ import type {SupabaseClient} from '@supabase/supabase-js'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {measureTask} from './hq-five-counts'
 
-const origin='http://127.0.0.1:3200'
+import {deskOrigin} from './hq-five-login'
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
 const yen=(value:number)=>'¥'+value.toLocaleString('ja-JP')
 type Report={id:string;amount_jpy:string;paid_on:string;reference:string;status:string}
@@ -20,6 +20,7 @@ type Receipt={id:string;report_id:string;packet_id:string;amount_jpy:number;rece
 // readers. Neither callback writes, selects a different invoice or calls a bank.
 export function paymentFlow(page:Page,role:(name:string)=>Promise<void>,dealId:string,packetId:string,
   read:()=>Promise<Invoice>,receipt:(reportId:string)=>Promise<Receipt|null>,staff:SupabaseClient){
+  const origin=deskOrigin(page)
   const list='/portal/documents',detail=list+'/'+packetId,settlement='/deals/'+dealId+'/settlement'
   const title='コーヒースタンド 紙カップ'
   let stage='',agreement='',prior='',pending:Report|undefined
@@ -27,7 +28,7 @@ export function paymentFlow(page:Page,role:(name:string)=>Promise<void>,dealId:s
   function local(){
     const env=process.env
     if(checkedTarget(env).url!=='http://127.0.0.1:56081'||env.BAO_TEST_STACK!=='isolated'||
-      env.BAO_TEST_BUILT!=='1'||env.BAO_TEST_REVIEW!=='fixture'||env.NEXT_PUBLIC_APP_URL!==origin||
+      env.BAO_TEST_BUILT!=='1'||env.BAO_TEST_REVIEW!=='fixture'||env.NEXT_PUBLIC_APP_URL!=='http://127.0.0.1:3200'||
       !/^bao-check-[a-f0-9]{12}$/.test(env.BAO_TEST_PROJECT||'')||!env.NODE_OPTIONS?.includes('local-mailpit-fetch.cjs')||
       (staff as unknown as {supabaseUrl:string}).supabaseUrl.replace(/\/$/,'')!=='http://127.0.0.1:56081'||
       new URL(page.url()).origin!==origin||![dealId,packetId].every(id=>uuid.test(id)))throw Error()
