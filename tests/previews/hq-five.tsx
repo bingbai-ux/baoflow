@@ -95,21 +95,21 @@ function WarehouseReview(){
 
 // A separate rehearsal of the interruption. None of its choices is a
 // receipt, a permission or a completion mark for the walkthrough underneath.
-function InterruptedDelivery({close}:{close:()=>void}){
+function InterruptedDelivery({close,restart}:{close:()=>void;restart?:()=>void}){
   const [order,setOrder]=useState<1|2>(2)
   const [outcome,show]=useState<'missing'|'confirmed'|'held'|'stale'|'updated'|'reopened'>(()=>
-    window.location.hash==='#reopened'?'reopened':'missing')
+    restart?'reopened':'missing')
   // The hash only picks a fixed scene in the offline sample. A reload can
   // never prove a receipt or complete any part of the case underneath it.
   const paused=outcome==='reopened'||outcome==='held'
   useEffect(()=>{
-    if(window.location.protocol!=='file:'||(!paused&&outcome!=='missing'))return
-    const restore=window.location.hash==='#reopened'?'#recovery':window.location.hash
+    if(restart||window.location.protocol!=='file:'||(!paused&&outcome!=='missing'))return
+    const restore=window.location.hash
     window.history.replaceState(null,'','#reopened')
     return ()=>{
       if(window.location.hash==='#reopened')window.history.replaceState(null,'',window.location.href.split('#')[0]+restore)
     }
-  },[paused,outcome])
+  },[paused,outcome,restart])
   const [stage,advance]=useState(-1)
   const [checked,check]=useState(false)
   const balance=warehousePlan[stage]
@@ -146,7 +146,7 @@ function InterruptedDelivery({close}:{close:()=>void}){
       {order===1?<button className="work-primary" onClick={()=>setOrder(2)}>第2便に戻る</button>:
         outcome==='missing'?<button className="work-primary" onClick={()=>show('confirmed')}>D-02 の記録を確認</button>:
         outcome==='reopened'?<button className="work-primary" onClick={()=>show('held')}>D-02 の履歴を見る</button>:
-        outcome==='held'?<button className="work-primary" onClick={()=>show('missing')}>別の例を試す</button>:
+        outcome==='held'?<button className="work-primary" onClick={restart??(()=>show('missing'))}>{restart?'見本を最初から見る':'別の例を試す'}</button>:
         outcome==='stale'?<button className="work-primary" onClick={()=>show('updated')}>D-02 の表示を更新</button>:
         <button className="work-primary" onClick={()=>advance(0)}>同じ発注の倉庫分を見る<ChevronRight/></button>}
       {order===2&&outcome==='missing'&&<div className="five-review-examples">
@@ -425,6 +425,7 @@ export default function Five({cup}:{cup:Cup}){
   const resumeExample=typeof window!=='undefined'&&['#recovery','#reopened'].includes(window.location.hash)
   const [state,set]=useState(()=>openScene(resumeExample?'handover':'case'))
   const [overlay,open]=useState<WindowName|null>(resumeExample?'recovery':null)
+  const [paused,pause]=useState(()=>typeof window!=='undefined'&&window.location.hash==='#reopened')
   const [lost,interrupt]=useState(false)
   const [confirmed,acknowledge]=useState(false)
   const [help,explain]=useState(false)
@@ -444,7 +445,7 @@ export default function Five({cup}:{cup:Cup}){
   const requiresDialog=finalReview(current.id)
   const inlineCheck=requiresDialog?undefined:current.check
   const work=shipmentWork(current.id)
-  const issue=unknown||unselected||stale||editing||returning
+  const issue=unknown||unselected||stale||editing||returning||paused
   const already=completed.includes(current.id)&&!issue&&!end
   const close=()=>open(null)
   function update(s:Exercise,byAction=false){
@@ -461,6 +462,10 @@ export default function Five({cup}:{cup:Cup}){
     })
   }
   function restart(){
+    if(paused){
+      window.history.replaceState(null,'',window.location.href.split('#')[0])
+      pause(false)
+    }
     record([])
     remember(0)
     requestChanges([])
@@ -487,13 +492,13 @@ export default function Five({cup}:{cup:Cup}){
   }
   // Previewed steps are not receipts for the real sequence. On returning
   // to the first unfinished scene, drop any later rehearsal-only marks.
-  const heading=returning?'修正依頼を受け取りました':editing?'修正点をまとめる':already?step.done:unknown?'出庫結果を確認する':unselected?'担当する便を選び直す':stale?'旧版を開いています':step.title
+  const heading=paused?'第2便の記録を確認':returning?'修正依頼を受け取りました':editing?'修正点をまとめる':already?step.done:unknown?'出庫結果を確認する':unselected?'担当する便を選び直す':stale?'旧版を開いています':step.title
   const stage=stageNames[current.stage-1]
   const browsing=index!==resume
   const rail=viewer==='運営'
   const returnToWork=()=>jump(resume)
   return <div className="five-root">
-    <Guide state={{...state,index,unselected:unselected||editing||returning}} jump={jump} open={()=>open('menu')}/>
+    <Guide state={{...state,index,unselected:unselected||editing||returning||paused}} jump={jump} open={()=>open('menu')}/>
     <div className="five-frame">
     {rail&&<nav aria-label="運営のメニュー" className="work-rail">
       <a href="#five-case" aria-current="page"><Layers size={20} aria-hidden/><span>案件</span></a>
@@ -525,11 +530,15 @@ export default function Five({cup}:{cup:Cup}){
           </div>}
           <div className="five-incoming" role="status">
             {issue?<AlertCircle/>:handed?<Check/>:<FileText/>}
-            {returning?'顧客からの修正依頼　／　仕様 S-03':already?'この操作は完了しています':unknown?'出庫直後に通信が切れました':stale?'見積 Q-01 は更新されています':unselected?'再開した発注に便の指定がありません':incoming[current.id]}
+            {paused?'発注 PO-35　／　D-02 は保留中':returning?'顧客からの修正依頼　／　仕様 S-03':already?'この操作は完了しています':unknown?'出庫直後に通信が切れました':stale?'見積 Q-01 は更新されています':unselected?'再開した発注に便の指定がありません':incoming[current.id]}
           </div>
           {work&&!issue&&<p className="five-operation">今回の作業　工程8 発送　／　{work}</p>}
           <h1 ref={title} tabIndex={-1}>{heading}</h1>
-          {returning?<section className="five-problem">
+          {paused?<section className="five-problem">
+            <p>通信が切れたため、引き継ぎの結果が分かりません。もう一度入力せず、運営の配送担当が元の記録を確認します。</p>
+            <button className="work-primary" onClick={()=>open('recovery')}>D-02 の記録を見る</button>
+            <button className="five-secondary" onClick={restart}>見本を最初から見る</button>
+          </section>:returning?<section className="five-problem">
             <b>紙カップ 350 mL　／　修正 {returned.length}件</b>
             <ul>{returned.map(row=><li key={row}>{row}</li>)}</ul>
             <p>工場には依頼していません。運営で修正版を作り、変更点だけを顧客にまとめて確認します。</p>
@@ -586,7 +595,7 @@ export default function Five({cup}:{cup:Cup}){
     </div>
     </div>
     {overlay==='menu'&&<WorkDialog title="画面一覧" close={close}><List index={index} jump={jump} tryDelivery={()=>open('recovery')}/></WorkDialog>}
-    {overlay==='recovery'&&<InterruptedDelivery close={close}/>}
+    {overlay==='recovery'&&<InterruptedDelivery close={close} restart={paused?restart:undefined}/>}
     {overlay==='history'&&<WorkDialog title="確認の履歴" close={close}><HistoryPane state={state}/></WorkDialog>}
     {overlay==='confirm'&&<Confirm state={state} submit={submit} cancel={close}/>}
   </div>
