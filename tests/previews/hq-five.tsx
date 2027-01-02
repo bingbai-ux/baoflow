@@ -140,7 +140,17 @@ function Detail({state,cup}:{state:Exercise;cup:Cup}){
     {id==='inbound'&&<Numbers data={[['入庫予定','40','個'],['入庫数','40','個'],['実箱数','2','箱']]}/>}
     {activeStock&&<><Numbers data={[['帳簿在庫',String(stock[0]),'個'],['確保済み',String(stock[1]),'個'],['追加依頼可',String(stock[2]),'個']]}/>
       {state.index===terminal&&<p className="five-note">出庫記録 1件　−10個　／　出庫後の実箱数は未確認</p>}</>}
-    {partial&&customerOrOffice&&<details className="five-spec"><summary>{id==='handover'?'注文全体と倉庫の入庫予定':'注文全体の内訳'}</summary>
+    {partial&&customerOrOffice&&<details className="five-spec"
+      onToggle={e=>{
+        if(id!=='handover'||!e.currentTarget.open)return
+        // Reveal the end of the breakdown above the sticky approval control.
+        const details=e.currentTarget
+        const controls=details.closest('.five-work')?.querySelector('.five-command')
+        if(!controls)return
+        const {top,bottom}=details.getBoundingClientRect()
+        const missing=bottom+controls.getBoundingClientRect().height+28-window.innerHeight
+        if(missing>0&&top>0)window.scrollBy({top:Math.min(missing,top),behavior:'instant'})
+      }}><summary>{id==='handover'?'注文全体と倉庫の入庫予定':'注文全体の内訳'}</summary>
       <p>合計100個　20個入り × 5箱</p>
       <p>直送60個（3箱）と倉庫分40個（入庫時2箱）です。</p>
       {id==='handover'&&operator&&<>

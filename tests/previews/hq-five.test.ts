@@ -180,8 +180,13 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
         assert.deepEqual(await table.locator('td').allTextContents(),['0個','40個','20個','20個','40個','0個'])
         assert.ok(await button(s.action).isDisabled())
         await assertFit()
-        await table.scrollIntoViewIfNeeded()
-        if(width!==320)await snap('booked')
+        await page.waitForFunction(()=>{
+          const t=document.querySelector('.five-bookings'),c=document.querySelector('.five-command')
+          if(!t||!c)return false
+          const {top,bottom}=t.getBoundingClientRect(),control=c.getBoundingClientRect()
+          return top>=0&&bottom<control.top&&control.bottom<=innerHeight+1
+        },undefined,{timeout:3000})
+        await snap('booked')
         await detail.click()
         assert.ok(await button(s.action).isDisabled())
       }else assert.equal(await job.locator('table.five-bookings').count(),0)
