@@ -15,6 +15,17 @@ import { qualityShipments } from './quality-shipment'
 export type { ReadQualityOriginals } from './quality-originals'
 export type { CupQualitySource } from './quality-quote'
 
+type QualityScope = Pick<Parameters<ReadQualityOriginals>[0], 'actorId' | 'companyId' | 'purchase' | 'lots'>
+type QualityReaders = Readonly<{
+  originals: ReadQualityOriginals
+  source: CupQualitySource
+  invalidated?: AbortSignal
+}>
+export type ResolvePurchaseQuality = (scope: QualityScope) => QualityReaders | null | Promise<QualityReaders | null>
+
+// A missing issuer leaves the existing inspection and lot history readable.
+export const purchaseQualitySource: ResolvePurchaseQuality | null = null
+
 const restrictions = { purchase: false, manufacture: false, ship: false } as const
 const held = Object.freeze({ state: 'held', ...restrictions, next: '担当案件と選択中の発注の最新記録を再確認' } as const)
 const uuid = (x: unknown): x is string => typeof x === 'string' && artworkId.test(x)
@@ -104,7 +115,8 @@ function inspection(po: Purchase, qc: History, order: StaffOrder) {
 }
 
 async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnType<typeof assigned>>,
-  retain: (valid: () => boolean) => void, readOriginals?: ReadQualityOriginals | null, source?: CupQualitySource | null) {
+  retain: (valid: () => boolean) => void, readOriginals?: ReadQualityOriginals | null, source?: CupQualitySource | null,
+  resolve?: ResolvePurchaseQuality | null) {
   const [choices, qc, queue, lots, samples] = await Promise.all([
     db.rpc('phase1_factory_choices', {}, exact).select('id,marks').eq('id', po.factory_id),
     db.rpc('factory_qc_context', { p_order_id: po.id }),
@@ -163,6 +175,25 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
   const scope = { actorId: owner.user, companyId: owner.company, lots: links,
     purchase: { dealId: po.deal_id, orderId: po.id, factoryId: po.factory_id, quoteId: po.source_quote_id,
       agreementRevision: po.agreement, variantId: po.variant, specRevision: po.revision, unit: po.unit, quantity: po.quantity } }
+  // Resolve only after the authenticated PO, inspection versions and actual
+  // lots agree. Never fill gaps in one issuer's answer from a different one.
+  if (resolve != null) {
+    requireRecord(!readOriginals && !source && po.kind === 'cup' && po.unit === '個' && uuid(po.agreement))
+    const request = structuredClone(scope)
+    const readers = await resolve(request)
+    requireRecord(readers && typeof readers.originals === 'function' &&
+      typeof readers.source?.allocated === 'function' && typeof readers.source.current === 'function')
+    const { originals, source: review, invalidated } = readers
+    const { allocated, current, reapproval, authority } = review
+    const valid = () => same(request, scope) && readers.originals === originals && readers.source === review &&
+      review.allocated === allocated && review.current === current &&
+      review.reapproval === reapproval && review.authority === authority && readers.invalidated === invalidated &&
+      (invalidated === undefined || (invalidated instanceof AbortSignal && !invalidated.aborted))
+    requireRecord(valid())
+    retain(valid)
+    readOriginals = originals.bind(readers)
+    source = review
+  }
   // The current factory rating applies to new orders only. Physical records
   // are instead tied to the frozen agreement, inspection version and lot.
   async function audit(read: ReadQualityOriginals) {
@@ -282,7 +313,8 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
 
 /** Read only. An approval in one ledger is never a shipping or manufacturing decision. */
 export async function readPurchaseQuality(db: SupabaseClient, selection: ProductionSelection,
-  readOriginals?: ReadQualityOriginals | null, source?: CupQualitySource | null) {
+  readOriginals?: ReadQualityOriginals | null, source?: CupQualitySource | null,
+  resolve?: ResolvePurchaseQuality | null) {
   if (typeof window !== 'undefined' || !uuid(selection?.id) || !uuid(selection.order)) return held
   const key = { id: selection.id, order: selection.order }
   if (!same(key, selection)) return held
@@ -292,7 +324,7 @@ export async function readPurchaseQuality(db: SupabaseClient, selection: Product
     const po = await purchase(db, key)
     // Keep both private allocations live through the last assignment read.
     const checks: (() => boolean)[] = []
-    const read = () => records(db, po, owner, valid => checks.push(valid), readOriginals, source)
+    const read = () => records(db, po, owner, valid => checks.push(valid), readOriginals, source, resolve)
     const before = structuredClone(await read())
     if (!same(before, await read()) || !same(po, await purchase(db, key)) ||
       !same(owner, await assigned(db, key)) || !same(selection, key) || !checks.every(valid => valid())) return held

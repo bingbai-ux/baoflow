@@ -3,7 +3,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import type { PackageSpec } from '../process/package-spec'
 import { PARTY } from '../process/work'
 import { readCaseShipment } from './shipment'
-import { readPurchaseQuality, type CupQualitySource, type ReadQualityOriginals } from './quality'
+import { purchaseQualitySource, readPurchaseQuality, type CupQualitySource, type ReadQualityOriginals } from './quality'
 import { readFilmOrderCheck } from './film-order'
 import { readProductionCheck, type ProductionSelection } from './packing-check'
 
@@ -15,7 +15,8 @@ export async function PurchaseSpec({quality,...props}: CheckProps & {
   const {db,selection}=props
   const review=props.template==='cup'?quality:undefined
   const [spec,q]=await Promise.all([
-    Specification(props),readPurchaseQuality(db,selection,review?.originals,review?.source),
+    Specification(props),readPurchaseQuality(db,selection,review?.originals,review?.source,
+      props.template==='cup'?purchaseQualitySource:null),
   ])
   if(q.state==='held')return <>{spec}<p className="hub-note">{q.next}してください。</p></>
   const units=(n:number)=>n.toLocaleString('ja-JP')+q.unit

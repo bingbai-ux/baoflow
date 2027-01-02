@@ -265,14 +265,20 @@ test('発注時の割当と審査IDを独立した選定時資料に照合。現
     },
   }
   const current:CupQualitySource['current']=async()=>[chosen]
-  const check=(issuer:CupAllocationRecords|null,read=current)=>readPurchaseQuality(db,key,
-    async()=>[equipment,fix,retest,prevent],{current:read,allocated:bindCupAllocation(issuer)})
+  let opened=0
+  const check=(issuer:CupAllocationRecords|null,read=current,selection=key)=>
+    readPurchaseQuality(db,selection,null,null,async subject=>{
+      opened++
+      assert.deepEqual(subject,{actorId:actor,companyId:client,purchase,
+        lots:[{id:lot,version:1,quantity:100,submissionId:approved}]})
+      return {originals:async()=>[equipment,fix,retest,prevent],source:{current:read,allocated:bindCupAllocation(issuer)}}
+    })
   const linked=await check(records)
   assert.equal(linked.state,'read')
   assert.equal(linked.factoryTrace?.state,'linked')
   assert.deepEqual([linked.manufacture,linked.ship,linked.purchase],[false,false,false])
   assert.doesNotMatch(JSON.stringify(linked),/reviewId|review_id|sha256|equipmentId|actorId/)
-  assert.deepEqual([allocations,retained],[2,2])
+  assert.deepEqual([opened,allocations,retained],[2,2,2])
   for(const issuer of [null,{...records,allocation:async()=>null},{...records,retained:async()=>null}]){
     const absent=await check(issuer)
     assert.equal(absent.state,'read')
@@ -305,9 +311,12 @@ test('発注時の割当と審査IDを独立した選定時資料に照合。現
   })
   assert.equal(first.signal.aborted,true)
   assert.equal(withdrawn.state,'held')
+  const started=opened
+  assert.equal((await check(records,current,{id,order:uid(141)})).state,'held')
   deal.sales_user_id=uid(142)
   const count=allocations
   assert.equal((await check(records)).state,'held')
+  assert.equal(opened,started)
   assert.equal(allocations,count)
 })
 
@@ -402,7 +411,10 @@ test('工場停止後の再承認は元発注と現行審査、全ロットの�
     return html
   }
   async function check(read=source){
-    const result=await readPurchaseQuality(db,key,async()=>originals,read)
+    const result=await readPurchaseQuality(db,key,null,null,subject=>{
+      assert.deepEqual(subject,{actorId:actor,companyId:client,purchase,lots})
+      return {originals:async()=>originals,source:read}
+    })
     assert.equal(result.state,'read')
     assert.ok(!result.manufacture&&!result.purchase&&!result.ship&&result.factoryTrace)
     assert.deepEqual(result.shipments.map(s=>[s.lotId,s.accepted,s.rechecked]),[[lot,40,1],[second,40,0],[second,20,0]])
@@ -484,6 +496,16 @@ test('工場停止後の再承認は元発注と現行審査、全ロットの�
   assert.deepEqual(await check(reviewed),before)
   assert.deepEqual(await check(reviewed),before)
   assert.equal(authorityReads,beforeReads+4)
+  const previous=new AbortController()
+  let lookups=0
+  const reassigned=await readPurchaseQuality(db,key,null,null,()=>{
+    if(++lookups===2)previous.abort()
+    return {originals:async()=>originals,source:reviewed,
+      invalidated:lookups===1?previous.signal:new AbortController().signal}
+  })
+  assert.equal(lookups,2)
+  assert.equal(reassigned.state,'held')
+  assert.equal((await readPurchaseQuality(db,key,null,null,()=>null)).state,'held')
   const linked=await screen(reviewed)
   assert.match(linked,/この発注の工場技術審査　全2ロット・3便を照合済み/)
   assert.match(linked,/製造・出荷には別途許可が必要/)
