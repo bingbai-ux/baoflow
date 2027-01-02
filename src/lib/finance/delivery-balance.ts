@@ -11,7 +11,7 @@ import { stockId } from '../warehouse/stock-ledger'
 import { readInvoicePackets, readReceiptScope } from './factory-receipts'
 
 type Scope=Awaited<ReturnType<typeof readReceiptScope>>
-type Purchase={id:string;deal_id:string;factory_id:string;status:'ordered'|'cancelled';source_quote_id:string;production?:unknown;
+type Purchase={id:string;deal_id:string;factory_id:string;status:'ordered'|'cancelled';source_quote_id:string;production?:unknown;itemName?:unknown;
   quantity:number;variant:string;spec:string;revision:string;unit:QuantityUnit;frozen:number}
 type Quote={id:string;deal_id:string;status:string;factory_id:string;variant_id:string;spec_revision:string;production?:unknown;
   price_revision:string|null;quantity:number;quantity_unit:string}
@@ -36,7 +36,7 @@ function one<T>(value:One<T>){
   return value[0]??null
 }
 
-async function evidence(db:SupabaseClient,ref:OrderRef,scope:Scope,withProduction:boolean,postedBy?:bigint){
+async function evidence(db:SupabaseClient,ref:OrderRef,scope:Scope,details:boolean|'inbound',postedBy?:bigint){
   const invoice=await readInvoicePackets(db,ref,scope)
   const response=await db.from('client_document_responses').select('packet_id,decision')
     .eq('packet_id',invoice.approvalId).single()
@@ -61,9 +61,10 @@ async function evidence(db:SupabaseClient,ref:OrderRef,scope:Scope,withProductio
   const [orders,quotes,lots,plans]=await Promise.all([
     forDeal<Purchase>('factory_purchase_orders','id,deal_id,factory_id,status,source_quote_id,quantity,'+
       'variant:snapshot->>variant_id,spec:snapshot->>spec_revision,revision:snapshot->>agreement_revision,'+
-      'unit:snapshot->>quantity_unit,frozen:snapshot->quantity'+(withProduction?',production:snapshot->production_lead_days':'')),
+      'unit:snapshot->>quantity_unit,frozen:snapshot->quantity'+
+      (details==='inbound'?',itemName:snapshot->item_name':details?',production:snapshot->production_lead_days':'')),
     forDeal<Quote>('deal_quotes','id,deal_id,status,factory_id,variant_id,spec_revision,price_revision,quantity,quantity_unit'+
-      (withProduction?',production:factory_response->line->production_lead_days':'')),
+      (details===true?',production:factory_response->line->production_lead_days':'')),
     forDeal<Lot>('fulfillment_lots','id,deal_id,order_id,quantity,unit'),
     forDeal<Plan>('shipment_plans','id,order_id,deal_id,client_id,factory_id,quantity,created_at,'+
       'phase1:snapshot->phase1,unit:snapshot->>quantity_unit,fulfillment_loads(lot_id,shipping_ref,pickup_on),'+
@@ -215,14 +216,14 @@ type Delivery=ReturnType<typeof project>
 // change. Each comparison ends at its own last read, never at a future save.
 async function checkDelivery<T>(db:SupabaseClient,reference:OrderRef,today:string,
   projectResult:(view:Delivery,order:{first:Evidence;scope:Scope;ref:OrderRef;recheck:()=>Promise<void>})=>Promise<T>,
-  withProduction=false){
+  details:boolean|'inbound'=false){
   try{
     check(typeof today==='string' && isoDay(today),reason)
     const ref=structuredClone(reference)
     const scope=await readReceiptScope(db,ref)
-    const first=await evidence(db,ref,scope,withProduction)
+    const first=await evidence(db,ref,scope,details)
     async function recheck(){
-      check(stableSnapshot(first)===stableSnapshot(await evidence(db,ref,scope,withProduction)) &&
+      check(stableSnapshot(first)===stableSnapshot(await evidence(db,ref,scope,details)) &&
         stableSnapshot(scope)===stableSnapshot(await readReceiptScope(db,ref)),reason)
     }
     const result=await projectResult(project(first,scope,ref,today),{first,scope,ref,recheck})
@@ -552,7 +553,7 @@ async function directOrders(db:SupabaseClient,ref:OrderRef,ids:string[]){
 // agreement and selected purchase have been identified.
 async function assignedCase<T>(db:SupabaseClient,dealId:string,
   read:(ref:OrderRef,rows:StockLine[],periodFor:(from:string)=>NonNullable<Period>,recheck:()=>Promise<void>,
-    companyId:string,plans:Evidence['plans'])=>Promise<T>){
+    companyId:string,plans:Evidence['plans'])=>Promise<T>,details:true|'inbound'=true){
   try{
     const observedAt=new Date().toISOString(),asOf=todayInJapan()
     check(typeof window==='undefined',reason)
@@ -574,24 +575,37 @@ async function assignedCase<T>(db:SupabaseClient,dealId:string,
         await recheck()
         check(await directOrders(db,ref,direct)===before,reason)
       },scope.issuerId,first.plans)
-    },true)
+    },details)
   }catch{return {state:'held'} as const}
 }
 
 // Before the first warehouse booking there is no stock item to select.
-// This is the PO remainder only. QC and the write-time limit belong to #9.
-export function readPurchaseInboundAllocation(db:SupabaseClient,dealId:string,orderId:string){
+// Preparation leaves the quantity decision to sales. QC and the write-time
+// limit belong to #9. Do not derive arrival dates or cartons from this PO.
+export function readPurchaseInboundAllocation(db:SupabaseClient,dealId:string,orderId:string,mode?:'prepare'){
   return assignedCase(db,dealId,async(ref,rows,periodFor,recheck)=>{
     const matches=rows.filter(row=>row.order.id===orderId)
-    check(matches.length===1,reason)
-    const {line,link}=matches[0]
+    check(matches.length===1 && (mode===undefined || mode==='prepare'),reason)
+    const {line,link,order}=matches[0]
     const period=periodFor(previousDay(todayInJapan()))
     check(period.observedAt,reason)
-    const booked=await readBookedUnits(db,{deal:ref.dealId,client:ref.clientId},link,period.observedAt,recheck)
+    const destination:{item_id:string|null}={item_id:null}
+    const prepare=mode==='prepare'?{asOf:period.asOf,async observe(register:PurchaseRegister){
+      const verify=async()=>{await readItemInflows(db,register.item.id,register)}
+      await verify()
+      destination.item_id=register.item.id
+      return verify
+    }}:undefined
+    const booked=await readBookedUnits(db,{deal:ref.dealId,client:ref.clientId},link,period.observedAt,recheck,prepare)
     check(todayInJapan()===period.asOf,reason)
-    return {state:'read',orderId,unit:line.unit,ordered:line.ordered,
+    const summary={state:'read',orderId,unit:line.unit,ordered:line.ordered,
       directPlanned:line.planned,inboundBooked:booked,unallocated:link.due-booked} as const
-  })
+    if(!prepare)return summary
+    if(!summary.unallocated)return {...summary,preparation:null} as const
+    check(id(order.itemName) && (!booked || destination.item_id),reason)
+    return {...summary,preparation:{purchase_order_id:orderId,deal_id:dealId,client_id:ref.clientId,
+      line:{...destination,item_name:order.itemName,quantity_unit:line.unit}}} as const
+  },mode==='prepare'?'inbound':true)
 }
 
 // Current sales handoff for a fully received, dedicated warehouse allocation.

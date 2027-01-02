@@ -206,23 +206,35 @@ async function bookings(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,lin
 
 // Keep the two booking reads on either side of the signed PO recheck.
 export async function readBookedUnits(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,
-  link:Allocation,observedAt:string,recheck:()=>Promise<void>){
+  link:Allocation,observedAt:string,recheck:()=>Promise<void>,
+  prepare?:{asOf:string;observe:NonNullable<Initial['observe']>}){
   check(typeof window==='undefined' && uuid(item.deal) && uuid(item.client) &&
     uuid(link.orderId) && isInventoryInteger(link.due,1),mismatch)
   const cutoff=instantNs(observedAt)
   const owner=await readStockDeal(db,item.deal,item.client)
   check(owner.actor===link.actor,mismatch)
-  const first=await bookings(db,item,link,cutoff)
+  const target=prepare?{...link,observedAt,reviewOn:prepare.asOf,trackRemainder:true}:link
+  const first=await bookings(db,item,target,cutoff)
+  // Only a posted receipt can establish the destination for the next load.
+  // Reuse this same first read, then verify its item, postings and reverse links.
+  if(prepare && first.scheduled>0 && first.scheduled<link.due){
+    const receipt=await allocation(db,item,target,first)
+    const finish=await linkedStock(db,{deal:item.deal,client:item.client},target,receipt,prepare.observe)
+    await recheck()
+    await finish()
+    return first.scheduled
+  }
   await recheck()
-  check(stableSnapshot(first)===stableSnapshot(await bookings(db,item,link,cutoff)) &&
+  check(stableSnapshot(first)===stableSnapshot(await bookings(db,item,target,cutoff)) &&
     stableSnapshot(owner)===stableSnapshot(await readStockDeal(db,item.deal,item.client)),mismatch)
   return first.scheduled
 }
 
 // A stock projection additionally requires a real item and matched postings.
-async function allocation(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,link:Link){
+async function allocation(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,link:Link,
+  observed?:Awaited<ReturnType<typeof bookings>>){
   const cutoff=link.reviewOn?instantNs(link.observedAt??link.reviewOn+'T00:00:00Z'):null
-  const {plans,scheduled,cancelledCount}=await bookings(db,item,link,cutoff)
+  const {plans,scheduled,cancelledCount}=observed??await bookings(db,item,link,cutoff)
   const postings=new Map<string,number|null>()
   const inTransit:{quantity:number;eta:string|null}[]=[]
   let total=0,shortReceived=0,itemId:string|undefined
@@ -436,8 +448,13 @@ export async function preparePurchaseStock(db:SupabaseClient,deal:string,client:
   const scope=await readStockDeal(db,deal,client)
   check(scope.client===client && scope.actor===link.actor && uuid(link.orderId),mismatch)
   const receipt=await allocation(db,{deal,client},link)
+  return linkedStock(db,{deal,client},link,receipt,observe,period)
+}
+
+async function linkedStock(db:SupabaseClient,{deal,client}:{deal:string;client:string},link:Link,
+  receipt:Receipt,observe?:Initial['observe'],period?:Period){
   const {cartons_verified,...item}=await itemVersion(db,{deal,client,id:receipt.itemId})
-  const initial={scope:{actor:scope.actor,cartons_verified},receipt,observe}
+  const initial={scope:{actor:link.actor,cartons_verified},receipt,observe}
   const finish=await prepareVerification(db,item,link,initial)
   return async()=>allocated(await finish(),item,link,period,initial)
 }
