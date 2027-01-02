@@ -61,10 +61,17 @@ export async function requestFiveSpec(page:Page,dealId:string,customerMail:strin
     // Submit once. A missing acknowledgement is a hold, never a retry.
     stage='隔離受信箱への依頼と受付記録'
     await dialog.getByRole('button',{name:'送る',exact:true}).click()
-    await expect(panel.getByRole('heading',{name:'依頼の記録'})).toBeVisible()
-    await expect(panel.locator('b').filter({hasText:'メール送信受付'})).toBeVisible()
+    // Wait for the same post to finish its PDF and refresh, without sending again.
+    stage='依頼画面の完了'
+    await expect(dialog).toHaveCount(0,{timeout:20000})
+    stage='依頼記録の表示'
+    await expect(panel.getByRole('heading',{name:'依頼の記録'})).toBeVisible({timeout:20000})
+    stage='送信受付の確認'
+    await expect(panel.locator('b').filter({hasText:'メール送信受付'})).toBeVisible({timeout:20000})
     await expect(panel.getByRole('alert')).toHaveCount(0)
+    stage='受信と発行原本の照合'
     const {token}=await receive()
+    stage='受信した回答先と画面の照合'
     // Keep the link out of assertion diagnostics and locator strings.
     const link=panel.locator('a[href^="'+app+'/external/confirm/"]')
     if(!/^[a-f0-9]{64}$/.test(token)||await link.getAttribute('href')!==app+'/external/confirm/'+token)
