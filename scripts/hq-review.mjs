@@ -185,7 +185,7 @@ try{
     const business=purchase||stock||usage||trial||collections||recheck||supplier||operations||mode==='--business-candidate'
     const reorder=mode==='--reorder-candidate'||business
     const checks=mode==='--assigned-candidate'?[
-      ['worker-login','tests/growth-postgres.integration.mjs','10acef18de4831f426c632092c81f35299012bf1','847e0ffdd62676c4cc82c8d96b3ced8f31cd02fe'],
+      ['worker-login','tests/growth-postgres.integration.mjs','5b3a5fc84a513d011156dff481912e503f9be3f2','12e43bf6fbf656710488f520ea23ec72ae910a51'],
       ['worker-binding','tests/fixtures/growth-creative-pg.ts',
       'bca81963c7b77e18b57d239e9d03b40dd3a229cc','73d9e7bd19a432ce7dc865f607d88d2113b01dc7'],
     ]:actions||talk||reorder||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
@@ -250,7 +250,7 @@ try{
       checks.push(['creative-material','tests/fixtures/growth-creative-pg.ts',
       'bca81963c7b77e18b57d239e9d03b40dd3a229cc','66b61582775d0423cb6ffe147487a9e9c60ad319'])
       checks.push(['creative-auth','tests/growth-postgres.integration.mjs',
-        '10acef18de4831f426c632092c81f35299012bf1','c24a978516237b3f4781c30d0314b23ef3d75502'])
+        '5b3a5fc84a513d011156dff481912e503f9be3f2','2c00486a530a71178a9c26277076b5b739b0cf8f'])
       const verifier=git(['show',tree+':tests/hq-creative-screen.mjs'])
       for(const [name,path,,hash] of checks){
         if(name==='creative-auth'||name==='creative-entry'||name==='creative-issuer')
