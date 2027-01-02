@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { PurchaseStock } from '../src/lib/finance/purchase-stock'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase,
-  readPurchaseDeliveryReview, readPurchaseInboundAllocation, preparePurchaseInboundInput, prepareReviewedCarton, readPurchaseInboundReceipt,
+  readPurchaseDeliveryReview, readPurchaseInboundAllocation, preparePurchaseInboundInput, readCartonSelection, prepareReviewedCarton, readPurchaseInboundReceipt,
   readReplenishmentByPurchase, readSubmittedInboundReceipt } from '../src/lib/finance/delivery-balance'
 import { bindAssignedUsageCatalog, bindOrderedStockCatalog, bindStockUsageCatalog, createSupplyReader, issuedCaseSupply, issuedPurchaseSupply, readCaseSupply, readCaseUsageCatalog, readPurchaseSupply,
   type PurchaseSupplyRecords, type SupplyIssuer, type SupplyRecords } from '../src/lib/finance/supply-records'
@@ -587,6 +587,19 @@ test('1箱の準備 | 同じ発注の選択、承認版、梱包と初便の実�
       unallocated:100-reserved,reserved,approved,current:true,available:approved-reserved,evidence}
   }
   const view=()=>readPurchaseInboundAllocation(local(source,undefined,actor).db,dealId,orderId,qc)
+  const select=async(units=20,again=units,hook?:Hook)=>{
+    const {db,requests}=local(structuredClone(source),hook,actor)
+    let reads=0
+    const result=await readCartonSelection(db,dealId,orderId,async(_db,key)=>{
+      assert.deepEqual(key,{dealId,companyId:ref.clientId,agreementId:agreement,quoteId,orderId,
+        specRevision:data.factory_purchase_orders[0].snapshot.spec_revision})
+      const count=reads++?again:units
+      return {state:'match',unit:'個',requested:count,reply:count,ordered:count,purchase:false,manufacture:false}
+    },qc)
+    assert.ok(requests.every(r=>r.method==='GET'))
+    if(result.state==='reviewed')assert.equal(reads,2)
+    return result
+  }
   const run=async(choice:Choice,units=20,hook?:Hook)=>{
     const {db,requests}=local(structuredClone(source),hook,actor)
     const result=await prepareReviewedCarton(db,choice,async()=>({state:'match',unit:'個',requested:units,
@@ -595,8 +608,16 @@ test('1箱の準備 | 同じ発注の選択、承認版、梱包と初便の実�
     if(result.state==='prepared')assert.equal(requests.filter(r=>r.table==='factory_purchase_orders').length,2)
     return result
   }
-  const start={actorId:actor,dealId,company:ref.clientId,orderId,agreementId:agreement,quoteId,
-    requestKey:first.input.request_key,quantity:20,view:await view(),first:null}
+  const initial=await select()
+  assert.ok(initial.state==='reviewed')
+  assert.deepEqual(initial.selection,{actorId:actor,dealId,company:ref.clientId,orderId,agreementId:agreement,quoteId,
+    quantity:20,view:await view()})
+  assert.deepEqual(await select(12),{state:'reviewed',selection:{...initial.selection,quantity:12}})
+  assert.deepEqual(await select(20,12),held)
+  assert.deepEqual(await select(20,20,(table,n,rows)=>{
+    if(table==='factory_purchase_orders' && n===2)rows[0]={...data.factory_purchase_orders[0],source_quote_id:uuid(97)}
+  }),held)
+  const start={...initial.selection,requestKey:first.input.request_key,first:null}
   assert.deepEqual(await run(start),{state:'prepared',input:first.input})
   assert.deepEqual(await run(start,12),held)
   const dozen=await run({...start,quantity:12},12)
@@ -606,6 +627,7 @@ test('1箱の準備 | 同じ発注の選択、承認版、梱包と初便の実�
     if(table==='factory_purchase_orders' && n===2)changed.quantity=12
   }),held)
   source.inbound_shipments.push({...first.plan,status:'cancelled'})
+  assert.deepEqual(await select(),held)
   assert.deepEqual(await run(start),held)
   source.inbound_shipments.pop()
   for(const field of ['actorId','company','agreementId','quoteId','orderId'])
@@ -613,9 +635,15 @@ test('1箱の準備 | 同じ発注の選択、承認版、梱包と初便の実�
   evidence='c'.repeat(64)
   assert.deepEqual(await run(start),held)
   evidence=quality
+  source.inbound_shipments.push(first.plan)
+  assert.deepEqual(await select(),held)
+  source.inbound_shipments.pop()
   source.inbound_shipments.push(posted)
   const original={shipmentId:posted.id,lineId:posted.inbound_shipment_items[0].id,input:first.input}
-  const next={...start,requestKey:second.input.request_key,first:original,view:await view()}
+  const subsequent=await select()
+  assert.ok(subsequent.state==='reviewed')
+  assert.deepEqual(subsequent.selection,{...initial.selection,view:await view()})
+  const next={...subsequent.selection,requestKey:second.input.request_key,first:original}
   assert.deepEqual(await run(next),{state:'prepared',input:second.input})
   for(const change of [{first:null},{view:start.view},{requestKey:start.requestKey},
     {first:{...original,lineId:uuid(95)}},{first:{...original,shipmentId:uuid(96)}},
@@ -629,6 +657,7 @@ test('1箱の準備 | 同じ発注の選択、承認版、梱包と初便の実�
       {...posted.inbound_shipment_items[0],received_cartons:0}]}
   }),held)
   approved=92
+  assert.deepEqual(await select(),held)
   assert.deepEqual(await run({...next,view:await view()}),held)
 })
 

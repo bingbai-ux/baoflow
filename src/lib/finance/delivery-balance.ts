@@ -762,29 +762,38 @@ type CartonInput={
 }
 const cartonId=(value:unknown):value is string=>id(value) && stockId.test(value) && value.toLowerCase()===value
 
-// Stay inside the same signed purchase and stock review. The ordinary stock
-// read already checks the posting and its reverse links, but cannot prove the
-// versioned request or distinguish zero booked from a cancelled first plan.
-async function checkCartonOrigin(db:SupabaseClient,input:CartonInput,first:CartonChoice['first'],
-  actor:string,observedAt:string,receipts:PurchaseRegister['plans']){
-  const {deal_id:deal,purchase_order_id:order,partial,lines:[line]}=input
-  if(first===null){
-    check(partial.booked===0 && line.item_id===null,reason)
+// A cancelled plan is not an empty history. For the next carton require the
+// whole first carton on this item's verified ledger, even for a preview.
+async function cartonStock(db:SupabaseClient,order:string,booked:number,quantity:number,
+  item:string|null,receipts:PurchaseRegister['plans']){
+  if(booked===0){
+    check(item===null,reason)
     const {error,count}=await db.from('inbound_shipments').select('id',{count:'exact'})
       .eq('purchase_order_id',order).limit(1)
     check(!error && count===0,reason)
+    return null
+  }
+  const [plan]=receipts
+  check(booked===quantity && cartonId(item) && receipts.length===1 && plan.status==='received',reason)
+  const [posted]=plan.inbound_shipment_items
+  check(posted.item_id===item && posted.received_quantity===quantity && posted.received_cartons===1,reason)
+  return plan
+}
+
+// The stock check alone cannot prove the original versioned request.
+async function checkCartonOrigin(db:SupabaseClient,input:CartonInput,first:CartonChoice['first'],
+  actor:string,observedAt:string,receipts:PurchaseRegister['plans']){
+  const {deal_id:deal,purchase_order_id:order,partial,lines:[line]}=input
+  const plan=await cartonStock(db,order,partial.booked,line.expected_quantity,line.item_id,receipts)
+  if(first===null){
+    check(!plan,reason)
     return
   }
   const original=submittedBooking(first.input,deal,order)
-  const [plan]=receipts
-  check(original.partial?.booked===0 && cartonId(original.key) && original.key!==input.request_key && original.client===input.client_id &&
+  check(plan && plan.id===first.shipmentId && plan.inbound_shipment_items[0].id===first.lineId &&
+    original.partial?.booked===0 && cartonId(original.key) && original.key!==input.request_key && original.client===input.client_id &&
     original.partial.agreement_id===partial.agreement_id && original.partial.price_revision===partial.price_revision &&
-    original.partial.direct===partial.direct && original.quantity===line.expected_quantity && original.name===line.item_name &&
-    partial.booked===original.quantity && cartonId(line.item_id) && receipts.length===1 &&
-    plan.id===first.shipmentId && plan.status==='received',reason)
-  const [posted]=plan.inbound_shipment_items
-  check(posted.id===first.lineId && posted.item_id===line.item_id && posted.received_quantity===original.quantity &&
-    posted.received_cartons===1,reason)
+    original.partial.direct===partial.direct && original.quantity===line.expected_quantity && original.name===line.item_name,reason)
   const read=()=>partialSource(db,actor,deal,order,observedAt,original)
   const before=await read(),{target}=before
   check(target.id===plan.id && target.status===plan.status && target.updated_at===plan.updated_at &&
@@ -795,12 +804,16 @@ async function checkCartonOrigin(db:SupabaseClient,input:CartonInput,first:Carto
 }
 
 function inboundAllocation(db:SupabaseClient,dealId:string,orderId:string,readQuality?:QualityReader,
-  selection?:{before:string;quantity:number;readPackingCheck:PackingReader;carton?:CartonChoice}){
+  selection?:{before:string;quantity:number;readPackingCheck:PackingReader;carton?:CartonChoice}|
+    {reviewCarton:true;readPackingCheck:PackingReader}){
   return assignedCase(db,dealId,async(ref,rows,periodFor,recheck,issuer,plans)=>{
     const matches=rows.filter(row=>row.order.id===orderId)
     check(matches.length===1 && (readQuality===undefined || typeof readQuality==='function'),reason)
     const {line,link,order,quote}=matches[0]
-    const choice=selection?.carton
+    const draft=selection && 'before' in selection?selection:undefined
+    const choice=draft?.carton
+    const preview=selection && 'reviewCarton' in selection
+    let candidate:Omit<CartonChoice,'first'|'requestKey'> & {quantity:number}|undefined
     let carton:CartonInput|undefined
     if(choice)check(choice.actorId===link.actor && choice.company===ref.clientId &&
       choice.agreementId===ref.agreementId && choice.quoteId===quote.id && cartonId(quote.price_revision) &&
@@ -813,7 +826,7 @@ function inboundAllocation(db:SupabaseClient,dealId:string,orderId:string,readQu
       quoteId:quote.id,orderId,specRevision:order.spec})
     let qc:Awaited<ReturnType<QualityReader>>|undefined
     const prepare=readQuality?{asOf:period.asOf,async observe(register:PurchaseRegister){
-      if(choice)check(register.cartonsVerified,reason)
+      if(choice || preview)check(register.cartonsVerified,reason)
       const verify=async()=>{await readItemInflows(db,register.item.id,register)}
       await verify()
       destination.item_id=register.item.id
@@ -850,22 +863,32 @@ function inboundAllocation(db:SupabaseClient,dealId:string,orderId:string,readQu
       if(readQuality)qc=structuredClone(await readQuality(db,qualityKey))
       if(selection){
         const current=review(booked)
-        check(current.unit==='個' && 'quality' in current && current.quality.available!==null &&
-          selection.quantity<=current.quality.available && selection.quantity<=current.unallocated &&
-          stableSnapshot(current)===selection.before,reason)
-        const packing=await selection.readPackingCheck(db,Object.freeze({
+        check(current.unit==='個' && 'quality' in current && current.quality.available!==null,reason)
+        if(draft)check(draft.quantity<=current.quality.available && draft.quantity<=current.unallocated &&
+          stableSnapshot(current)===draft.before,reason)
+        const packingKey=Object.freeze({
           dealId:ref.dealId,companyId:ref.clientId,agreementId:ref.agreementId,
           quoteId:quote.id,orderId:order.id,specRevision:order.spec,
-        }))
+        })
+        const packing=await selection.readPackingCheck(db,packingKey)
         check(packing?.state==='match' && packing.unit===current.unit && amount(packing.requested,1) &&
           packing.requested===packing.reply && packing.reply===packing.ordered &&
           packing.manufacture===false && packing.purchase===false,reason)
-        if(choice){
-          check(packing.ordered===selection.quantity && current.preparation && qc?.state==='read' &&
+        if(preview){
+          const quantity=packing.requested
+          check([dealId,orderId,link.actor,ref.clientId,ref.agreementId,quote.id,quote.price_revision].every(cartonId) &&
+            line.planned>0 && current.preparation && isInventoryInteger(quantity,1) &&
+            quantity<=current.quality.available && quantity<=current.unallocated,reason)
+          const before=stableSnapshot(packing)
+          await cartonStock(db,orderId,booked,quantity,destination.item_id,receipts)
+          check(stableSnapshot(await selection.readPackingCheck(db,packingKey))===before,reason)
+          candidate={actorId:link.actor,company:ref.clientId,agreementId:ref.agreementId,quoteId:quote.id,quantity}
+        }else if(choice && draft){
+          check(packing.ordered===draft.quantity && current.preparation && qc?.state==='read' &&
             cartonId(quote.price_revision) && period.observedAt,reason)
           const {line:product,...source}=current.preparation
           carton={...source,request_key:choice.requestKey,
-            lines:[{...product,quantity_unit:'個',expected_quantity:selection.quantity,expected_cartons:1}],
+            lines:[{...product,quantity_unit:'個',expected_quantity:draft.quantity,expected_cartons:1}],
             partial:{version:1,quality:qc.evidence,agreement_id:ref.agreementId,price_revision:quote.price_revision,
               direct:line.planned,booked,approved:qc.approved,...(choice.first===null?{}:{origin_line:choice.first.lineId})}}
           submittedBooking(carton,dealId,orderId)
@@ -877,8 +900,19 @@ function inboundAllocation(db:SupabaseClient,dealId:string,orderId:string,readQu
       if(confirmOrigin)await confirmOrigin()
     }
     const view=review(await readBookedUnits(db,{deal:ref.dealId,client:ref.clientId},link,period.observedAt,verify,prepare))
-    return {state:'checked',view,carton} as const
+    return {state:'checked',view,carton,candidate} as const
   },readQuality?'inbound':true)
+}
+
+// Internal review only. No request key, previous payload or authority to book.
+export async function readCartonSelection(db:SupabaseClient,dealId:string,orderId:string,
+  readPackingCheck:PackingReader,readQuality:QualityReader){
+  const held={state:'held'} as const
+  if(!cartonId(dealId) || !cartonId(orderId) || typeof readPackingCheck!=='function' ||
+    typeof readQuality!=='function')return held
+  const result=await inboundAllocation(db,dealId,orderId,readQuality,{reviewCarton:true,readPackingCheck})
+  if(result.state!=='checked' || !result.candidate)return held
+  return {state:'reviewed',selection:{...result.candidate,dealId,orderId,view:result.view}} as const
 }
 
 // Server-side draft only. The caller supplies a selection and its earlier
