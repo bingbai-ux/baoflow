@@ -26,10 +26,10 @@ const owners=[
   }],
 ]
 const fixed=/^[a-f0-9]{40}$/
-const isSample=['--html','--history','--sales','--creative','--outcome','--usage'].includes(mode)
-if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--action-probe','--action-candidate','--reorder-candidate','--business-candidate','--creative-candidate','--factory-candidate','--studio-candidate','--operations-candidate','--assigned-candidate','--supplier-candidate','--collections-candidate','--supply-candidate','--usage-candidate','--trial-candidate','--purchase-candidate','--print-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history','--sales','--creative','--outcome','--usage'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
+const isSample=['--html','--history','--sales','--creative','--outcome','--usage','--five'].includes(mode)
+if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--action-probe','--action-candidate','--reorder-candidate','--business-candidate','--creative-candidate','--factory-candidate','--studio-candidate','--operations-candidate','--assigned-candidate','--supplier-candidate','--collections-candidate','--supply-candidate','--usage-candidate','--trial-candidate','--purchase-candidate','--print-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history','--sales','--creative','--outcome','--usage','--five'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
     process.argv.length!==(isSample?9:8)||isSample&&!out?.endsWith('.html')){
-  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--action-probe|--action-candidate|--reorder-candidate|--business-candidate|--creative-candidate|--factory-candidate|--studio-candidate|--operations-candidate|--assigned-candidate|--supplier-candidate|--collections-candidate|--supply-candidate|--usage-candidate|--trial-candidate|--purchase-candidate|--print-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history|--sales|--creative|--outcome|--usage <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
+  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--action-probe|--action-candidate|--reorder-candidate|--business-candidate|--creative-candidate|--factory-candidate|--studio-candidate|--operations-candidate|--assigned-candidate|--supplier-candidate|--collections-candidate|--supply-candidate|--usage-candidate|--trial-candidate|--purchase-candidate|--print-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history|--sales|--creative|--outcome|--usage|--five <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
 }
 const env={PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,LANG:process.env.LANG,
   NEXT_TELEMETRY_DISABLED:'1',SUPABASE_TELEMETRY_DISABLED:'1',GIT_TERMINAL_PROMPT:'0'}
@@ -347,7 +347,7 @@ if(mode!=='--tree'){
       execFileSync(process.execPath,['--import','tsx','--input-type=module','-e',
         "import {writeFile} from 'node:fs/promises'; import {previewHtml} from './tests/previews/preview.ts'; "+
         "await writeFile(process.argv[1],await previewHtml(process.argv[2]),{flag:'wx'})",destination,
-        mode==='--history'?'hq-history':mode==='--sales'?'hq-sales':mode==='--creative'?'hq-creative':mode==='--outcome'?'hq-outcome':mode==='--usage'?'hq-usage':'handoff'],
+        mode==='--history'?'hq-history':mode==='--sales'?'hq-sales':mode==='--creative'?'hq-creative':mode==='--outcome'?'hq-outcome':mode==='--usage'?'hq-usage':mode==='--five'?'hq-five':'handoff'],
         {env,cwd:path,stdio:'inherit'})
       console.log('Offline file',destination)
     }

@@ -6,7 +6,7 @@ import { readFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-export type Preview = 'product' | 'commerce' | 'finance' | 'growth' | 'handoff' | 'hq-history' | 'hq-sales' | 'hq-creative' | 'hq-outcome' | 'hq-usage'
+export type Preview = 'product' | 'commerce' | 'finance' | 'growth' | 'handoff' | 'hq-history' | 'hq-sales' | 'hq-creative' | 'hq-outcome' | 'hq-usage' | 'hq-five'
 const styles = ['design-system/fc-tokens.css', 'src/styles/workspace.css', 'src/styles/task-guidance.css']
 const reset = `*{box-sizing:border-box}body,h1,h2,h3,p,ul,ol,dl,dd,figure{margin:0}
   button,select,input,textarea{font:inherit;color:inherit}button:enabled,summary{cursor:pointer}
@@ -68,10 +68,12 @@ async function outcomeScreen(){
 
 export async function previewHtml(name: Preview, recipient=false) {
   if(recipient)assert.equal(name,'hq-history')
-  if (!['product','commerce','finance','growth','handoff','hq-history','hq-sales','hq-creative','hq-outcome','hq-usage'].includes(name)) throw Error('Unknown exercise')
+  if (!['product','commerce','finance','growth','handoff','hq-history','hq-sales','hq-creative','hq-outcome','hq-usage','hq-five'].includes(name)) throw Error('Unknown exercise')
   // Only the explicit integration run needs the five independent review branches.
   const history=name==='hq-history'
-  const screens = name==='hq-usage' ? `import {usageSample} from './tests/previews/hq-usage-sample.mjs'
+  const screens = name==='hq-five' ? `import {paintD1} from './tests/previews/hq-usage-sample.mjs'
+    import {sampleLogo} from './tests/previews/product.logo.mjs'
+    const screens={cup:{paint:paintD1,mark:sampleLogo}}` : name==='hq-usage' ? `import {usageSample} from './tests/previews/hq-usage-sample.mjs'
     const screens=usageSample()` : name==='hq-outcome' ? await outcomeScreen() : history ? await historyScreen(recipient) : name === 'handoff' ? `import Product,{blankShape} from './tests/previews/product'
     import {MaterialStudy} from './tests/previews/product.materials'
     import CheckoutDemo,{ReceiptCheck} from './tests/previews/commerce'
@@ -115,10 +117,18 @@ export async function previewHtml(name: Preview, recipient=false) {
   const extra=result.outputFiles.filter(file=>file.path.endsWith('.css')).map(f=>f.text)
   const sheets=await Promise.all(styles.map(file=>readFile(file,'utf8')))
   const policy="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'"
-  const mark=name==='handoff'||history||name==='hq-usage'?'':`<header class="preview-bar"><span aria-hidden="true" class="login-mark">B</span><strong>BAO Connect</strong>
+  if(name==='hq-five'){
+    // Reuse the application's bundled local fonts without any network requests.
+    for(const [face,file] of [['Manrope','Manrope-Variable'],['M PLUS 2','MPLUS2-UI']]){
+      const font=await readFile('public/fonts/'+file+'.woff2')
+      assert.equal(font.toString('ascii',0,4),'wOF2')
+      sheets.push(`@font-face{font-family:"${face}";src:url(data:font/woff2;base64,${font.toString('base64')}) format("woff2");font-weight:100 900;font-display:swap}`)
+    }
+  }
+  const mark=name==='hq-five'||name==='handoff'||history||name==='hq-usage'?'':`<header class="preview-bar"><span aria-hidden="true" class="login-mark">B</span><strong>BAO Connect</strong>
   <span>模擬データ · 外部送信なし</span></header>`
   return `<!doctype html><html lang="ja"><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="${policy}">
-  <meta name="viewport" content="width=device-width,initial-scale=1"><title>BAO Connect · ${history?'再注文の見本':name==='hq-sales'?'営業の引取と次の対応':name==='hq-creative'?'原稿の再審査':name==='hq-outcome'?'集客と採算の確認':name==='hq-usage'?'紙カップの在庫と使用量':'検証用'}</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1"><title>BAO Connect · ${history?'再注文の見本':name==='hq-sales'?'営業の引取と次の対応':name==='hq-creative'?'原稿の再審査':name==='hq-outcome'?'集客と採算の確認':name==='hq-five'?'ひとつの案件を5者で引き継ぐ':name==='hq-usage'?'紙カップの在庫と使用量':'検証用'}</title>
   <style>${[reset,...sheets,...extra].join('\n').replace(/<\/style/gi,'<\\/style')}</style>
   <body class="preview">${mark}<div id="root"></div>
   <script>${script.text.replace(/<\/script/gi,'<\\/script')}</script></body></html>`
@@ -128,7 +138,7 @@ type Snapshot = (suffix:string, fullPage?:boolean)=>Promise<void>
 export async function withPreview(name: Preview, width: number, run:(page:Page,snap:Snapshot)=>Promise<void>) {
   const html = await previewHtml(name)
   // Capture the distributed file itself when producing the joint sign-off images.
-  const file=name==='handoff'?process.env.BAO_HQ_PREVIEW_HTML:name==='hq-creative'?process.env.BAO_HQ_CREATIVE_HTML:
+  const file=name==='hq-five'?process.env.BAO_HQ_FIVE_HTML:name==='handoff'?process.env.BAO_HQ_PREVIEW_HTML:name==='hq-creative'?process.env.BAO_HQ_CREATIVE_HTML:
     name==='hq-outcome'?process.env.BAO_HQ_OUTCOME_HTML:name==='hq-sales'?process.env.BAO_HQ_SALES_HTML:
     name==='hq-usage'?process.env.BAO_HQ_USAGE_HTML:undefined
   if(file)assert.ok(file.endsWith('.html')&&await readFile(file,'utf8')===html,'Unexpected preview file')

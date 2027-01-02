@@ -12,7 +12,9 @@ import { inks, samplePrint } from '../../src/lib/product/artwork'
 import { sampleLogo } from './product.logo.mjs'
 import { carton, paperCup } from '../fixtures/standard-cup'
 
-function paintD1(surface, mark) {
+// The separate handoff study reuses only the geometry and the image.
+// Its carton terms must come from the selected offer, never this lot.
+export function paintD1(surface, mark) {
   const context=surface.getContext('2d')
   if(!context||!mark)throw Error('見本の画像を表示できません。')
   const mesh=cupMesh(cupDimensions(paperCup,sampleD1))
