@@ -601,7 +601,48 @@ export function readPurchaseInboundAllocation(db:SupabaseClient,dealId:string,or
 // After an interrupted response, show only the current booking on this PO.
 // Neither a match nor an absent row establishes the original write payload
 // or permits a retry. A warehouse receipt is not a customer inspection.
-export async function readPurchaseInboundReceipt(db:SupabaseClient,dealId:string,orderId:string,requestKey:string){
+export function readPurchaseInboundReceipt(db:SupabaseClient,dealId:string,orderId:string,requestKey:string){
+  return inboundReceipt(db,dealId,orderId,requestKey)
+}
+
+// Only the typed single-line partial request issued for this PO. Never
+// derive an original from mutable tracking fields or from its receipt.
+function submittedBooking(input:CreateInboundInput,dealId:string,orderId:string){
+  const {lines,request_key:key,client_id:client,shipped_on:shipped,eta_date:eta}=input
+  check(id(dealId) && stockId.test(dealId) && id(key) && stockId.test(key) && id(client) && stockId.test(client) &&
+    input.deal_id===dealId && input.purchase_order_id===orderId &&
+    (shipped==null || id(shipped) && isoDay(shipped)) && (eta==null || id(eta) && isoDay(eta)) &&
+    Object.keys(input).every(k=>['deal_id','client_id','purchase_order_id','request_key','shipped_on','eta_date','lines'].includes(k)) &&
+    Array.isArray(lines) && lines.length===1,reason)
+  const [line]=lines
+  check(Object.keys(line).every(k=>['item_id','item_name','quantity_unit','expected_quantity','expected_cartons'].includes(k)) &&
+    (line.item_id===null || id(line.item_id) && stockId.test(line.item_id)) && id(line.item_name) &&
+    id(line.quantity_unit) && isQuantityUnit(line.quantity_unit) && isInventoryInteger(line.expected_quantity,1) &&
+    isInventoryInteger(line.expected_cartons,1),reason)
+  // 20261231092000 stores SHA-256 of jsonb_strip_nulls(p_input)::text.
+  // The allowlist above has only ASCII keys, strings, integer counts
+  // and one array with one object. This is NOT a general jsonb encoder.
+  const text=(row:Record<string,unknown>):string=>'{'+Object.keys(row).filter(k=>row[k]!=null)
+    .sort((a,b)=>a.length-b.length || (a<b?-1:a>b?1:0))
+    .map(k=>JSON.stringify(k)+': '+(k==='lines'?'['+text(line)+']':JSON.stringify(row[k]))).join(', ')+'}'
+  const digest='\\x'+createHash('sha256').update(text({...input}),'utf8').digest('hex')
+  return {key,client,digest,unit:line.quantity_unit,quantity:line.expected_quantity}
+}
+
+// A receipt number alone is insufficient for matching a lost response.
+// Keep the digest on the server and restrict its read to the assigned
+// creator and this exact request. Older rows without the stamp stay held.
+export async function readSubmittedInboundReceipt(db:SupabaseClient,dealId:string,orderId:string,input:CreateInboundInput){
+  try{
+    const original=submittedBooking(structuredClone(input),dealId,orderId)
+    const result=await inboundReceipt(db,dealId,orderId,original.key,original)
+    check(result.state==='read' && submittedBooking(input,dealId,orderId).digest===original.digest,reason)
+    return {...result,original:'matched'} as const
+  }catch{return {state:'held',canResend:false} as const}
+}
+
+async function inboundReceipt(db:SupabaseClient,dealId:string,orderId:string,requestKey:string,
+  original?:ReturnType<typeof submittedBooking>){
   const held={state:'held',canResend:false} as const
   if(!id(orderId) || !stockId.test(orderId) || !id(requestKey))return held
   const full=requestKey===`${orderId}:full`
@@ -613,8 +654,20 @@ export async function readPurchaseInboundReceipt(db:SupabaseClient,dealId:string
     check(!full || line.planned===0,reason)
     const period=periodFor(previousDay(todayInJapan()))
     check(period.observedAt,reason)
+    const verify=async()=>{
+      if(!original)return null
+      check(!full && original.client===ref.clientId && original.unit===line.unit,reason)
+      const {data,error}=await db.from('inbound_shipments').select('id,source_input_digest')
+        .eq('purchase_order_id',orderId).eq('deal_id',dealId).eq('client_id',ref.clientId)
+        .eq('source_request_key',requestKey).eq('created_by',link.actor).single()
+      check(!error && data && data.source_input_digest===original.digest && id(data.id),reason)
+      return data.id
+    }
+    const expected=await verify()
     const receipt=await readBookedReceipt(db,{deal:ref.dealId,client:ref.clientId},
       {...link,ordered:line.ordered},period.observedAt,recheck,requestKey)
+    if(original)check(receipt.shipmentId===expected && receipt.expectedQuantity===original.quantity &&
+      await verify()===expected,reason)
     check(todayInJapan()===period.asOf,reason)
     return {state:'read',canResend:false,orderId,unit:line.unit,...receipt} as const
   },'inbound')

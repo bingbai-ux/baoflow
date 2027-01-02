@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { PurchaseStock } from '../src/lib/finance/purchase-stock'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase,
   readPurchaseDeliveryReview, readPurchaseInboundAllocation, preparePurchaseInboundInput, readPurchaseInboundReceipt,
-  readReplenishmentByPurchase } from '../src/lib/finance/delivery-balance'
+  readReplenishmentByPurchase, readSubmittedInboundReceipt } from '../src/lib/finance/delivery-balance'
 import { bindAssignedUsageCatalog, bindOrderedStockCatalog, bindStockUsageCatalog, createSupplyReader, issuedCaseSupply, issuedPurchaseSupply, readCaseSupply, readCaseUsageCatalog, readPurchaseSupply,
   type PurchaseSupplyRecords, type SupplyIssuer, type SupplyRecords } from '../src/lib/finance/supply-records'
 import { carton, paperCup, priceBook } from './fixtures/standard-cup'
@@ -433,6 +434,36 @@ test('入庫受付の再照会 | 同一発注の20個ずつを本人の受付だ
   const allocation=local(source,undefined,actor)
   await readPurchaseInboundAllocation(allocation.db,ref.dealId,orderId)
   assert.ok(!allocation.requests.some(r=>r.fields.includes('source_request_key')))
+})
+
+test('分納受付の原文照合 | 同じ受付・宛先・内容だけを読取専用で確認し、再送は許可しない',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T10:00:00+09:00')})
+  const {actor,data,cancelled}=splitOrder()
+  const orderId=uuid(4),key=uuid(60),shipmentId=uuid(50),lineId=uuid(70)
+  const line={item_id:null,item_name:'紙カップ',quantity_unit:'個',expected_quantity:20,expected_cartons:1}
+  const input={request_key:key,purchase_order_id:orderId,...owner,lines:[line]}
+  Object.assign(data.factory_purchase_orders[0].snapshot,{item_name:line.item_name})
+  // Independent fixture for #9's jsonb_strip_nulls(p_input)::text. The null item_id is absent.
+  const original='{"lines": [{"item_name": "紙カップ", "quantity_unit": "個", "expected_cartons": 1, "expected_quantity": 20}], '+
+    `"deal_id": "${ref.dealId}", "client_id": "${ref.clientId}", "request_key": "${key}", "purchase_order_id": "${orderId}"}`
+  const plan={...cancelled,id:shipmentId,created_by:actor,source_request_key:key,status:'in_transit',
+    updated_at:received+'T12:00:00Z',source_input_digest:'\\x'+createHash('sha256').update(original,'utf8').digest('hex'),
+    inbound_shipment_items:[{...cancelled.inbound_shipment_items[0],...line,id:lineId,shipment_id:shipmentId}]}
+  const run=async(submitted=input,change:Record<string,unknown>={})=>{
+    const source={...data,inbound_shipments:[{...plan,...change}]}
+    const {db,requests}=local(source,undefined,actor)
+    const result=await readSubmittedInboundReceipt(db,ref.dealId,orderId,submitted)
+    assert.ok(requests.every(r=>r.method==='GET'))
+    if(result.state==='read')assert.ok(requests.some(r=>r.table==='inbound_shipments'&&r.fields.includes('source_input_digest')))
+    return result
+  }
+  const held={state:'held',canResend:false}
+  assert.deepEqual(await run(),{state:'read',original:'matched',canResend:false,orderId,shipmentId,lineId,
+    status:'in_transit',unit:'個',expectedQuantity:20,receivedQuantity:null})
+  assert.deepEqual(await run({...input,lines:[{...line,expected_cartons:2}]}),held)
+  assert.deepEqual(await run({...input,client_id:uuid(94)}),held)
+  for(const change of [{status:'cancelled'},{created_by:uuid(33)},{source_input_digest:null}])
+    assert.deepEqual(await run(input,change),held)
 })
 
 test('入庫受付の再照会 | 全量用は選択した発注の明示受付と直送なしの全量1便だけ',async t=>{
