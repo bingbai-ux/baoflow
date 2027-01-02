@@ -74,13 +74,19 @@ export async function recordShipment(
     await form.getByRole('button', { name: title + 'を記録', exact: true }).click()
     await expect(view.getByRole('status')).toHaveText('記録しました。')
 
-    stage = '同じ便での履歴の照合'
+    stage = '保存した便の選択状態'
     await expect(selected).toHaveValue(plan.id)
-    await expect(form).toHaveCount(0)
-    await view.locator('summary').filter({ hasText: '確認した実績' }).click()
-    const report = view.getByRole('listitem').filter({ hasText: reference })
+    stage = '同じ実績を二度入力できないこと'
+    await expect(button).toHaveCount(0)
+    stage = '実績の履歴を表示'
+    const history = view.locator('details').filter({has: page.locator('summary').filter({hasText:'確認した実績'})})
+    await history.locator('summary').click()
+    stage = '本人が入力した証拠番号'
+    const report = history.locator('li').filter({has:page.getByText(reference,{exact:true})})
     await expect(report).toBeVisible()
+    stage = '同じ便の実績名'
     await expect(report).toContainText(' ／ ' + title)
+    stage = '画面操作数'
     await finish()
   } catch {
     // Playwright のエラーにログイン時の入力や配送先を含めない。

@@ -1,0 +1,129 @@
+import {randomUUID} from 'node:crypto'
+import {expect,type Page} from '@playwright/test'
+import {checkedTarget} from '../scripts/local-supabase-target.cjs'
+import {measureTask} from './hq-five-counts'
+
+const origin='http://127.0.0.1:3200'
+const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
+const yen=(value:number)=>'¥'+value.toLocaleString('ja-JP')
+type Report={id:string;amount_jpy:string;paid_on:string;reference:string;status:string}
+type Invoice={
+  packet_id:string;current_price:boolean;confirmed_jpy:string;paid_in_full:boolean;reports:Report[]
+  snapshot:{type:string;number:string;customer_name:string;total:string;agreement_id:string
+    payment_conditions:{mode:string;upfront_jpy:string;balance_due:string}}
+}
+type Receipt={id:string;report_id:string;packet_id:string;amount_jpy:number;received_on:string}
+
+// The paper-cup fixture retains its own customer context and staff receipt
+// readers. Neither callback writes, selects a different invoice or calls a bank.
+export function paymentFlow(page:Page,role:(name:string)=>Promise<void>,dealId:string,packetId:string,
+  read:()=>Promise<Invoice>,receipt:(reportId:string)=>Promise<Receipt|null>){
+  const list='/portal/documents',detail=list+'/'+packetId,settlement='/deals/'+dealId+'/settlement'
+  let stage='',agreement='',prior='',pending:Report|undefined
+  function local(){
+    const env=process.env
+    if(checkedTarget(env).url!=='http://127.0.0.1:56081'||env.BAO_TEST_STACK!=='isolated'||
+      env.BAO_TEST_BUILT!=='1'||env.BAO_TEST_REVIEW!=='fixture'||env.NEXT_PUBLIC_APP_URL!==origin||
+      !/^bao-check-[a-f0-9]{12}$/.test(env.BAO_TEST_PROJECT||'')||!env.NODE_OPTIONS?.includes('local-mailpit-fetch.cjs')||
+      new URL(page.url()).origin!==origin||![dealId,packetId].every(id=>uuid.test(id)))throw Error()
+  }
+  async function invoice(net:number){
+    local()
+    const context=await read(),s=context.snapshot,terms=s.payment_conditions
+    if(context.packet_id!==packetId||context.current_price!==true||s.type!=='invoice'||s.total!=='2787'||
+      !/^合成カフェ [a-f0-9]{6}$/.test(s.customer_name)||!uuid.test(s.agreement_id)||!s.number||
+      (agreement&&s.agreement_id!==agreement)||terms.mode!=='half_prepaid'||terms.upfront_jpy!=='1394'||
+      terms.balance_due!=='after_delivery'||context.confirmed_jpy!==String(net)||context.paid_in_full!==(net===2787)||
+      !Array.isArray(context.reports))throw Error()
+    agreement=s.agreement_id
+    if(prior&&!context.reports.some(r=>r.id===prior&&r.status==='confirmed'&&r.amount_jpy==='1394'))throw Error()
+    return context
+  }
+
+  async function report(amount:1394|1393){
+    try{
+      stage='合成請求と申告前の未収額'
+      local()
+      const balance=amount===1393,net=balance?1394:0
+      if(pending||balance!==!!prior||!balance&&amount!==1394)throw Error()
+      if(balance){
+        await role('client')
+        await page.goto(origin+list)
+      }
+      await expect(page).toHaveURL(origin+list)
+      const before=await invoice(net)
+      if(before.reports.length!==Number(balance))throw Error()
+      const finish=measureTask(page,balance?'client-report-balance':'client-report-upfront')
+      const card=page.locator('article').filter({has:page.locator(`a[href="${detail}"]`)})
+      await expect(card).toContainText('請求書 · '+before.snapshot.number)
+      await card.getByRole('link',{name:/請求と申告履歴を確認/}).click()
+      await expect(page).toHaveURL(origin+detail)
+      await expect(page.getByText(`差引着金確認済み ${yen(net)} / ご請求 ¥2,787 · 未収 ${yen(2787-net)}`,{exact:true})).toBeVisible()
+      stage='顧客の申告'
+      const paid=new Date().toISOString().slice(0,10),reference='TEST-'+randomUUID()
+      await page.getByLabel('振込金額（円）',{exact:true}).fill(String(amount))
+      await page.getByLabel('振込日',{exact:true}).fill(paid)
+      await page.getByLabel('振込名義・確認用情報',{exact:true}).fill(reference)
+      local()
+      await page.getByRole('button',{name:'入金を申告する',exact:true}).click()
+      stage='申告番号と確認待ちの照合'
+      await expect(page.getByText(`${paid} · ${yen(amount)} · BAO確認待ち`,{exact:true})).toBeVisible({timeout:20000})
+      const saved=await invoice(net)
+      const row=saved.reports.find(r=>r.reference===reference)
+      if(!row||!uuid.test(row.id)||row.status!=='pending'||row.paid_on!==paid||row.amount_jpy!==String(amount)||
+        saved.reports.length!==before.reports.length+1)throw Error()
+      pending=row
+      await finish()
+      // The original journey reloads the pending list and reopens this packet.
+      if(!balance){
+        await page.getByRole('link',{name:'自社の帳票一覧へ戻る',exact:true}).click()
+        await expect(page).toHaveURL(origin+list)
+      }
+      return {report_id:row.id}
+    }catch{throw Error('合成入金申告を確認できません。'+stage)}
+  }
+
+  async function confirm(reportId:string){
+    try{
+      stage='営業本人と同じ請求の申告'
+      local()
+      if(!pending||pending.id!==reportId)throw Error()
+      const {paid_on:day,amount_jpy,reference}=pending
+      const amount=Number(amount_jpy),balance=amount===1393,net=balance?1394:0
+      if(balance)await role('staff')
+      await expect(page).toHaveURL(origin+'/')
+      await page.goto(origin+settlement)
+      await expect(page).toHaveURL(origin+settlement)
+      const before=await invoice(net)
+      await expect(page.getByRole('heading',{name:'入金申告 1件・BAO確認待ち',exact:true})).toBeVisible()
+      const article=page.locator('article').filter({hasText:before.snapshot.number+' · 有効 · ¥2,787'})
+      await expect(article).toContainText(`差引着金 ${yen(net)} / 未収 ${yen(2787-net)}`)
+      const finish=measureTask(page,balance?'staff-confirm-balance':'staff-confirm-upfront')
+      const select=page.getByRole('combobox',{name:'確認する申告',exact:true})
+      await expect(select.locator(`option[value="${reportId}"]`)).toHaveText(`${day} · ${yen(amount)} · ${reference}`)
+      await select.selectOption(reportId)
+      stage='合成明細の確認'
+      await page.getByLabel('銀行で確認した着金額（円）',{exact:true}).fill(amount_jpy)
+      await page.getByLabel('実着金日',{exact:true}).fill(day)
+      await page.getByLabel('銀行明細の一意な照合番号',{exact:true}).fill('TEST-'+randomUUID())
+      const save=page.getByRole('button',{name:'実着金を記録する',exact:true})
+      await expect(save).toBeDisabled()
+      local()
+      await page.getByLabel('実際の銀行明細で着金を確認した',{exact:true}).check()
+      await save.click()
+      stage='申告・着金番号と差引額の照合'
+      await expect(page.getByRole('heading',{name:'入金申告 0件・BAO確認待ち',exact:true})).toBeVisible({timeout:20000})
+      await expect(article).toContainText(`差引着金 ${yen(net+amount)} / 未収 ${yen(2787-net-amount)}`)
+      const after=await invoice(net+amount),row=await receipt(reportId)
+      if(!row||!uuid.test(row.id)||row.packet_id!==packetId||row.report_id!==reportId||
+        row.amount_jpy!==amount||row.received_on!==day||after.reports.length!==before.reports.length||
+        !after.reports.some(r=>r.id===reportId&&r.status==='confirmed'&&r.reference===reference&&
+          r.amount_jpy===amount_jpy&&r.paid_on===day))throw Error()
+      if(!balance)prior=reportId
+      pending=undefined
+      await finish()
+      return {receipt_id:row.id,paid_in_full:after.paid_in_full}
+    }catch{throw Error('合成着金確認を照合できません。'+stage)}
+  }
+  return {report,confirm}
+}
