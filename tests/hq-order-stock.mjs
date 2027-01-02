@@ -4,7 +4,7 @@
 import {randomUUID} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
 import {readPackingCheck} from '../src/lib/product/packing-check.ts'
-import {readCaseShipment} from '../src/lib/product/shipment.ts'
+import {readCaseShipment,readPurchaseAllocation} from '../src/lib/product/shipment.ts'
 import {bindPortalReorder} from '../src/lib/commerce/portal-reorder.ts'
 import {readCustomerInspection,readPartialDelivery,readDeliveredSource} from '../src/lib/commerce/delivered-source.ts'
 import {assignedAgreement} from '../src/lib/finance/factory-receipts.ts'
@@ -37,6 +37,21 @@ async function afterRecord(timestamp){
   check(Number.isFinite(wait) && wait<=1000,'isolated record clock')
   if(wait>0)await new Promise(resolve=>setTimeout(resolve,wait))
   check(Date.now()>recorded,'recorded instant reached')
+}
+
+// The unassigned part of a purchase is not necessarily QC-approved.
+// Both readers resolve the current salesperson, selected PO and edition.
+// This comparison is not an instruction to create, retry or ship a plan.
+async function compareAllocation(staff,dealId,orderId,specRevision,directPlanned,inboundBooked){
+  const reserved=directPlanned+inboundBooked,unallocated=100-reserved
+  const key=Object.freeze({id:dealId,order:orderId})
+  const before=await readPurchaseAllocation(staff,key)
+  check(same(before,{state:'read',orderId,specRevision,quantity:100,unit:'個',unallocated,
+    approved:100,reserved,current:true,available:unallocated,dispatch:false}),
+    'same reviewed purchase, reserved quantity and current QC evidence')
+  const actual=await readPurchaseInboundAllocation(staff,dealId,orderId)
+  check(same(actual,{state:'read',orderId,unit:'個',ordered:100,directPlanned,inboundBooked,unallocated}) &&
+    same(before,await readPurchaseAllocation(staff,key)),'selected purchase remains the same across finance and shipping')
 }
 
 async function isolatedActors(databases){
@@ -113,9 +128,7 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
     return proposed.input
   }
   async function assignment(booked){
-    const result=await readPurchaseInboundAllocation(staff,dealId,orderId)
-    check(same(result,{state:'read',orderId,unit:'個',ordered:100,directPlanned:60,
-      inboundBooked:booked,unallocated:40-booked}),'signed order remainder before a receipt at '+booked)
+    await compareAllocation(staff,dealId,orderId,order.spec_revision,60,booked)
   }
   // Direct plans already consume 60 approved units. A second allocation
   // to stock must fit the remaining 40, including concurrent receipts.
@@ -187,6 +200,33 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
         'same request, plan and line, separate planned and received quantities')
     }
   }
+  async function firstBooking(itemId){
+    check(requests.size===1 && arrivals.size===1,'one original booking to compare')
+    const [[key,{shipmentId,lineId}]]=requests
+    const observed=await readPurchaseInboundReceipt(staff,dealId,orderId,key)
+    const current=await readCaseShipment(staff,{id:dealId,order:orderId})
+    const row=current.state==='read' && current.orders.find(o=>o.orderId===orderId)
+    check(row && row.warehouse.length===1 && row.specRevision===order.spec_revision &&
+      row.unallocated===20,'selected order remains partially allocated')
+    const [plan]=row.warehouse
+    // The initial form supplied no dispatch or arrival date. An open plan
+    // identifies an unposted receipt; it cannot prove movement in transit.
+    check(same(observed,{state:'read',canResend:false,orderId,shipmentId,lineId,unit:'個',
+      expectedQuantity:20,status:itemId?'received':'in_transit',receivedQuantity:itemId?20:null}) &&
+      plan.id===shipmentId && plan.expected===observed.expectedQuantity && plan.status===observed.status &&
+      plan.received===observed.receivedQuantity && plan.shippedOn===null && plan.etaOn===null,
+      'the first PO booking has no recorded transport dates')
+    await assignment(20)
+    const next=await readPurchaseInboundAllocation(staff,dealId,orderId,'prepare')
+    if(itemId){
+      check(next.state==='read' && next.unallocated===20 && same(next.preparation,onFile(itemId)),
+        'only the first posted receipt identifies the item for the remaining carton')
+    }else held(next)
+    check(same(observed,await readPurchaseInboundReceipt(staff,dealId,orderId,key)),
+      'same receipt before and after the assignment review')
+    console.log('PASS HQ first warehouse booking / 20 remaining, shipment unknown,',
+      itemId?'first 20 received, same item available for review':'no receipt or item yet, do not schedule again')
+  }
   async function shipmentProgress(){
     const review=await readCaseShipment(staff,{id:dealId,order:orderId})
     check(review.state==='read' && review.orders.length===1 && review.selected?.orderId===orderId &&
@@ -246,6 +286,7 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
       requests.set(requestKey,{shipmentId,lineId:line.id})
       await checkBookings()
       if(!itemId){
+        await firstBooking(null)
         const blocked={state:'held',canResend:false}
         for(const db of [client,foreign,colleague])check(same(await readPurchaseInboundReceipt(db,dealId,orderId,requestKey),
           blocked),'inbound receipt stays with its assigned salesperson')
@@ -290,6 +331,7 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
     check(arrived.item_id && arrived.received_quantity===20 && arrived.received_cartons===1,'posted receipt')
     if(warehouse){
       await shipmentProgress()
+      if(!itemId)await firstBooking(arrived.item_id)
     }
     return arrived.item_id
   }
@@ -547,7 +589,7 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
 
 // Paired fixture only. Use the signed-in salesperson and #9's existing
 // inbound commands. No storage rate, new permission or customer shipment.
-export async function verifyPairStock({staff,colleague,client,foreign,company,dealId,agreementId,orders,today,uuid,readCaseAtClose}){
+export async function verifyPairStock({staff,colleague,client,foreign,company,dealId,agreementId,orders,today,uuid,readCaseAtClose,bookFull}){
   const {ref,actors,through,cutoff}=await isolatedStock({staff,colleague,client,foreign,company,dealId,agreementId,today})
   const salesId=actors.get(staff),buyerId=actors.get(client)
   const profile=await read(staff.from('profiles').select('role').eq('id',salesId).single(),'assigned role')
@@ -555,7 +597,7 @@ export async function verifyPairStock({staff,colleague,client,foreign,company,de
     .eq('id',dealId).single(),'assigned stock case')
   check(profile.role==='sales' && deal.sales_user_id===salesId && deal.client_id===company &&
     deal.archived_at===null && deal.simple_status==='in_production','assigned sales case before allocation')
-  const rows=await read(staff.from('factory_purchase_orders').select('id,source_quote_id,status,quantity,snapshot')
+  const rows=await read(staff.from('factory_purchase_orders').select('id,order_no,source_quote_id,status,quantity,snapshot')
     .eq('deal_id',dealId),'two issued purchase orders')
   check(rows.length===2 && orders.length===2 && orders[0].orderId!==orders[1].orderId,'separate orders')
   const issued=orders.map(({orderId,quoteId,variantId,specRevision})=>{
@@ -593,10 +635,63 @@ export async function verifyPairStock({staff,colleague,client,foreign,company,de
     }
     return {post,arrival:{shipmentId,lineId:planned.id,updatedAt:plan.updated_at}}
   }
+  const fullKey=issued[1].id+':full'
+  async function wholeBooking(){
+    const selected=issued[1]
+    check(typeof bookFull==='function' && selected.order_no &&
+      rows.filter(row=>row.order_no===selected.order_no).length===1,'choose one exact full-order form')
+    await compareAllocation(staff,dealId,selected.id,orders[1].specRevision,0,0)
+    const existing=await read(staff.from('inbound_shipments').select('id')
+      .eq('purchase_order_id',selected.id),'pre-existing full booking')
+    check(!existing.length,'do not repeat an existing reservation')
+    // Only this wholly unassigned order uses the normal full-order form.
+    // Never invoke the synthetic partial booking if the UI is unavailable.
+    await bookFull(selected.order_no)
+    async function observed(receivedQuantity){
+      const original=await read(staff.from('inbound_shipments').select(
+        'id,created_by,updated_at,status,inbound_shipment_items(id,expected_quantity,received_quantity,quantity_unit)')
+        .eq('deal_id',dealId).eq('client_id',company).eq('purchase_order_id',selected.id)
+        .eq('source_request_key',fullKey).single(),'original full receipt')
+      await afterRecord(original.updated_at)
+      const [line]=original.inbound_shipment_items
+      const status=receivedQuantity===null?'in_transit':'received'
+      check(original.created_by===salesId && original.status===status && original.inbound_shipment_items.length===1 &&
+        line.expected_quantity===100 && line.received_quantity===receivedQuantity && line.quantity_unit==='個',
+        'only this salesperson and one full booking')
+      const receipt=await readPurchaseInboundReceipt(staff,dealId,selected.id,fullKey)
+      check(same(receipt,{state:'read',canResend:false,orderId:selected.id,shipmentId:original.id,
+        lineId:line.id,unit:'個',status,expectedQuantity:100,receivedQuantity}),'current full receipt read back without retry')
+      return {shipmentId:original.id,lineId:line.id}
+    }
+    const planned=await observed(null)
+    await read(staff.rpc('receive_inbound_shipment_atomic',{p_shipment_id:planned.shipmentId,
+      p_received:[{line_id:planned.lineId,quantity_unit:'個',received_quantity:100,received_cartons:5}]}),
+      'synthetic receipt for the full order')
+    check(same(await observed(100),planned),'same original receipt on both sides of the synthetic arrival')
+    const line=await read(staff.from('inbound_shipment_items').select('item_id,received_cartons')
+      .eq('id',planned.lineId).eq('shipment_id',planned.shipmentId).single(),'full item')
+    check(line.item_id && line.received_cartons===5,'one receipt for five cartons')
+    return line.item_id
+  }
   const first=await (await schedule(issued[0],80)).post()
-  const second=await (await schedule(issued[1],100)).post()
+  const second=await wholeBooking()
   check(first!==second,'one dedicated stock item for each PO')
+  async function byOrder(index,booked){
+    const {orderId,specRevision}=orders[index]
+    await compareAllocation(staff,dealId,orderId,specRevision,0,booked)
+  }
+  await byOrder(1,100)
+  await byOrder(0,80)
+  await byOrder(1,100)
+  const held={state:'held',canResend:false}
+  for(const db of [client,colleague,foreign])check(same(
+    await readPurchaseInboundReceipt(db,dealId,issued[1].id,fullKey),held),'receipt remains with the assigned staff')
+  check(same(await readPurchaseInboundReceipt(staff,dealId,issued[0].id,fullKey),held),
+    'the full booking is not transferable to the partial order')
+  console.log('PASS HQ paired warehouse / signed full order booked once, synthetic receipt 100. Selected balances 0 / 20 / 0.')
   const original=await schedule(issued[0],20,first)
+  await afterRecord(original.arrival.updatedAt)
+  await byOrder(0,100)
   const inventory=()=>Promise.all([first,second].map(async id=>stockVersion(await read(staff.from('inventory_items')
     .select('id,client_id,deal_id,unit,quantity_on_hand,cartons_on_hand,cartons_verified,updated_at')
     .eq('id',id).eq('deal_id',dealId).eq('client_id',company).single(),'dedicated inventory'))))
@@ -616,6 +711,8 @@ export async function verifyPairStock({staff,colleague,client,foreign,company,de
   }
   await verify(pending,original.arrival,revise)
   check(same(await inventory(),pending),'delay and cancellation changed no stock')
+  await byOrder(0,80)
+  await byOrder(1,100)
   const remaining=await schedule(issued[0],20,first)
   check(remaining.arrival.shipmentId!==original.arrival.shipmentId && same(await inventory(),pending),
     'new replacement plan without posting')

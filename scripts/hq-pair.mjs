@@ -53,7 +53,7 @@ for(const path of [...(film?[multi,'src/lib/product/film-order.ts','src/lib/prod
   ...(process.argv[2]==='--business'?['tests/hq-pair-contact.mjs','src/lib/growth/communication.ts']:[]),
   ...(operationsScreen?['tests/hq-operations-screen.mjs','tests/hq-operations-source.mjs']:[]),
   ...(referral?['tests/hq-case-referral.mjs']:[]),
-  ...(supply?['tests/hq-order-stock.mjs','tests/hq-supply.mjs','src/lib/finance/supply-records.ts',
+  ...(supply?['tests/hq-five-login.ts','src/lib/product/shipment.ts','tests/hq-order-stock.mjs','tests/hq-supply.mjs','src/lib/finance/supply-records.ts',
     'src/lib/finance/stock-source.ts','src/lib/finance/delivery-balance.ts','src/lib/finance/replenishment.ts',
     'src/lib/finance/storage-bill.ts']:[]),
   ...(business?['tests/hq-journal.mjs','tests/hq-catalog.mjs','src/lib/finance/case-accounting.ts','src/lib/finance/closing-records.ts',
@@ -645,14 +645,38 @@ function supplyExample(){
   const parts=example.split("  const {readCaseShipment}=")
   const pair='const {orders,subtotalJpy,taxJpy,totalJpy}=await preparePair('
   if(parts.length!==2||parts[0].split(pair).length!==2)throw Error('Expected two unallocated purchases')
+  const actor='    sessions.set(name,login.data.session)'
+  const role='  const role=localRole(page,sessions)'
+  if([actor,role].some(anchor=>parts[0].split(anchor).length!==2))throw Error('Expected local synthetic user creation')
   return parts[0].replace(pair,'const {agreementId,orders,subtotalJpy,taxJpy,totalJpy}=await preparePair(')
+    .replace(role,role+"\n  const {fiveLogin,limitDesk}=await import('../hq-five-login')\n  const access=fiveLogin(page)")
+    .replace(actor,actor+"\n    if(name==='staff')access.remember(name,email,password)")
     .replace('合成紙カップ2規格の個別校正と両便検収','合成紙カップ2規格の個別校正と発注別入庫照会')+`
   const {verifyPairStock}=await import('../hq-order-stock.mjs')
   const {readCaseAtClose}=await import('./hq-pair-close.mjs')
   const colleague=await actor('colleague','sales')
   await deliverPair({admin,staff,client,factory,page,company,dealId,orders,media,uuid,date,warehouse:true,
     afterFirst:async()=>{throw Error('Unexpected direct delivery')}})
-  const stock=await verifyPairStock({staff,colleague,client,foreign,company,dealId,agreementId,orders,today:date(),uuid,readCaseAtClose})${supplyScreen?`
+  async function bookFull(number:string){
+    // Sign in afresh through the staff form; do not reuse the data setup's
+    // active browser session to access the warehouse control.
+    await limitDesk(context)
+    await access.role('staff')
+    const item=page.getByRole('table',{name:'案件一覧',exact:true}).locator('a#case-'+dealId)
+    await expect(item).toHaveAccessibleName('コーヒースタンド 紙カップ')
+    const path=detail+'?step=11&from=%2F'
+    await expect(item).toHaveAttribute('href',path)
+    await item.click()
+    await expect(page).toHaveURL('http://127.0.0.1:3200'+path)
+    await expect(page.locator('header.work-top summary[aria-label="アカウント"]')).toHaveAttribute('title','合成 staff')
+    const button=btn(number+' を入庫予定にする')
+    await expect(button).toHaveCount(1)
+    await expect(button).toBeEnabled()
+    await button.click()
+    await expect(btn('入庫予定を保存済み')).toBeDisabled()
+    console.log('PASS HQ full receipt / staff login, case list, verified whole PO, one click, no quantity or date input')
+  }
+  const stock=await verifyPairStock({staff,colleague,client,foreign,company,dealId,agreementId,orders,today:date(),uuid,readCaseAtClose,bookFull})${supplyScreen?`
   const {withStockScreen}=await import('../hq-supply.mjs')
   await role('staff')
   const cwd=process.cwd()
