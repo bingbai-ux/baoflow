@@ -100,10 +100,11 @@ export async function postTalk(dealId: string, input: { from: 'staff' | TalkPart
     let sent = false
     try {
       const res = await fetch('https://api.resend.com/emails', {
-        method: 'POST', headers: { 'Idempotency-Key': `talk-${dealId}-${input.requestId}`, Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+        method: 'POST', signal: AbortSignal.timeout(15000), headers: { 'Idempotency-Key': `talk-${dealId}-${input.requestId}`, Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ from: process.env.RFQ_MAIL_FROM, to: [to], subject, text, ...replyToField(dealId, input.party) }),
       })
-      if (res.ok) { const out = await res.json(); sent = typeof out.id === 'string' && !!out.id }
+      if (res.status >= 500 || [408,409].includes(res.status)) throw new Error('Delivery unconfirmed')
+      if (res.ok) { const out = await res.json(); sent = typeof out.id === 'string' && !!out.id; if (!sent) throw new Error('Delivery unconfirmed') }
     } catch { return { error: '送信結果を確認できません。再送前に送信記録を確認してください。' } }
     if (!sent) return { error: 'メールを送れませんでした。宛先を確認して、もう一度お試しください。' }
   }

@@ -78,6 +78,7 @@
 |--------|------|----------|---------|
 | id | uuid | NO | gen_random_uuid() |
 | company_name | text | NO | null |
+| short_name | text | YES | null |
 | brand_name | text | YES | null |
 | contact_name | text | YES | null |
 | contact_role | text | YES | null |

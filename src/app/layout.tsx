@@ -12,13 +12,6 @@ const manrope = localFont({
   display: 'swap',
 })
 
-const mplus2 = localFont({
-  src: '../../public/fonts/MPLUS2-Variable.woff2',
-  weight: '100 900',
-  variable: '--font-mplus',
-  display: 'swap',
-})
-
 export const metadata: Metadata = {
   title: 'BAO Connect',
   description: 'パッケージ受発注管理プラットフォーム',
@@ -30,7 +23,11 @@ export default function RootLayout({
   children: React.ReactNode
 }) {
   return (
-    <html lang="ja" className={`${manrope.variable} ${mplus2.variable}`}>
+    <html lang="ja" className={`${manrope.variable}`}>
+      <head>
+        <link rel="preload" href="/fonts/MPLUS2-UI.woff2" as="font" type="font/woff2" crossOrigin="anonymous" media="(max-width: 767px)" />
+        <link rel="preload" href="/fonts/MPLUS2-Variable.woff2" as="font" type="font/woff2" crossOrigin="anonymous" media="(min-width: 768px)" />
+      </head>
       <body className="bg-[#EFEFEA] text-[#351E28] font-body">
         {children}
       </body>

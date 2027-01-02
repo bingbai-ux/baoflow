@@ -12,11 +12,11 @@ export default async function ClientsPage() {
   if (!user) redirect('/login')
   const [clients, contacts, brands, activity] = await Promise.all([
     readPages((from, to) => supabase.from('clients')
-      .select('id,company_name,short_name,industry,address', {count:'exact'}).order('company_name').order('id').range(from,to)),
+      .select('id,company_name,short_name,industry', {count:'exact'}).order('company_name').order('id').range(from,to), 500),
     readPages((from, to) => supabase.from('client_contacts')
-      .select('id,client_id,name', {count:'exact'}).order('is_primary',{ascending:false}).order('created_at').order('id').range(from,to)),
+      .select('id,client_id,name', {count:'exact'}).order('is_primary',{ascending:false}).order('created_at').order('id').range(from,to), 500),
     readPages((from, to) => supabase.from('brands')
-      .select('id,client_id,name', {count:'exact'}).order('name').order('id').range(from,to)),
+      .select('id,client_id,name', {count:'exact'}).order('name').order('id').range(from,to), 500),
     loadClientActivity(supabase),
   ])
   if (clients.error || contacts.error || brands.error) throw new Error('取引先・担当者・ブランドを取得できませんでした')
@@ -32,7 +32,7 @@ export default async function ClientsPage() {
   const contactsById = byClient(contacts.rows)
   const brandsById = byClient(brands.rows)
   const rows: DirectoryClient[] = clients.rows.map(c => ({
-    id: c.id, name: c.company_name, shortName: c.short_name, industry: c.industry, address: c.address,
+    id: c.id, name: c.company_name, shortName: c.short_name, industry: c.industry,
     contacts: contactsById.get(c.id) || [],
     brands: brandsById.get(c.id) || [],
     ...(activity.get(c.id) ?? {dealCount:0,activeCount:0,lastDealAt:null}),
