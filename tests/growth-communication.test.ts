@@ -28,6 +28,7 @@ const reply={id:id(910),updatedAt:date(41),matchedBy:actorId,channel:'email',
 const client={party:'client',purpose:'growth',language:'ja',recipientId:lead.contactId,attachments:[]} as const
 const factory={party:'factory',purpose:'order',language:'zh',recipientId:id(905),orderId:id(906),attachments:[]} as const
 const restrictions={canContact:false,canOrder:false,canSend:false,canRetry:false} as const
+const noResend='再送せず受付・到達と相手の記録を確認'
 const empty={link:null,submission:null,arrival:null,reply:null,manual:null}
 const denied={...restrictions,state:'hold',next:'担当・利用許可・連絡記録を再確認',history:null}
 const assignment={ownerId:actorId,reviewerId:reviewer.actorId,target,requestId:key.draftId}
@@ -197,7 +198,7 @@ test('営業相談 | 本人の受付から連絡を再照会。社内引取、�
   assert.deepEqual(await read(),{...review,history:{...empty,manual:'recorded'}})
   s.submission='accepted'
   s.evidence={...s.evidence,manual:null,attempt}
-  assert.deepEqual(await read(),{...denied,next:'再送せず受付・到達と相手の記録を確認',history:{...empty,submission:'accepted'}})
+  assert.deepEqual(await read(),{...denied,next:noResend,history:{...empty,submission:'accepted'}})
   s.evidence={...s.evidence,arrival:arrival('delivered'),
     reply}
   assert.deepEqual(await read(),{...review,history:{...empty,submission:'accepted',arrival:'delivered',reply:'matched'}})
@@ -227,7 +228,7 @@ test('営業の次の一手 | 受付で送信を断定せず、手動・到達�
   assert.deepEqual(await check(),{note:'社内引取済み。送信・到達は未確認。手動記録あり',action})
   s.submission='accepted'
   s.evidence={...s.evidence,manual:null,attempt}
-  assert.deepEqual(await check(),{note:'社内引取済み。送信受付済み。送信・到達は未確認',action})
+  assert.deepEqual(await check(),{note:'社内引取済み。送信受付済み。送信・到達は未確認',action:noResend})
   s.evidence={...s.evidence,arrival:arrival('delivered')}
   assert.deepEqual(await check(),{note:'社内引取済み。送信受付済み。到達確認済み',action})
   s.evidence={...s.evidence,reply}
@@ -251,7 +252,11 @@ test('営業の次の一手 | 受付で送信を断定せず、手動・到達�
 })
 
 test('連絡 | 引取、手動、工場用リンク、送信受付、到達はそれぞれ別の記録。未達や不明は再送しない',async()=>{
-  const {s,check}=exercise()
+  const {s,check,reader,identify}=exercise()
+  const handoff=await reader.salesResult(dealId)
+  assert.ok(handoff.state==='recorded')
+  const inbox=createCommunicationInbox(reader,identify)
+  const guidance=()=>inbox.guidance(dealId,handoff)
   s.handed=false
   assert.deepEqual(await check(),denied)
   assert.equal(s.reads,0)
@@ -267,17 +272,32 @@ test('連絡 | 引取、手動、工場用リンク、送信受付、到達は�
   assert.deepEqual(await check(),denied)
   s.evidence={...s.evidence,manual:null,approved:factory,recorded:factory,linkId:id(907)}
   assert.deepEqual(await check(),{...review,history:{...empty,link:'created'}})
+  assert.equal((await guidance())?.action,'案件の連絡記録を確認してください')
+  s.link.status='cancelled'
+  assert.equal((await guidance())?.action,noResend)
+  s.link={expires_at:date(50),status:'active'}
+  assert.equal((await guidance())?.action,noResend)
   s.evidence={...s.evidence,approved:client,recorded:client,linkId:null,attempt}
   for(const submission of ['attempting','rejected','unknown','accepted'] as const){
     s.submission=submission
     s.evidence={...s.evidence,attempt:submission==='accepted'?attempt:{...attempt,communication_id:null}}
-    assert.deepEqual(await check(),{...denied,next:'再送せず受付・到達と相手の記録を確認',history:{...empty,submission}})
+    assert.deepEqual(await check(),{...denied,next:noResend,history:{...empty,submission}})
+    assert.equal((await guidance())?.action,noResend)
   }
   s.evidence={...s.evidence,arrival:arrival('undelivered')}
-  assert.deepEqual(await check(),{...denied,next:'再送せず受付・到達と相手の記録を確認',
+  assert.deepEqual(await check(),{...denied,next:noResend,
     history:{...empty,submission:'accepted',arrival:'undelivered'}})
+  assert.equal((await guidance())?.action,noResend)
   s.evidence={...s.evidence,arrival:arrival('delivered')}
   assert.deepEqual(await check(),{...review,history:{...empty,submission:'accepted',arrival:'delivered'}})
+  assert.equal((await guidance())?.action,'案件の連絡記録を確認してください')
+  s.evidence={...s.evidence,arrival:null,reply}
+  assert.deepEqual(await guidance(),{note:'社内引取済み。送信受付済み。送信・到達は未確認。返信照合済み',action:noResend})
+  s.permission='stopped'
+  assert.equal(await guidance(),null)
+  s.permission='allowed'
+  s.owner=reviewer.actorId
+  assert.equal(await guidance(),null)
 })
 
 test('連絡 | 本人・担当・停止・原本の取消・対象の差替えで履歴も保留',async()=>{
@@ -392,7 +412,7 @@ test('営業受付 | 担当の発行元を直接接続。受付だけでは到�
   s.evidence={...s.evidence,attempt}
   assert.equal(await original({...key,actorId:reviewer.actorId}),null)
   assert.equal(s.reads,0)
-  assert.deepEqual(await read(),{...denied,next:'再送せず受付・到達と相手の記録を確認',
+  assert.deepEqual(await read(),{...denied,next:noResend,
     history:{...empty,submission:'accepted'}})
   assert.equal(s.reads,2)
   s.permission='stopped'
@@ -440,7 +460,7 @@ test('G04/K06 | 発行元が未登録なら担当本人の受付と送信記録�
   s.evidence={...s.evidence,attempt}
   const source={attribution:reader.original}
   reader.original=bindIssuedCommunication(source)
-  const held={...restrictions,state:'hold',next:'再送せず受付・到達と相手の記録を確認',
+  const held={...restrictions,state:'hold',next:noResend,
     history:{...empty,submission:'accepted'}}
   s.owner=reviewer.actorId
   assert.deepEqual(await check(),denied)
@@ -618,7 +638,7 @@ test('営業受付 | 工場への送信受付に明示した引継ぎだけを�
   const task={id:id(971),party:'factory',ownerId:null,subject:'order',subjectId:factory.orderId}
   s.handoffSource=task.id
   s.recent=[{...task,id:id(972),subjectId:id(973)},task]
-  assert.deepEqual(await check(),{...restrictions,state:'hold',next:'再送せず受付・到達と相手の記録を確認',
+  assert.deepEqual(await check(),{...restrictions,state:'hold',next:noResend,
     history:{...empty,submission:'accepted'}})
   for(const change of [{subjectId:id(973)},{party:'client'},{subject:'deal'},{ownerId:reviewer.actorId}]){
     s.recent=[{...task,...change}]
@@ -643,7 +663,7 @@ test('営業受付 | 予定の確認前は現行引取の返信のみ。別の�
     {handoffId,scheduleId:null,retain:guard=>retained.push(guard)})
   assert.deepEqual(await read(id(953)),denied)
   assert.equal(s.reads,0)
-  assert.deepEqual(await read(),{...restrictions,state:'hold',next:'再送せず受付・到達と相手の記録を確認',
+  assert.deepEqual(await read(),{...restrictions,state:'hold',next:noResend,
     history:{...empty,submission:'accepted',reply:'matched'}})
   s.customer.person.client_id=id(954)
   assert.deepEqual(await read(),denied)
