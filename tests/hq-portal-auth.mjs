@@ -829,8 +829,10 @@ export async function verifyReorder(ctx){
     await runJourney(ctx,fn=>cleanup.unshift(fn))
   }catch(error){
     if(error?.message?.startsWith('HQ authenticated reorder:'))throw error
-    const line=error?.stack?.match(/hq-portal-auth\.mjs:(\d+)/)?.[1]??'adapter'
-    throw Error('HQ authenticated reorder failed at '+line)
+    // Report only a known local test file and line. Raw adapter errors
+    // may contain private data. tsx also appends a namespace to the URL.
+    const frame=error?.stack?.match(/(hq-(?:portal-auth|supply|checkout-session))\.mjs(?:\?[^:\s)]*)?:(\d+)/)
+    throw Error('HQ authenticated reorder failed at '+(frame?frame[1]+' '+frame[2]:'adapter'))
   }finally{
     for(const close of cleanup)await close()
   }

@@ -243,11 +243,13 @@ export async function trialComparison(scope,master,issued,open,reenter){
       usage?.statement.period==='day'&&usage.statement.quantity===20*usage.statement.scale,
       'same approved quantity, packing, storage and price after the correction')
     return {initial,terms,usage,async verifyWithdrawal(){
-      const observer=open({originals:trial.originals})
-      check(!('statement' in observer)&&(await observer.inspect()).state==='approved'&&
-        held(await observer.compare({...selection,usage:{savedVersion:latest.version}}))&&
-        same(first,await observer.compare({...selection,usage:null}))&&trial.writes===6,
-        'withdrawal retires the recommended revision without changing the independent price')
+      // This purchase has already been issued. Its comparison must stay
+      // closed, while the declaration owner publishes the withdrawn revision.
+      const {readComparisonUsage}=await import('../src/lib/commerce/usage.ts')
+      const after=await readComparisonUsage(scope,master,trial.originals)
+      check(after&&after.current()&&after.view.version!==latest.version&&after.view.usage===null&&
+        held(await selected(latest.version))&&(await initial.readStatement(0)).state==='held'&&trial.writes===6,
+        'withdrawal retires the rate without reopening an issued checkout')
       console.log('PASS HQ read-only comparison / Two buyer logins. 600 then 1200 units, then withdrawn. One accepted carton, original quantity 100, bulk 2787, optional storage 4877. No write capability on the purchase.')
     }}
   })
