@@ -491,7 +491,6 @@ function adminCase(){
   const {readCaseCollections}=await import('../../src/lib/finance/case-collections')
   const {readPurchaseSettlement}=await import('../../src/lib/finance/purchase-settlement')
   const {readCaseFinance}=await import('../../src/lib/finance/customer-receipts')
-  const {verifyPairJournals}=await import('../hq-journal.mjs')
   const {orders:prepared,totalJpy,agreementId}=await preparePair({staff,client,external,supplier,company,dealId,cup,issuer,date,uuid,finance:true})
   const orders=prepared.map(item=>{
     if(!('orderId' in item)||typeof item.orderId!=='string'||!item.orderId)throw Error('Missing issued purchase order')
@@ -513,6 +512,9 @@ function adminCase(){
     (observed===dayAtStart?' same calendar day, timezone unproved':' DIFFERENT, default finance date unresolved'))
   const {tsImport:loadClock}=await import('tsx/esm/api')
   const {withInvoiceClock}=await loadClock(resolve(testInfo.file,'../../hq-checkout-session.mjs'),testInfo.file)
+  // Keep the journal, its observation types and the server's JSX together.
+  // The browser runner otherwise rewrites JSX to a Playwright descriptor.
+  const {verifyPairJournals}=await loadClock(resolve(testInfo.file,'../../hq-journal.mjs'),testInfo.file)
   const invoice=await readCaseCollections(staff,dealId,date(),null)
   expect(invoice).toMatchObject({state:'held',invoice:{totalJpy,upfrontJpy:5573,balanceJpy:0,
     netJpy:5573,pendingReports:0},payment:null})
