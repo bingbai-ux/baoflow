@@ -307,11 +307,23 @@ async function salesTask(resolve:CaseSource,session:Session,deal:Deal,
   const live=desk?AbortSignal.any([...desk.grants]):
     await db.transaction(tx=>runtime.storage.registry.pin(tx,structuredClone(original)))
   requireActive(live)
+  const sameReceipt=()=>db.transaction(async tx=>{
+    if(stableRecord(await load(tx))!==stableRecord(first))return false
+    await readCrmFields(tx,{actorId:actor,role:'sales'},target)
+    return true
+  })
   let contact:CommunicationGuard|undefined
   const proposed=async()=>{
     if(first.current){
       const task=await workflow.caseGuidance(dealId,guard=>{contact=guard})
-      if(!task||task==='unknown'||task==='contact-hold')return null
+      if(!task||task==='contact-hold')return null
+      if(task==='unknown'){
+        // An unknown response alone proves neither an assignment nor a receipt.
+        // Check both sides of the operations snapshot before exposing the link.
+        if(!desk||!desk.valid()||!await login()||!await sameReceipt()||!desk.valid())return null
+        return operationsHold('stopped',{party:'us',path:'/leads/'+target.lead.leadId,
+          reason:'結果が未確認です',action:'再作成せず元の受付を確認してください'})
+      }
       return review(target.lead.leadId,task.action,task.note,task.dueOn)
     }
     const entry=await workflow.followUp(dealId)
@@ -328,12 +340,7 @@ async function salesTask(resolve:CaseSource,session:Session,deal:Deal,
     requireActive(live)
     if(!await login())return operationsHold('access')
     if(first.current){
-      const same=await db.transaction(async tx=>{
-        if(stableRecord(await load(tx))!==stableRecord(first))return false
-        await readCrmFields(tx,{actorId:actor,role:'sales'},target)
-        return true
-      })
-      if(!same)return operationsHold('changed')
+      if(!await sameReceipt())return operationsHold('changed')
     }else{
       const saved=await desk?.record(login,{leadVersion:target.lead.version+1,evidenceVersion:target.evidenceVersion,
         handoffId:original.requestId,dueOn:candidate.next?.dueOn??null})

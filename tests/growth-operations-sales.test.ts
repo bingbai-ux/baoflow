@@ -28,7 +28,7 @@ function example(){
   const grants:AbortController[]=[]
   const state={role:'sales',terms:null as number|null,selected:null as number|null,events:[] as (typeof candidate)[],
     eventReads:0,observe:()=>{},company:lead.clientId as string,owner:owner as string,actor:owner as string,unresolved:false,stop:false,history:true,
-    dealId,current:false,receipt:true,jobId:'41',opening:target.requestId,revision:version,cases:1,available:true,
+    dealId,current:false,receipt:true,attempts:0,jobId:'41',opening:target.requestId,revision:version,cases:1,available:true,
     handed:true,proof:true,scheduleId:scheduleId as string|null,scheduled:dueOn,evidenceVersion:1,readSchedule:false,afterSchedule:()=>{},
     duringIntake:()=>{},
     reads:0,snapshots:0,origins:0,channel:'assisted',source:'web',linked:lead.leadId as string,changed:()=>{},unexpected:[] as string[]}
@@ -114,7 +114,7 @@ function example(){
       if(sql.includes('as live from bao_jobs.work')){
         assert.deepEqual(args,[owner,assigned.requestId,lead.leadId,version])
         return state.receipt?one({id:state.jobId,owner_id:owner,kind:'draft',request_id:assigned.requestId,
-          source_id:lead.leadId,revision:version,status:'queued',attempts:0,lease_until:null,result_id:null,
+          source_id:lead.leadId,revision:version,status:'queued',attempts:state.attempts,lease_until:null,result_id:null,
           started:null,finished:Date.parse(exerciseNow),live:null}):{rows:[]}
       }
       if(sql.includes('as lead, o.request_id'))return one({...target,lead:{...lead,version:state.revision}})
@@ -291,6 +291,44 @@ test('営業本人も現行受付を優先。受付記録が欠けても前回�
   assert.equal(result.next,null)
   assert.equal(f.state.readSchedule,false)
   assert.deepEqual(f.state.unexpected,[])
+})
+
+test('現行受付の結果不明 | 同一任命と許諾が続く本人だけ元の相談へ。運営未決を優先し、再作成しない',async()=>{
+  const interrupted=()=>{
+    const f=example()
+    // A requeued ticket without an assigned recovery reader has an unknown result.
+    f.state.current=true
+    f.state.attempts=1
+    return f
+  }
+  const f=interrupted()
+  assert.deepEqual(await f.page('assigned'),{...guidance,status:'hold',reason:'stopped',
+    section:{kind:'sales',source:'web',channel:'assisted'},
+    next:{...link,reason:'結果が未確認です',action:'再作成せず元の受付を確認してください'}})
+  assert.equal(f.state.readSchedule,false)
+  assert.deepEqual(f.state.unexpected,[])
+  const blocked=interrupted()
+  blocked.state.unresolved=true
+  assert.equal((await blocked.page('assigned')).next?.reason,'送信結果不明')
+  assert.equal(blocked.state.reads,0)
+  const missing=interrupted()
+  assert.equal((await missing.page('bound')).next,null)
+  missing.state.receipt=false
+  assert.equal((await missing.page('assigned')).next,null)
+  const changes:((fixture:ReturnType<typeof interrupted>)=>void)[]=[
+    x=>x.live.abort(),x=>{x.state.owner=id(326)},x=>{x.state.company=id(327)},x=>{x.state.stop=true},
+    x=>{x.state.jobId='42'},x=>{x.state.receipt=false},x=>{x.state.revision++},
+  ]
+  for(const change of changes){
+    const x=interrupted()
+    x.state.changed=()=>change(x)
+    const result=await x.page('assigned')
+    assert.equal(x.state.snapshots,2)
+    assert.equal(result.status,'hold')
+    assert.equal(result.next,null)
+    assert.notEqual(result.section?.kind,'sales')
+    assert.deepEqual(x.state.unexpected,[])
+  }
 })
 
 test('前回の予定と相談の許可を照合中に新しい受付ができたら、本人・案件とも再照会まで保留',async()=>{
