@@ -184,7 +184,8 @@ test('営業受付 | 引取と予定の保存を別々に確認。記録権・�
   assert.deepEqual(f.state.unexpected,[])
 })
 
-test('営業受付 | 最後の本人照合で明示された担当・案件が消えた場合は予定の有無を問わず保留',async()=>{
+test('営業受付 | 照会先決定直後または最後の本人照合で明示された担当・案件が消えたら保留',async()=>{
+  for(const at of ['opening','final'] as const)
   for(const scheduled of [true,false])for(const missing of ['ownerId','dealId',null] as const){
     const f=example()
     Object.assign(f.source,{ownerId:owner,dealId})
@@ -192,17 +193,20 @@ test('営業受付 | 最後の本人照合で明示された担当・案件が�
     let checked=false
     const result=await readCaseSalesRecord(dealId,()=>f.resolve,async()=>{
       const session=await f.login()
-      // The same assignment was found on both reads. Change only the
-      // original resolver's scope before the last login returns.
-      if(f.grants.length===2){
+      if(!checked&&f.state.reads===1&&f.grants.length===(at==='opening'?0:2)){
         checked=true
         if(missing)Reflect.deleteProperty(f.source,missing)
       }
       return session
     })
     assert.ok(checked)
-    if(missing)assert.deepEqual(result,{state:'hold',action:null})
-    else{
+    if(missing){
+      assert.deepEqual(result,{state:'hold',action:null})
+      if(at==='opening'){
+        assert.equal(f.grants.length,0)
+        assert.equal(f.state.readSchedule,false)
+      }
+    }else{
       assert.ok(result.state!=='hold')
       assert.equal(result.state,scheduled?'recorded':'receipts')
       assert.equal(result.dueOn,scheduled?dueOn:null)

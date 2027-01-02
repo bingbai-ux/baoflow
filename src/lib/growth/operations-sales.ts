@@ -94,17 +94,21 @@ function readOnlySales(source:NonNullable<Awaited<ReturnType<SalesOperationSourc
     grants.add(signal)
     return signal
   }})
-  function valid(){
-    requireActive(...grants)
+  function bound(){
     return source.current===current&&source.db===db&&source.policy===policy&&policy.disabled===false&&
       assigned()&&
       source.communication===communication&&source.scheduledContact===scheduledContact
+  }
+  function valid(){
+    requireActive(...grants)
+    return bound()
   }
   // Both the private record and the summary use this same assignment.
   // An attributed reply never replaces the action saved in the enquiry.
   async function record(login:typeof staffForLeads,expected:CommunicationEdition&{
     dueOn:string|null;phase?:string;handoffId?:string
   }){
+    if(!bound())return null
     const saved=await services.receipts()
     const {target,receipt,dueOn}=saved
     const scheduled=receipt.schedule.state==='saved'
@@ -155,8 +159,11 @@ export async function readCaseSalesRecord(dealId:string,assignment:CaseOperation
     const route=await assignment(actor,dealId)
     if(typeof route!=='function')return held
     const source=await route(session,dealId)
-    if(!source||!await login())return held
-    return await readOnlySales(source,actor,dealId).record(login,intake)??held
+    if(!source)return held
+    // Retain the resolver's scope before the login refresh can change it.
+    const desk=readOnlySales(source,actor,dealId)
+    if(!await login())return held
+    return await desk.record(login,intake)??held
   }catch{return held}
 }
 
