@@ -7,7 +7,7 @@ import { bindingRecord, receiptInOrder, stableRecord, type Binding, type GrowthA
 import type { Campaign } from './campaign'
 import { checkCreativeCase, type CaseCreativeStore } from './case-creative'
 import { databaseTime } from './clock'
-import { isAssignedClaim, type AssignedClaim } from './creative-assigned'
+import { isAssignedClaim, type AssignedClaim, type bindCreativeDispatch } from './creative-assigned'
 import { checkCreativeCommit } from './creative-transaction'
 import { createCaseCreativeStore, creativeSelection, type CreativePersistence } from './creative-handoff'
 import type { CreativePlanReader } from './creative-plan'
@@ -375,6 +375,11 @@ function quotaTarget({row,job,key}:Frame){
   return {job,jobId:row.id,attempt:row.attempts,rootId,campaignRevision,authority,binding:row.data.binding}
 }
 
+function dispatchReceipt({row,key}:Frame){
+  const {dealId,campaignRevision,rootId,writerId,campaignId,requestId,revision}=key
+  return {dealId,campaignRevision,rootId,ownerId:writerId,sourceId:campaignId,requestId,revision,jobId:row.id}
+}
+
 // Synthetic planner only. Acquisition is committed before model work.
 // A lost acknowledgement leaves the same receipt for lookup, never a retry.
 async function produce(host:CreativeHost,read:CreativeHost['quota'],assigned:AssignedClaim|undefined,
@@ -394,9 +399,7 @@ async function produce(host:CreativeHost,read:CreativeHost['quota'],assigned:Ass
     need(first.row.attempts===0&&bound())
     const signals=[c.scope.invalidated,c.campaign.invalidated]
     if(assigned!==undefined){
-      const {dealId,campaignRevision,rootId,writerId,campaignId,requestId,revision}=first.key
-      const acquired=await assigned(tx,{dealId,campaignRevision,rootId,ownerId:writerId,
-        sourceId:campaignId,requestId,revision,jobId:first.row.id})
+      const acquired=await assigned(tx,dispatchReceipt(first))
       if(!acquired)return null
       need(acquired.id===first.row.id)
       signals.push(acquired.invalidated)
@@ -484,7 +487,7 @@ async function produce(host:CreativeHost,read:CreativeHost['quota'],assigned:Ass
   return 'recorded' as const
 }
 
-export function connectCreativeCase(host:CreativeHost){
+export function connectCreativeCase(host:CreativeHost,dispatch?:ReturnType<typeof bindCreativeDispatch>){
   need(typeof window==='undefined'&&typeof host.resolveRecovery==='function')
   const {quota:read,assignedClaim}=host
   const recovery=connectCreativeRecovery(host.db,host.resolveRecovery.bind(host))
@@ -498,8 +501,9 @@ export function connectCreativeCase(host:CreativeHost){
     // first attempt. The independent quota owner still supplies a reservation.
     // Acquisition rechecks it on its own transaction before starting work.
     async quotaRequest(){
-      need(arguments.length===0)
-      return host.db.transaction(async tx=>{
+      need(arguments.length===0&&host.assignedClaim===assignedClaim&&
+        (assignedClaim===undefined?dispatch===undefined:dispatch?.claim===assignedClaim&&isAssignedClaim(assignedClaim)))
+      const {target,verify}=await host.db.transaction(async tx=>{
         const c=await principal(host,tx,false)
         need(c.actor.role==='sales')
         const first=await frame(tx,c,false)
@@ -508,14 +512,25 @@ export function connectCreativeCase(host:CreativeHost){
           typeof row.id==='string'&&/^[1-9]\d*$/.test(row.id))
         const grant=await intent(host,tx,first)
         await grant.confirm()
+        // Match the retained ticket on this writer. No worker pin, quota
+        // reservation or acquisition is authorised by this lookup.
+        const original=await dispatch?.match(tx,dispatchReceipt(first))
+        const verify=()=>{
+          need(host.assignedClaim===assignedClaim&&dispatch?.claim===assignedClaim)
+          original?.current()
+        }
+        checkCreativeCommit(tx,verify)
         const current=await principal(host,tx,false)
         need(current.actor.role==='sales'&&current.writerId===c.writerId&&current.salesRequestId===c.salesRequestId)
         const last=await frame(tx,current,false)
         need(same(first.row,last.row)&&same(first.root,last.root))
         live(c)
         live(current)
-        return quotaTarget(last)
+        verify()
+        return {target:quotaTarget(last),verify}
       })
+      verify()
+      return target
     },
     register:()=>host.db.transaction(tx=>register(host,tx)),
     produce:(engine:AgentExercise,model:ExerciseModel<DraftInput>)=>produce(host,read,assignedClaim,engine,model),

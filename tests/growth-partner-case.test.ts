@@ -9,7 +9,7 @@ import { bindChannelReorder, type ConfirmedReorder } from '../src/lib/growth/cha
 import { readCreativeTask,type CampaignValues } from '../src/lib/growth/marketing'
 import { connectOutcomeRecords,type OutcomeRecords } from '../src/lib/growth/outcome-records'
 import { createPartnerDesk } from '../src/lib/growth/partner'
-import { bindSalesPostingHistory, createSalesPartner, createSalesPartnerHistory, type IssuedSalesPosting, type IssuedSalesSeries, type SalesPartnerSource } from '../src/lib/growth/partner-orders'
+import { bindAssignedPartnerHistory, bindSalesPostingHistory, createSalesPartner, createSalesPartnerHistory, type AssignedPartnerEvidence, type IssuedSalesPosting, type IssuedSalesSeries, type SalesPartnerSource } from '../src/lib/growth/partner-orders'
 import { bindIssuedSales, connectAssignedSales, type AssignedSales } from '../src/lib/growth/sales-owner'
 import { createSalesWorkflow } from '../src/lib/growth/workflow'
 import { conditions, director, facts, id, mockPlanner, pilot, reviewer } from './fixtures/growth'
@@ -340,15 +340,23 @@ test('同じ受付の初回受注と再注文だけを計上し、別商品の�
     first:outcome.first,wonOn:outcome.wonOn,bookedJpy:outcome.bookedJpy,returnedNetJpy:outcome.returnedNetJpy,
     freightNetJpy:outcome.freightNetJpy,contracts,allocations:outcome.allocations,invalidated:terms.signal}
   let buyerReads=0,termReads=0,available=true
-  const history=bindSalesPostingHistory(db,ownerId,async()=>row,async(actor,key)=>{
-    assert.deepEqual(actor,sales)
-    if(key.dealId===initial.ref.dealId)return null
-    assert.deepEqual(key,target)
-    termReads++
-    return available?claim:null
-  })
-  const desk=createSalesPartnerHistory({...d.issued,ownerDb:async id=>id===ownerId?db:null,history,
-    confirmedReorder:async()=>{buyerReads++;return {initial:d.initial.issued,repeat:d.repeat.issued}}},d.identify)
+  const evidence:AssignedPartnerEvidence={
+    review:d.issued.review,payments:d.issued.payments,postings:async()=>row,
+    async referral(actor,key){
+      assert.deepEqual(actor,sales)
+      if(key.dealId===initial.ref.dealId)return null
+      assert.deepEqual(key,target)
+      termReads++
+      return available?claim:null
+    },
+    async confirmedReorder(){buyerReads++;return {initial:d.initial.issued,repeat:d.repeat.issued}},
+  }
+  const bound=bindAssignedPartnerHistory(db,ownerId,evidence)
+  assert.ok(bound)
+  const {history}=bound.source
+  const desk=createSalesPartnerHistory(bound.source,d.identify)
+  assert.equal(await bound.source.ownerDb(director.actorId),null)
+  assert.equal(await bound.source.payments({...sales,actorId:id(909)},target),null)
   assert.equal(await history(director,target),null)
   assert.equal(termReads,0)
   const stale=await desk(target.dealId)
@@ -359,6 +367,16 @@ test('同じ受付の初回受注と再注文だけを計上し、別商品の�
   assert.deepEqual([result.bookedJpy,result.selfJpy,result.orders[1].partialReturn],[4966,2433,true])
   assert.deepEqual(result.orders[1].shares,[{service:'referral',stage:'paid'},{service:'closing',stage:'scheduled'}])
   assert.doesNotMatch(JSON.stringify(result),/receiptId|partnerId|recordedJpy|actorId|contractId/)
+  const replaced={...evidence}
+  const before=bindAssignedPartnerHistory(db,ownerId,replaced)
+  assert.ok(before)
+  let logins=0
+  const changing=createSalesPartnerHistory(before.source,async()=>{
+    if(++logins===2)replaced.payments=async()=>null
+    return d.identify()
+  })
+  assert.equal((await changing(target.dealId)).status,'hold')
+  assert.equal(before.current(),false)
   const tail=result.orders[2]
   assert.ok(tail.state==='enquiry'&&tail.product==='different'&&tail.bookedJpy===null)
   const linked=await history(sales,target)

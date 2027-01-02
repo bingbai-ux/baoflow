@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import test from 'node:test'
 import { stableRecord } from '../src/lib/growth/archive'
 import { checkCreativeCase } from '../src/lib/growth/case-creative'
+import type { CreativeDispatch } from '../src/lib/growth/creative-assigned'
 import { creativeSelection } from '../src/lib/growth/creative-handoff'
 import { connectCreativeService, type AssignedCreative } from '../src/lib/growth/creative-owner'
 import { creativeWriter, trackCreativeSource, type CreativeSession } from '../src/lib/growth/creative-transaction'
@@ -130,13 +131,27 @@ async function exercise(){
   }
   // Same CRM and existing creative receipt through the dedicated owner.
   // Only the role, grant and COMMIT acknowledgement are simulated here.
-  function connected(mode:'request'|'normal'|'missing'|'changed'|'unknown'|'withdraw'){
+  function connected(mode:'request'|'normal'|'missing'|'changed'|'unknown'|'withdraw',
+    receipt?:'current'|'wrong'|'withdrawn'){
     const writer=(async()=>({actor:writerId,db:{from:()=>({
       select(){return this},eq(){return this},single:()=>({data:{role:'sales'}}),
     })}})) as unknown as AssignedCreative['writer']
     const assignment={target,ownerId:writerId,reviewerId,requestId:id(843)}
-    const controls={rollback:false,committed:false,discarded:false,held:false}
+    const controls={rollback:false,committed:false,discarded:false,held:false,originals:0}
+    const registration=new AbortController()
     let owner:object|undefined
+    const dispatch:CreativeDispatch={
+      async original(tx,deal){
+        assert.equal(tx,owner)
+        assert.equal(deal,dealId)
+        controls.originals++
+        return {jobId:receipt==='wrong'?'8':jobId,dealId,campaignRevision:1,rootId:first.eventId,ownerId:writerId,
+          sourceId:campaignId,revision:first.revision,requestId:first.eventId,appointmentId:id(844),
+          appointmentRevision:1,invalidated:registration.signal}
+      },
+      pin:async()=>assert.fail('照会で取得任命は使わない'),
+      claimAssignedDraft:async()=>assert.fail('照会で取得しない'),
+    }
     const session:CreativeSession={
       async query<T>(sql:string,args:unknown[]=[]){
         if(sql.includes('as evidence'))return {rows:[{evidence:live.record.evidence}] as T[]}
@@ -146,15 +161,17 @@ async function exercise(){
         controls.rollback=command==='rollback'
         controls.committed=command==='commit'
         if(controls.committed&&mode==='withdraw')stop.abort()
+        if(controls.committed&&receipt==='withdrawn')registration.abort()
       },
       discard(){controls.discarded=true},
     }
     const service=connectCreativeService(session,{
+      ...(receipt?{dispatch}:{}),
       writer,planning,async current(tx){
         owner=tx
         return {campaign,event:first,record:live.record,policy:pilot,assignment,invalidated,product:live.product}
       },
-      async quota(tx,key){assert.equal(tx,owner);return quota(db,key)},
+      async quota(tx,key){assert.notEqual(mode,'request');assert.equal(tx,owner);return quota(db,key)},
       async retain(tx,keys){
         assert.equal(tx,owner)
         if(mode==='request'){
@@ -200,6 +217,21 @@ test('制作費の照会は営業本人が登録した着手前の受付と版�
   assert.deepEqual(x.counts(),[0,0])
   await assert.rejects(x.other().quotaRequest(),/制作/)
   await assert.rejects(Reflect.apply(service.quotaRequest,null,['other']),/制作/)
+})
+
+test('専用の費用照会は同じ取引で任命元の受付を照合。別のジョブと確定応答中の失効は返さない',async()=>{
+  const x=await exercise()
+  x.supply(null)
+  const valid=x.connected('request','current')
+  assert.deepEqual(await valid.service.quotaRequest(),{...x.reserved.reservation.target,attempt:0})
+  assert.equal(valid.controls.originals,1)
+  const wrong=x.connected('request','wrong')
+  await assert.rejects(wrong.service.quotaRequest(),/専用担当/)
+  assert.ok(wrong.controls.rollback&&!wrong.controls.held)
+  const changed=x.connected('request','withdrawn')
+  await assert.rejects(changed.service.quotaRequest())
+  assert.ok(changed.controls.committed)
+  assert.deepEqual([x.claims(),...x.counts()],[0,0,0])
 })
 
 test('制作の原受付で一度だけ生成し、別の照会でも独立した実費と利用量を確認する',async()=>{

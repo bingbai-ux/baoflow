@@ -261,11 +261,24 @@ export function bindAssignedPartnerHistory(db:Source<'ownerDb'>,ownerId:string,s
     async(actor,key)=>current()?postings.call(source,actor,key):null,
     referral&&(async(actor,key)=>current()?referral.call(source,actor,key):null)):history
   if(!read)return null
-  return {current,async history(actor:StaffScope,key:CrmTarget){
-    if(!current()||actor.role!=='sales'||actor.actorId!==ownerId)return null
-    const rows=await read.call(source,actor,key)
-    return current()?rows:null
-  }}
+  // Bind the entire sales read to one login and issuer set. A campaign
+  // uses its own director grant, never the sales desk's buyer lookup.
+  const owns=(actor:StaffScope)=>actor.role==='sales'&&actor.actorId===ownerId
+  async function assigned<T>(actor:StaffScope,load:()=>Promise<T>){
+    if(!current()||!owns(actor))return null
+    const result=await load()
+    return current()&&owns(actor)?result:null
+  }
+  const bound:SalesPartnerSource & {current:()=>boolean}={
+    current,
+    async ownerDb(id){return current()&&id===ownerId?db:null},
+    history:(actor,key)=>assigned(actor,()=>read.call(source,actor,key)),
+    review:(actor,key)=>assigned(actor,()=>review.call(source,actor,key)),
+    payments:(actor,key)=>assigned(actor,()=>payments.call(source,actor,key)),
+    confirmedReorder:confirmedReorder&&(async key=>owns(key.viewer)?
+      assigned(key.owner,()=>confirmedReorder.call(source,key)):null),
+  }
+  return {current,history:bound.history,source:Object.freeze(bound)}
 }
 
 const limits={canContact:false,canOrder:false,canPay:false} as const
@@ -274,11 +287,12 @@ const hold={...limits,status:'hold',next:'担当と受注訂正・契約・配�
 // Internal sales history. Resolve each agreement from the current edition
 // over the sales owner's connection, including when no reward was issued.
 // A missing buyer link leaves the channel unknown, not the sale itself.
-export function createSalesPartnerHistory(source:SalesPartnerSource,identify=staffForLeads){
-  const confirmedReorder=source.confirmedReorder
+export function createSalesPartnerHistory(source:SalesPartnerSource & {current?:()=>boolean},identify=staffForLeads){
+  const {confirmedReorder,current:bound}=source
   return async function read(dealId:string){
     const {ownerDb,history}=source
-    const current=()=>source.ownerDb===ownerDb&&source.history===history&&source.confirmedReorder===confirmedReorder
+    const current=()=>source.ownerDb===ownerDb&&source.history===history&&source.confirmedReorder===confirmedReorder&&
+      source.current===bound&&(!bound||bound())
     if(!current())return hold
     const cases=new Map<string,Case>()
     const stamps=new Map<string,string>()

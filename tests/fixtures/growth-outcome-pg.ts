@@ -496,7 +496,7 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
         }
         const bound=bindAssignedPartnerHistory(db,ownerId,partnerEvidence)
         assert.ok(bound)
-        const currentSales={ownerDb:partner.ownerDb,history:bound.history,review:partner.review,payments:partner.payments}
+        const currentSales=bound.source
         const salesHistory=createSalesPartnerHistory(currentSales,writer)
         const observed=await salesHistory(dealId)
         assert.ok(observed.status==='observed')

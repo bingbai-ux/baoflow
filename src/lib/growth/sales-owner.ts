@@ -465,7 +465,7 @@ export function connectAssignedSales(source:AssignedSales){
   let scoped=runtime
   const selected=partner&&bindAssignedPartnerHistory(db,ownerId,partner)
   if(partner&&selected){
-    const {review,payments,confirmedReorder}=partner
+    const {history,review,payments,confirmedReorder}=selected.source
     const active=()=>source.partnerEvidence===partner&&selected.current()&&source.current===current&&
       source.ownerId===ownerId&&source.dealId===dealId&&source.db===db&&source.policy.disabled===false
     const records:SalesRuntime['partnerEvidence']={
@@ -474,13 +474,12 @@ export function connectAssignedSales(source:AssignedSales){
         const grant=await db.transaction(tx=>find(tx,true))
         check(grant&&same(grant.assignment.target,target)&&active())
         requireActive(grant.revoked)
-        const row=await selected.history(actor,target)
+        const row=await history(actor,target)
         check(active())
         requireActive(grant.revoked)
         return row&&{...row,invalidated:AbortSignal.any([grant.revoked,row.invalidated])}
       },
-      review:review.bind(partner),payments:payments.bind(partner),
-      confirmedReorder:confirmedReorder?.bind(partner),
+      review,payments,confirmedReorder,
     }
     scoped={...runtime,get partnerEvidence(){return active()?records:null}}
   }

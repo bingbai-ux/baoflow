@@ -13,7 +13,7 @@ import type { CreativeApprovalReader } from './creative-approval'
 import type { CreativeAssetReader } from './creative-assets'
 import { createCaseCreativeHandoff } from './creative-handoff'
 import { connectRecoveryRoster, type CreativeRecoveryAuthority, type RecoveryRoster } from './creative-recovery'
-import { AssignedClaimUnconfirmed, bindCreativeDispatch, type AssignedClaim, type CreativeDispatch } from './creative-assigned'
+import { AssignedClaimUnconfirmed, bindCreativeDispatch, type CreativeDispatch } from './creative-assigned'
 import { CreativeCommitUnconfirmed, creativeWriter, trackCreativeSource, type CreativeSession, type RetainCreativeSources } from './creative-transaction'
 import { connectCreativeCase, type CreativeHost } from './creative-storage'
 import { assignedProjectFrom, CrmReadError, readCrmFields } from './crm'
@@ -96,10 +96,10 @@ export function connectAssignedCreative(service:AssignedCreative,dealId:string,i
   return connectOwner(service,dealId,identify)
 }
 
-function connectOwner(service:AssignedCreative,dealId:string,identify:Session,assignedClaim?:AssignedClaim){
+function connectOwner(service:AssignedCreative,dealId:string,identify:Session,dispatch?:ReturnType<typeof bindCreativeDispatch>){
   check(typeof window==='undefined'&&canonicalId(dealId))
   const host:CreativeHost={
-    db:service.db,planning:service.planning,assignedClaim,
+    db:service.db,planning:service.planning,assignedClaim:dispatch?.claim,
     get quota(){return service.quota},
     async resolveRecovery(tx,action){
       const provider=service.recovery
@@ -176,7 +176,7 @@ function connectOwner(service:AssignedCreative,dealId:string,identify:Session,as
         campaign:{...campaign,original:{...campaign.original,source:{...campaign.original.source,now:clock.now}}}}
     },
   }
-  const worker=connectCreativeCase(host)
+  const worker=connectCreativeCase(host,dispatch)
   const desk=createCaseCreativeHandoff(worker.store,identify,service.records,service.assets,service.approval)
   // Resolve the existing creative appointment before opening accounting.
   // This also covers a withdrawn statement (no source to reconcile).
@@ -240,7 +240,7 @@ export function connectCreativeService(session:CreativeSession,
   const owner=connectRecoveryRoster(creativeWriter(session,service.retain.bind(service)),roster,dispatch?.match)
   const worker=connectOwner({...service,...owner,get quota(){return service.quota??null},
     get records(){return service.records},get approval(){return service.approval},get assets(){return service.assets},
-    get partnerEvidence(){return service.partnerEvidence},get publication(){return service.publication}},dealId,identify,dispatch?.claim)
+    get partnerEvidence(){return service.partnerEvidence},get publication(){return service.publication}},dealId,identify,dispatch)
   if(!dispatch)return worker
   return {...worker,async produce(...args:Parameters<typeof worker.produce>){
     try{return await worker.produce(...args)}
