@@ -14,8 +14,8 @@ const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 // New, explicitly assigned slices of #9 and #11. Keep the inherited base
 // and performance snapshots intact. Pin both sides of every replacement.
 const owners=[
-  [phase1,'8505dbd360f6d87dc741214ce6e78cb9b30da3e6',{
-    'scripts/phase1/partial-inbound.sql':'b693c441d2b37cfd5d8773a7ec862cc546cce511',
+  [phase1,'e20446f9d066a45c9f4f9463c1e4e761599fee27',{
+    'scripts/phase1/partial-inbound.sql':'fdbe5b6d49fd2f67b858cf22f1de1700cc26e3f8',
     'scripts/phase1/purchase-confirmation.sql':'0ecf3aa18fd7bb02964a2a1d1bb0e6c273259dfd',
     'scripts/phase1/sales-scope.sql':'ac7360d5390c036f7fd1fab292faaed56585a69c',
     'src/components/fulfillment/panel.tsx':'ef8d7f20b7a6fae8abc4115573176c728aa76434',

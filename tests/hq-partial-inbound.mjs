@@ -8,7 +8,7 @@ import {join} from 'node:path'
 import {isDeepStrictEqual as same} from 'node:util'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {checkDocker,docker,testEnv} from '../scripts/local-supabase-stack.mjs'
-import {partialBooking} from './hq-partial-booking.mjs'
+import {partialBooking,checkWaitingCarton} from './hq-partial-booking.mjs'
 
 function check(ok,detail){
   if(!ok)throw Error('HQ partial booking: '+detail)
@@ -32,7 +32,7 @@ function install(){
   check(realpathSync(file)===file,'verified candidate path')
   const input=readFileSync(file)
   check(createHash('sha256').update(input).digest('hex')===
-    '524823721f80fd254bd8dfe8d0845ea73d193f49916a6473a9f83a143a078fdb','reviewed SQL')
+    '55bb9d81b0efe9d08223e764ae020771749f5150d4c935e16fbaf23670c372a9','reviewed SQL')
   const child=spawnSync('docker',['--context',testEnv.DOCKER_CONTEXT,'exec','-i',container,
     'psql','-XqAt','-v','ON_ERROR_STOP=1','-U','postgres','-d','postgres'],{
     env:testEnv,encoding:'utf8',timeout:15000,stdio:['pipe','pipe','pipe'],input})
@@ -43,6 +43,33 @@ const command='create_inbound_shipment_atomic'
 const held={state:'held',canResend:false}
 export function partialExercise(staff,colleague,actorId,afterRecord){
   install()
+  let w01
+  async function checkFirstCarton({dealId,orderId,company},next){
+    const {receipt,requestKey,lookup}=w01
+    const posted=!!next
+    const expected=posted?{...receipt,status:'received',receivedQuantity:20}:receipt
+    const original=async()=>{
+      const {data,error}=await staff.from('inbound_shipments').select(
+        'shipment_no,status,received_by,received_at,inbound_shipment_items(id,item_id,quantity_unit,expected_quantity,expected_cartons,received_quantity,received_cartons)')
+        .eq('id',receipt.shipmentId).eq('source_request_key',requestKey).eq('created_by',actorId)
+        .eq('deal_id',dealId).eq('purchase_order_id',orderId).eq('client_id',company).single()
+      check(!error && data?.shipment_no?.startsWith('IB-P1-') && data.status===expected.status &&
+        data.inbound_shipment_items.length===1 && same(await lookup(),expected),'exact dedicated W01 receipt')
+      return data
+    }
+    const before=await original()
+    const [line]=before.inbound_shipment_items
+    check(line.id===receipt.lineId && line.quantity_unit==='個' && line.expected_quantity===20 &&
+      line.expected_cartons===1 && line.received_quantity===expected.receivedQuantity &&
+      line.received_cartons===(posted?1:null) && (posted?
+        line.item_id && line.item_id===next.lines[0].item_id && next.partial.origin_line===line.id:
+        line.item_id===null),'W01 carton and next source line')
+    const change=posted?{received_cartons:2}:{expected_cartons:2}
+    const reply=await staff.from('inbound_shipment_items').update(change)
+      .eq('shipment_id',receipt.shipmentId).eq('id',line.id)
+    check(!reply.data && reply.error?.message==='PARTIAL_INBOUND_IMMUTABLE' && same(await original(),before),
+      posted?'W01 actual carton unchanged':'W01 planned carton unchanged')
+  }
   return async (selection)=>{
     const {dealId,orderId,company,first,requestKey}=selection
     let writes=0,failure,stored=false
@@ -72,6 +99,7 @@ export function partialExercise(staff,colleague,actorId,afterRecord){
     }})
     const binding=await partialBooking({...selection,staff:db,actorId})
     const {input}=binding
+    if(first!==null)await checkFirstCarton(selection,input)
     // Separate deliberately invalid synthetic attempts. They must leave
     // no reservation and must never reuse the buyer's or operator's key.
     const refuse=async(actor,partial,reason)=>{
@@ -95,6 +123,9 @@ export function partialExercise(staff,colleague,actorId,afterRecord){
     check(same(held,await readSubmittedInboundReceipt(staff,dealId,orderId,wrong)) &&
       same(held,await readSubmittedInboundReceipt(colleague,dealId,orderId,input)),'price and actor must match')
     if(first===null){
+      w01={receipt:structuredClone(receipt),requestKey,lookup:binding.lookup}
+      await checkFirstCarton(selection,null)
+      await checkWaitingCarton(staff,dealId,orderId)
       // A separate ordinary PO booking fits the remaining quantity but cannot mix methods with W01.
       const before=await readPurchaseInboundAllocation(staff,dealId,orderId)
       check(same(before,{state:'read',orderId,unit:'個',ordered:100,directPlanned:60,inboundBooked:20,unallocated:20}),

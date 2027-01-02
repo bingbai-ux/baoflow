@@ -1,7 +1,8 @@
 // The five-person fixture has already checked its isolated stack and logins.
 // Only #9 owns submission and the decision to look up an existing receipt.
+import {isDeepStrictEqual as same} from 'node:util'
 import {preparePartialInbound} from '../src/lib/actions/partial-inbound.ts'
-import {prepareReviewedCarton,readSubmittedInboundReceipt} from '../src/lib/finance/delivery-balance.ts'
+import {readCartonSelection,prepareReviewedCarton,readSubmittedInboundReceipt} from '../src/lib/finance/delivery-balance.ts'
 import {readPackingCheck} from '../src/lib/product/packing-check.ts'
 import {readInboundQuality} from '../src/lib/product/shipment.ts'
 import {stockId} from '../src/lib/warehouse/stock-ledger.ts'
@@ -11,10 +12,22 @@ function check(value){
 }
 const uuid=value=>typeof value==='string' && stockId.test(value)
 
+export async function checkWaitingCarton(staff,dealId,orderId){
+  check(new URL(staff.supabaseUrl).href==='http://127.0.0.1:56081/' && uuid(dealId) && uuid(orderId))
+  const result=await readCartonSelection(staff,dealId,orderId,readPackingCheck,readInboundQuality)
+  check(same(result,{state:'held'}))
+  console.log('PASS HQ selection / no next carton until the first one is received')
+}
+
 export async function partialBooking({staff,actorId,dealId,company,orderId,agreementId,quoteId,requestKey,quantity,view,first}){
   check(new URL(staff.supabaseUrl).href==='http://127.0.0.1:56081/' &&
     [actorId,dealId,company,orderId,agreementId,quoteId,requestKey].every(uuid) && quantity===20)
-  const selection={actorId,dealId,company,orderId,agreementId,quoteId,requestKey,quantity,view,first}
+  // Only the signed deal and selected order are needed to review a carton.
+  // The fixture values below are independent expectations, never defaults.
+  const reviewed=await readCartonSelection(staff,dealId,orderId,readPackingCheck,readInboundQuality)
+  check(reviewed.state==='reviewed' &&
+    same(reviewed.selection,{actorId,dealId,company,orderId,agreementId,quoteId,quantity,view}))
+  const selection={...reviewed.selection,requestKey,first}
   const service=await preparePartialInbound(staff,selection,new AbortController().signal,
     (db,choice)=>prepareReviewedCarton(db,choice,readPackingCheck,readInboundQuality),readSubmittedInboundReceipt)
   check(service.state==='prepared')
