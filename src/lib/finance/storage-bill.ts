@@ -257,6 +257,23 @@ type ReceiptLine={id:string;shipment_id:string;item_id:string;quantity_unit:stri
   received_quantity:number;inbound_shipments:{id:string;client_id:string;deal_id:string;purchase_order_id:string
     status:string;received_at:string;received_by:string}}
 
+// The close and the physical receipt check must use the very same inbound
+// movements. A signed list alone cannot link an outbound or another item to a
+// receipt. The purchase review also checks each link against the warehouse.
+function receiptLinks({statement,receipts}:MonthlyEvidence){
+  const inbound=new Set(statement.movements.filter(m=>m.tx_type==='inbound').map(m=>m.id))
+  const links=new Map<string,MonthlyEvidence['receipts'][number]>()
+  const lines=new Set<string>()
+  for(const row of receipts){
+    check(id(row.shipmentId)&&!links.has(row.shipmentId)&&id(row.lineId)&&!lines.has(row.lineId)&&
+      id(row.movementId)&&inbound.delete(row.movementId),reason)
+    links.set(row.shipmentId,row)
+    lines.add(row.lineId)
+  }
+  check(!inbound.size,reason)
+  return links
+}
+
 // One dedicated item, no opening balance. The certified month covers only
 // warehouse movements, even when a separate part of the PO went directly
 // to the buyer. Never infer a past stock count from today's inventory.
@@ -284,7 +301,8 @@ async function monthlyReceipts(db:SupabaseClient,key:StorageKey,monthly:MonthlyE
     !direct.error && amount(direct.count) && !owner.error && owner.data?.id===report.itemId &&
     owner.data.client_id===key.clientId && owner.data.deal_id===key.dealId && owner.data.unit===key.unit,reason)
   const recorded=direct.count?receipts.rows.filter(r=>r.inbound_shipments.status==='received'):receipts.rows
-  check(recorded.length===monthly.receipts.length && (direct.count>0 || forward.count===recorded.length),reason)
+  const links=receiptLinks(monthly)
+  check(recorded.length===links.size && (direct.count>0 || forward.count===recorded.length),reason)
   const inbound=new Map<string,string>(),ids=new Set<string>()
   const stamp=(actor:string,t:string,n:number)=>JSON.stringify([actor,String(instantNs(t)),n])
   let received=0
@@ -294,8 +312,8 @@ async function monthlyReceipts(db:SupabaseClient,key:StorageKey,monthly:MonthlyE
       s.deal_id===key.dealId && s.purchase_order_id===key.orderId && s.status==='received' && uuid(s.received_by) &&
       r.item_id===report.itemId && r.quantity_unit===key.unit && amount(r.received_quantity,1) &&
       r.received_quantity===r.expected_quantity,reason)
-    const proof=monthly.receipts.find(l=>l.shipmentId===s.id && l.lineId===r.id)
-    check(proof && uuid(proof.movementId),reason)
+    const proof=links.get(s.id)
+    check(proof && proof.lineId===r.id && uuid(proof.movementId),reason)
     inbound.set(stamp(s.received_by,s.received_at,r.received_quantity),proof.movementId)
     ids.add(s.id)
     received+=r.received_quantity
@@ -456,6 +474,7 @@ export async function readStorageClosing(actor:StaffScope,
   }
   const first=await read(),{key,monthly,reports,approval,book}=first
   const head=matchReportHistory(key,monthly,reports)
+  receiptLinks(monthly)
   check(head.action!=='cancel' && approval.complete===true && approval.reportApprovalId===head.approvalId &&
     same(approval.monthly,monthly) && same(approval.terms,terms),reason)
   const journal=matchStorageJournal(key,approval,book)

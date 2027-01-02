@@ -1437,10 +1437,10 @@ test('O08/K08 | 同じ帳簿・期間の月報訂正と仕訳再訂正を再照�
       receipts:[{shipmentId:'in',lineId:'goods',movementId:'arrival'}]}}
   const amended:StorageReportApproval={...original,approvalId:'signed-2',action:'correct',
     approvedOn:'2027-01-08',replaces:original.approvalId,monthly:{...original.monthly,reportRevision:2}}
-  const current=(revised:boolean,binding=key)=>{
+  const current=(revised:boolean,binding=key,correction=amended)=>{
     const controller=new AbortController()
     const part=<T,>(record:T)=>async()=>({key:binding,record:structuredClone(record),invalidated:controller.signal})
-    const reports=revised?[amended,original]:[original],{approvalId,monthly}=reports[0]
+    const reports=revised?[correction,original]:[original],{approvalId,monthly}=reports[0]
     const versions=(revised?[old,mid,latest]:[old]).map(first.approval)
     const corrections=versions.slice(1).map((after,i)=>({evidenceId:'amend-'+i,status:'approved' as const,
       coverage:'whole' as const,before:versions[i],after}))
@@ -1488,6 +1488,16 @@ test('O08/K08 | 同じ帳簿・期間の月報訂正と仕訳再訂正を再照�
   const changes={current:async()=>second.close,storage:after.storage}
   assert.equal((await read({...changes,storage:before.storage})).statement,null)
   assert.equal((await read({...changes,current:published(second.close,trial)})).statement,null)
+  // The register, approval and amended report agree with each other, but
+  // their receipt must still identify the inbound in the published close.
+  const [arrival]=amended.monthly.receipts
+  for(const receipts of [[],[{...arrival,movementId:'shipment-1'}],[arrival,arrival]]){
+    const correction={...amended,monthly:{...amended.monthly,receipts}}
+    const mismatch=await read({...changes,storage:current(true,key,correction).storage})
+    assert.equal(mismatch.statement,null)
+    assert.deepEqual(mismatch.funding,unknown)
+    assert.equal(mismatch.receipts.state,'read')
+  }
   const updated=await read(changes)
   assert.deepEqual(updated.statement?.storage,{...initial.statement.storage,reportRevision:2,journalRevision:3})
   assert.deepEqual([initial.statement.profitJpy,updated.statement.profitJpy],[null,null])
