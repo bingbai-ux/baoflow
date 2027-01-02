@@ -368,7 +368,12 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
   // today's order against the actual assigned #17 reader and its decision.
   const {bindCupCatalog}=await import('../src/lib/product/catalog-adoption.ts')
   const catalog=records.catalog
-  const issueCatalog=live?bindOrderedStockCatalog(bindCupCatalog(staff,adoption.store).readForStock,
+  const adoptionLife=new AbortController()
+  const activeCatalog=live?{...adoption.store,async read(id){
+    const row=await adoption.store.read(id)
+    return row&&{...row,invalidated:adoptionLife.signal}
+  }}:null
+  const issueCatalog=live?bindOrderedStockCatalog(bindCupCatalog(staff,activeCatalog).readForStock,
     async requested=>{
       check(same(selection,requested),'only the assigned purchase can issue the adoption')
       resolved++
@@ -581,6 +586,11 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
     check(trial.consulted===before,'same inventory ID after repacking cannot read the former declaration')
     check((await compare.compare(null)).state==='held'&&compare.visible()===null,'changed adoption also stops the independent selling comparison')
     compare.close()
+    repacked=false
+    check(!ownItem.invalidated.aborted&&!selected.invalidated.aborted,'both originals still current before withdrawal')
+    adoptionLife.abort()
+    check(ownItem.invalidated.aborted&&!selected.invalidated.aborted&&!await resolve(scope,itemId)&&trial.consulted===before,
+      'adoption withdrawal stops the original stock reader before any usage lookup, independently of the warehouse')
     console.log('PASS HQ stock comparison / assigned product and carton, concurrent changes denied. 10 daily to 300 monthly to 20 daily. 600 then 1200 over two months. Five cartons on the quote. Withdrawal leaves the estimate without usage. No purchase right.')
     console.log('PASS HQ buyer usage / assigned PO selected from signed stock, separate staff and company held. Lost reply, revised, withdrawn. Item still readable without price, changed pack held before lookup.')
   }
