@@ -643,6 +643,17 @@ test('1箱の準備 | 同じ発注の選択、承認版、梱包と初便の実�
   const subsequent=await select()
   assert.ok(subsequent.state==='reviewed')
   assert.deepEqual(subsequent.selection,{...initial.selection,view:await view()})
+  // The same posted item and quantity do not identify the salesperson's
+  // original split booking. Keep the private receipt out of the selection.
+  for(const changed of [{shipment_no:'TEST-51'},{created_by:uuid(88)},
+    {source_request_key:null},{source_input_digest:null}]){
+    assert.deepEqual(await select(20,20,(table,_n,rows)=>{
+      if(table==='inbound_shipments')rows[0]={...posted,...changed}
+    }),held)
+  }
+  assert.deepEqual(await select(20,20,(table,n,rows)=>{
+    if(table==='inbound_shipments' && n===3)rows[0]={...posted,source_request_key:uuid(97)}
+  }),held)
   const next={...subsequent.selection,requestKey:second.input.request_key,first:original}
   assert.deepEqual(await run(next),{state:'prepared',input:second.input})
   for(const change of [{first:null},{view:start.view},{requestKey:start.requestKey},

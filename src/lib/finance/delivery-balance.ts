@@ -657,22 +657,27 @@ function submittedBooking(input:SubmittedBooking,dealId:string,orderId:string){
 
 // Retrieve the two originals in one bounded read. Never reuse the first
 // booking number as evidence that its item actually entered inventory.
-async function partialSource(db:SupabaseClient,actor:string,deal:string,order:string,asOf:string,
-  input:ReturnType<typeof submittedBooking>){
-  const p=input.partial
-  check(p,reason)
+async function partialRows(db:SupabaseClient,actor:string,deal:string,order:string,asOf:string,client:string){
   const {data,error,count}=await db.from('inbound_shipments').select(
-    'id,shipment_no,source_request_key,source_input_digest,status,received_by,received_at,updated_at,inbound_shipment_items(id,shipment_id,item_id,item_name,quantity_unit,expected_quantity,expected_cartons,received_quantity,received_cartons)',
-    {count:'exact'}).eq('purchase_order_id',order).eq('deal_id',deal).eq('client_id',input.client)
+    'id,shipment_no,source_request_key,source_input_digest,created_by,status,received_by,received_at,updated_at,inbound_shipment_items(id,shipment_id,item_id,item_name,quantity_unit,expected_quantity,expected_cartons,received_quantity,received_cartons)',
+    {count:'exact'}).eq('purchase_order_id',order).eq('deal_id',deal).eq('client_id',client)
     .eq('created_by',actor).order('id').limit(2)
   check(!error && data && count===data.length && count>=1 && count<=2,reason)
-  const rows=data.map(row=>{
-    check(id(row.id) && stockId.test(row.id) && row.shipment_no===partialPrefix+row.id.replaceAll('-','').slice(0,12).toUpperCase() &&
+  return data.map(row=>{
+    check(row.created_by===actor && id(row.id) && stockId.test(row.id) &&
+      row.shipment_no===partialPrefix+row.id.replaceAll('-','').slice(0,12).toUpperCase() &&
       id(row.source_request_key) && stockId.test(row.source_request_key) && id(row.source_input_digest) &&
       /^\\x[0-9a-f]{64}$/.test(row.source_input_digest) && id(row.updated_at) && instantNs(row.updated_at)<=instantNs(asOf) &&
       Array.isArray(row.inbound_shipment_items) && row.inbound_shipment_items.length===1,reason)
     return {...row,line:row.inbound_shipment_items[0]}
   })
+}
+
+async function partialSource(db:SupabaseClient,actor:string,deal:string,order:string,asOf:string,
+  input:ReturnType<typeof submittedBooking>){
+  const p=input.partial
+  check(p,reason)
+  const rows=await partialRows(db,actor,deal,order,asOf,input.client)
   const matches=rows.filter(r=>r.source_request_key===input.key)
   const [target]=matches
   check(matches.length===1 && target.source_input_digest===input.digest &&
@@ -780,6 +785,21 @@ async function cartonStock(db:SupabaseClient,order:string,booked:number,quantity
   return plan
 }
 
+// Tie the posted carton to the assigned creator's booking through the final
+// order read. Keep the source key and stamp private, outside the review view.
+async function verifyPostedCarton(plan:PurchaseRegister['plans'][number],name:string,
+  read:()=>Promise<Awaited<ReturnType<typeof partialRows>>[number]>){
+  const target=await read(),[posted]=plan.inbound_shipment_items
+  check(target.id===plan.id && target.status===plan.status && target.updated_at===plan.updated_at &&
+    target.received_by===plan.received_by && target.received_at===plan.received_at &&
+    target.line.id===posted.id && target.line.shipment_id===plan.id && target.line.item_id===posted.item_id &&
+    target.line.item_name===name && target.line.quantity_unit===posted.quantity_unit &&
+    target.line.expected_quantity===posted.expected_quantity && target.line.expected_cartons===1 &&
+    target.line.received_quantity===posted.received_quantity && target.line.received_cartons===1,reason)
+  const before=stableSnapshot(target)
+  return async()=>check(stableSnapshot(await read())===before,reason)
+}
+
 // The stock check alone cannot prove the original versioned request.
 async function checkCartonOrigin(db:SupabaseClient,input:CartonInput,first:CartonChoice['first'],
   actor:string,observedAt:string,receipts:PurchaseRegister['plans']){
@@ -794,13 +814,8 @@ async function checkCartonOrigin(db:SupabaseClient,input:CartonInput,first:Carto
     original.partial?.booked===0 && cartonId(original.key) && original.key!==input.request_key && original.client===input.client_id &&
     original.partial.agreement_id===partial.agreement_id && original.partial.price_revision===partial.price_revision &&
     original.partial.direct===partial.direct && original.quantity===line.expected_quantity && original.name===line.item_name,reason)
-  const read=()=>partialSource(db,actor,deal,order,observedAt,original)
-  const before=await read(),{target}=before
-  check(target.id===plan.id && target.status===plan.status && target.updated_at===plan.updated_at &&
-    target.received_by===plan.received_by && target.received_at===plan.received_at &&
-    target.line.id===first.lineId && target.line.item_id===line.item_id &&
-    target.line.received_quantity===original.quantity && target.line.received_cartons===1,reason)
-  return async()=>check(stableSnapshot(before)===stableSnapshot(await read()),reason)
+  return verifyPostedCarton(plan,original.name,async()=>
+    (await partialSource(db,actor,deal,order,observedAt,original)).target)
 }
 
 function inboundAllocation(db:SupabaseClient,dealId:string,orderId:string,readQuality?:QualityReader,
@@ -880,7 +895,16 @@ function inboundAllocation(db:SupabaseClient,dealId:string,orderId:string,readQu
             line.planned>0 && current.preparation && isInventoryInteger(quantity,1) &&
             quantity<=current.quality.available && quantity<=current.unallocated,reason)
           const before=stableSnapshot(packing)
-          await cartonStock(db,orderId,booked,quantity,destination.item_id,receipts)
+          const plan=await cartonStock(db,orderId,booked,quantity,destination.item_id,receipts)
+          if(plan){
+            const asOf=period.observedAt
+            check(asOf,reason)
+            confirmOrigin=await verifyPostedCarton(plan,current.preparation.line.item_name,async()=>{
+              const rows=await partialRows(db,link.actor,dealId,orderId,asOf,ref.clientId)
+              check(rows.length===1,reason)
+              return rows[0]
+            })
+          }
           check(stableSnapshot(await selection.readPackingCheck(db,packingKey))===before,reason)
           candidate={actorId:link.actor,company:ref.clientId,agreementId:ref.agreementId,quoteId:quote.id,quantity}
         }else if(choice && draft){
