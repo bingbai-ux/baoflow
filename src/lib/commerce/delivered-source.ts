@@ -300,9 +300,13 @@ async function delivered(db:Database,actor:string,sourceId:string,visible?:Visib
   // label is not a quantity source. Recheck the typed plans on the same login.
   const orderId=linkedOrder(jobs[0])
   requireFact(uuid(orderId))
-  const [bill,order]=await Promise.all([
-    documents(db,company,sourceId,invoiceId,edition),inspected(db,sourceId,orderId),
+  const [checked,order]=await Promise.all([
+    documents(db,company,sourceId,invoiceId,edition,{inspection:'settled'}),inspected(db,sourceId,orderId),
   ])
+  // Recheck the number pair and deadline on each read. Keep the original
+  // four fields for the edition bound to previously issued receipts.
+  const {quoteId,line,originals}=checked
+  const bill={quoteId,invoiceId,line,originals}
   const {quantity,unit}=bill.line
   requireFact(order.unit===unit && order.quantity===quantity && order.plans.length===jobs.length &&
     stableStamp([customerShipments([sourceId],[order]).get(sourceId)])===stableStamp([jobs]))
@@ -310,7 +314,7 @@ async function delivered(db:Database,actor:string,sourceId:string,visible?:Visib
     owner:{role:'client' as const,actorId:actor,clientId:company},
     workspace:{actorId:actor,companyId:company,deals:[deal],dates:{error:null,rows:{[sourceId]:ws.dates.rows[sourceId]}}},
     orderId,line:bill.line,edition:stableStamp([orderId,bill]),receivedCount:order.plans.length,
-    stamp:stableStamp([actor,company,sourceId,orderId,jobs,ws.dates.rows[sourceId],bill,order.plans]),
+    stamp:stableStamp([actor,company,sourceId,orderId,jobs,ws.dates.rows[sourceId],checked,order.plans]),
   }
 }
 

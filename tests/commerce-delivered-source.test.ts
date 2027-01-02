@@ -3,7 +3,7 @@ import test, { type TestContext } from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
 import { createClient } from '@supabase/supabase-js'
 import { emptyBasket, finishHeldReview, heldReview, portalCart, readBasket, repeatSelection, saveBasket } from '../src/lib/commerce/cart-store'
-import { confirmCheckout, putLine, reviewCart, selectionKey, selectLine } from '../src/lib/commerce/checkout'
+import { confirmCheckout, putLine, reviewCart, selectionKey, selectLine, stableStamp } from '../src/lib/commerce/checkout'
 import { bindIssuedCustomerReorder, readCustomerReorderReceipt,
   type CustomerReorderAdapter, type CustomerReorderTransact } from '../src/lib/commerce/customer-reorder'
 import { beginDelivery, currentInvoice, readCustomerDocumentHistory, readCustomerDocumentTotals,
@@ -439,6 +439,53 @@ test('本人が全3便を検収。承認済みの1明細の前回金額だけを
   for(const name of ['user',account,documents,packets,queue])assert.equal(calls.filter(k=>k===name).length,2,name)
   assert.equal(calls.length,10)
   assert.deepEqual(x,before)
+})
+
+test('完済1明細 | #9の見積・請求の対と共通期限を確認。保存済み控えの版は変えない',async()=>{
+  const x=example()
+  numberPair(x,'TEST-I2')
+  for(const p of x.packets)Object.assign(p.snapshot,{due_date:'2027-02-10'})
+  const session=local(x)
+  assert.deepEqual(await session.read(),expected)
+  const {line,edition}=await beginDelivery(session.db,deal)
+  assert.equal(edition,stableStamp([order,{quoteId:quote,invoiceId:invoice,line,originals:[id(16),id(15)]}]))
+
+  // Earlier receipts can have no deadline on either document.
+  const d=await lostSession()
+  assert.equal((await beginDelivery(d.state.connected.db,deal)).edition,edition)
+  const receipt={state:'review',requestId:d.pending.requestId,dealId:d.target,fingerprint:d.pending.fingerprint}
+  assert.deepEqual(await d.receipt(),receipt)
+  assert.deepEqual(await d.open().recover(d.pending),receipt)
+})
+
+test('完済1明細 | 番号・期限の片側の不一致や欠落があれば前回金額を保留',async()=>{
+  const edits:Change[]=[
+    x=>x.documents[0].number='TEST-I2',x=>x.packets[1].snapshot.number='TEST-I2-Q',
+    x=>numberPair(x,'TEST-I2','TEST-I1-Q'),x=>numberPair(x,''),
+    x=>Reflect.deleteProperty(x.packets[0].snapshot,'number'),
+    x=>Object.assign(x.packets[1].snapshot,{due_date:'2027-02-10'}),
+    x=>x.packets.forEach((p,i)=>Object.assign(p.snapshot,{due_date:i?'2027-02-10':'2027-02-11'})),
+  ]
+  for(const edit of edits){
+    const x=example()
+    edit(x)
+    assert.deepEqual(await local(x).read(),{state:'held'},String(edit))
+  }
+})
+
+test('完済1明細 | 金額は同じでも再読中に正しい対のまま番号・期限が変われば保留',async()=>{
+  const deadline=(x:Input,day:string)=>x.packets.forEach(p=>Object.assign(p.snapshot,{due_date:day}))
+  const edits:Change[]=[
+    x=>numberPair(x,'TEST-I2'),x=>deadline(x,'2027-02-11'),
+    x=>{numberPair(x,'TEST-I2');deadline(x,'2027-02-11')},
+  ]
+  for(const edit of edits){
+    const x=example()
+    deadline(x,'2027-02-10')
+    const {db}=local(x,(s,name,n)=>{if(name===account&&n===2)edit(s)})
+    assert.deepEqual(await bindPortalReorder(db,deal,actor,null,company).history(),{state:'held'},String(edit))
+    assert.deepEqual(await local(x).read(),expected)
+  }
 })
 
 test('購入履歴の分納 | 本人の表示中の発注だけで60個を再照合。全量・金額・受付と区別',async()=>{
