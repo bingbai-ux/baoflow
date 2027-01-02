@@ -110,7 +110,7 @@ const example=media+'\n'+original+'\n'+`
     await expect(facts).toContainText('受注経路の登録')
     await facts.screenshot({path:${JSON.stringify(join(root,'account.png'))}})
     console.log('PASS HQ sales / signed-in salesperson opened the linked case and the next account check.')
-    const taskId=uuid(),handoffTitle='合成 紙カップの規格を確認'
+    const taskId=uuid(),handoffTitle=${operationsScreen?"'合成 紙カップの納期を確認'":"'合成 紙カップの規格を確認'"}
     const handover=(id:string,input:object)=>ok(staff.rpc('phase1_handoff_apply',
       {...deal,p_request_id:id,p_input:input}))
     await handover(taskId,{kind:'add',subject:'deal',subjectId:dealId,dependsOn:null,
@@ -133,13 +133,15 @@ const example=media+'\n'+original+'\n'+`
     try{
       process.chdir(${JSON.stringify(root)})
       const {verifyOperationsScreen}=await import('../hq-operations-screen.mjs')
-      await verifyOperationsScreen({page,staff,dealId,taskId,reopen,facts})
+      await verifyOperationsScreen({page,staff,dealId,taskId,leadId,handoffTitle,reopen,facts,folder:process.cwd()})
     }finally{process.chdir(before)}`:''}
-    await openTask.click()
-    const work=page.locator('#handoff-'+dealId).getByRole('region',{name:'並行して進める作業'})
-    await expect(work).toBeVisible()
-    await expect(work.getByRole('listitem').filter({hasText:handoffTitle})).toBeVisible()
-    await handover(uuid(),{kind:'complete',taskId,evidence:'合成 規格を照合済み'})
+    if(!${operationsScreen}){
+      await openTask.click()
+      const work=page.locator('#handoff-'+dealId).getByRole('region',{name:'並行して進める作業'})
+      await expect(work).toBeVisible()
+      await expect(work.getByRole('listitem').filter({hasText:handoffTitle})).toBeVisible()
+      await handover(uuid(),{kind:'complete',taskId,evidence:'合成 規格を照合済み'})
+    }
     await reopen()
     await expect(follow).toHaveCount(0)
     await intake.click()
@@ -673,7 +675,7 @@ function supplyExample(){
 }
 
 const content=film?filmExample():supply?supplyExample():accounts?original.slice(0,original.indexOf("test('合成紙カップ2規格"))+adminCase():
-  operationsScreen?example.replace('合成紙カップ2規格の個別校正と両便検収','既存案件で引取前の担当作業と停止を照合'):
+  operationsScreen?example.replace('合成紙カップ2規格の個別校正と両便検収','既存案件で専任審査の保留・納期確認・担当交代を照合'):
   referral?example.replace('合成紙カップ2規格の個別校正と両便検収','紹介条件の登録と取消を案件から商談履歴まで確認'):
   business?example+'\n'+adminCase():example
 const generated=[[file,content]]

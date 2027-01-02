@@ -21,7 +21,7 @@ export function operationExercise(actorId,dealId){
     // Only absence of a fixture selects the ordinary #9 page. Invalid,
     // missing-scope and unreadable records never switch back to sales.
     if(initial===undefined)return 'ordinary'
-    const {assignment:a,stopped}=JSON.parse(initial.body)
+    const {assignment:a,stopped,review}=JSON.parse(initial.body)
     if(typeof stopped!=='boolean'||a.state!=='pending'||a.revision!=='isolated-operation-1'||
        ![actorId,dealId,a.clientId,a.requestId,a.taskId].every(uuid)||a.dealId!==dealId||
        a.ownerId!==actorId||a.salesId!==actorId||a.threadId!==a.taskId||a.requestId===a.taskId||
@@ -35,6 +35,17 @@ export function operationExercise(actorId,dealId){
       }catch{ /* Any missing, replaced or unreadable source retires this grant. */ }
       revoked.abort()
       return false
+    }
+    if(review!==undefined){
+      if(stopped||!uuid(review.leadId)||!uuid(review.reviewer)||review.reviewer===actorId||
+        !Number.isSafeInteger(review.revision)||!Number.isSafeInteger(review.leadVersion)||
+        !['independent','same-draft'].includes(review.dependency))return null
+      return {actorId,dealId,async pendingReview(actor,deal){
+        if(actor!==actorId||deal!==dealId||!active())return null
+        return {actorId,dealId,clientId:a.clientId,requestId:a.requestId,leadId:review.leadId,
+          leadVersion:review.leadVersion,revision:review.revision,state:'held',taskId:a.taskId,
+          selectedBy:actorId,dependency:review.dependency,invalidated:revoked.signal}
+      }}
     }
     return {actorId,dealId,get stopped(){return !active()},
       async current(actor,deal){
