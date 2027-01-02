@@ -164,11 +164,21 @@ test('発注ごとの納品照合 | 直送検収60、倉庫40の確保・出庫�
     assert.deepEqual(view.deliveryReview,{direct:expected.direct,stock:expected.stock,unverified:expected.unverified})
     assert.doesNotMatch(JSON.stringify(view),/00000000-|actorId|shipmentId|itemId|SR-|outboundRequests/)
     assert.ok(requests.every(q=>!q.fields.includes('request_no')))
+    const detail=local(indexed,undefined,actor)
+    const lookup=await readCurrentOrderSupply(detail.db,ref.dealId,uuid(4),'outbound-requests')
+    assert.ok(lookup.state==='read' && 'outboundRequests' in lookup)
+    assert.deepEqual(lookup,{...view,orderId:uuid(4),outboundRequests:expected.outboundRequests})
+    assert.equal(lookup.outboundRequests.length,expected.outboundRequests.length)
+    assert.equal(detail.requests.filter(q=>q.fields.includes('request_no')).length,2)
+    assert.ok(detail.requests.every(q=>q.method==='GET' && !/destination|note|email/.test(q.fields)))
     for(const table of ['factory_purchase_orders','fulfillment_inspections','inbound_shipments',
-      'inbound_shipment_items','inventory_transactions','shipment_request_items'])
+      'inbound_shipment_items','inventory_transactions','shipment_request_items']){
       assert.equal(requests.filter(q=>q.table===table).length,2,table)
+      assert.equal(detail.requests.filter(q=>q.table===table).length,2,table)
+    }
     const html=renderToStaticMarkup(await PurchaseStock({db,dealId:ref.dealId,orderId:uuid(4),open:true}))
     assert.match(html,/直送検収 60個／60個　入庫 40個　倉庫出庫 /)
+    assert.doesNotMatch(html,/SR-|outboundRequests/)
     if(expected.stock.outbound===0)assert.match(html,/倉庫出庫 0個<\/p>/)
     else assert.match(html,/倉庫出庫 10個（顧客の検収は未確認）/)
   }
@@ -237,6 +247,7 @@ test('出庫の手動照合 | 担当品目の依頼番号だけを明細から�
   extra.request.status='cancelled'
   lines.push(extra,{...lines[1],id:uuid(87),item_id:uuid(88),quantity:7})
   const run=(hook?:Hook)=>readPurchaseDeliveryReview(local(indexed,hook,actor).db,ref.dealId,uuid(4))
+  const lookup=(hook?:Hook)=>readCurrentOrderSupply(local(indexed,hook,actor).db,ref.dealId,uuid(4),'outbound-requests')
   const posted=lines[1],requestNo=posted.request.request_no
   const {db,requests}=local(indexed,undefined,actor)
   const result=await readPurchaseDeliveryReview(db,ref.dealId,uuid(4))
@@ -247,15 +258,30 @@ test('出庫の手動照合 | 担当品目の依頼番号だけを明細から�
   assert.equal(requests.filter(q=>q.fields.includes('request_no')).length,2)
   assert.ok(requests.every(q=>q.method==='GET'&&!/destination|note|email/.test(q.fields)))
   const held={state:'held'}
+  const customer=local({...indexed,profiles:[{id:actor,role:'client'}]},undefined,actor)
+  assert.deepEqual(await readCurrentOrderSupply(customer.db,ref.dealId,uuid(4),'outbound-requests'),held)
+  assert.ok(customer.requests.every(q=>!q.fields.includes('request_no')))
+  assert.deepEqual(await lookup((table,n,rows)=>{
+    if(table==='shipment_request_items' && n===2)rows[1]={...posted,request:{...posted.request,request_no:'SR-'+uuid(301).replaceAll('-','')}}
+  }),held)
+  assert.deepEqual(await lookup((table,n,rows)=>{
+    if(table==='shipment_request_items' && n===1)rows[1]={...posted,request:{...posted.request,client_id:uuid(89)}}
+  }),held)
+  assert.deepEqual(await lookup((table,n)=>{
+    if(table==='shipment_request_items' && n===2)data.deals[0].sales_user_id=uuid(91)
+  }),held)
+  data.deals[0].sales_user_id=actor
   assert.deepEqual(await run((table,n)=>{
     if(table==='shipment_request_items' && n===2)posted.request.request_no='SR-'+uuid(301).replaceAll('-','')
   }),held)
   for(const value of ['',uuid(90),extra.request.request_no]){
     posted.request.request_no=value
     assert.deepEqual(await run(),held)
+    assert.deepEqual(await lookup(),held)
   }
   lines.splice(1,1)
   assert.deepEqual(await run(),held)
+  assert.deepEqual(await lookup(),held)
 })
 
 test('通常の在庫照会 | 入庫中は予定だけを残し、未割当や入庫不足を検収数にしない',async t=>{
@@ -264,6 +290,7 @@ test('通常の在庫照会 | 入庫中は予定だけを残し、未割当や�
   const run=()=>readCurrentOrderSupply(local(data,undefined,actor).db,ref.dealId,uuid(4))
   const partial=await run()
   assert.ok(partial.state==='read' && !partial.deliveryReview)
+  assert.deepEqual(await readCurrentOrderSupply(local(data,undefined,actor).db,ref.dealId,uuid(4),'outbound-requests'),{state:'held'})
   assert.equal(partial.stock.received,30)
   const html=renderToStaticMarkup(await PurchaseStock({db:local(data,undefined,actor).db,
     dealId:ref.dealId,orderId:uuid(4),open:true}))

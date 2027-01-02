@@ -263,12 +263,14 @@ export function readOrderSupplyByPurchase(db:SupabaseClient,dealId:string,orderI
 const previousDay=(today:string)=>new Date(Date.parse(today)-86400000).toISOString().slice(0,10)
 
 // Staff open this at any time of day. Never advance the closing date
-// just to include a posted receipt. Pin the live reading on the server.
-export function readCurrentOrderSupply(db:SupabaseClient,dealId:string,orderId:string,reader?:SupplyReader){
+// just to include a posted receipt. The optional manual lookup is exclusive
+// of any replenishment reader. Normal reads never select request numbers.
+export function readCurrentOrderSupply(db:SupabaseClient,dealId:string,orderId:string,source?:SupplyReader|'outbound-requests'){
   const observedAt=new Date().toISOString()
   const today=todayInJapan()
+  const reader=source==='outbound-requests'?undefined:source
   const from=reader?.source==='record'?reader.from:previousDay(today)
-  return byPurchase(db,dealId,orderId,today,from,true,reader,observedAt)
+  return byPurchase(db,dealId,orderId,today,from,true,reader,observedAt,source==='outbound-requests')
 }
 
 // Only the current sales assignee may combine the register with explicitly
@@ -289,8 +291,9 @@ async function salesAgreement(db:SupabaseClient,dealId:string){
 }
 
 async function byPurchase(db:SupabaseClient,dealId:string,orderId:string,
-  today:string,dispatchFrom:string|undefined,arrivals:boolean,reader?:SupplyReader,observedAt?:string){
+  today:string,dispatchFrom:string|undefined,arrivals:boolean,reader?:SupplyReader,observedAt?:string,requestNumbers=false){
   try{
+    if(requestNumbers)check(typeof window==='undefined' && observedAt && arrivals && !reader,reason)
     check(id(orderId) && stockId.test(orderId) && isoDay(today),reason)
     if(arrivals)check(id(dispatchFrom) && isoDay(dispatchFrom) && dispatchFrom<today,reason)
     // Record-backed readers are always live. Apply the same Tokyo cutoff
@@ -300,7 +303,7 @@ async function byPurchase(db:SupabaseClient,dealId:string,orderId:string,
       check(today===todayInJapan() && reader.from===dispatchFrom,reason)
     }
     const {ref,actor,revision}=await salesAgreement(db,dealId)
-    return await orderStock(db,ref,today,{actor,orderId,revision,arrivals,reader,observedAt},dispatchFrom)
+    return await orderStock(db,ref,today,{actor,orderId,revision,arrivals,reader,observedAt,requestNumbers},dispatchFrom)
   }catch{return {state:'held'} as const}
 }
 
@@ -483,7 +486,7 @@ async function prepareLine(db:SupabaseClient,ref:OrderRef,row:StockLine,period:P
 }
 
 type StockChoice={selected:Parameters<typeof readAllocatedStock>[1]} |
-  {actor:string;orderId:string;revision:string;arrivals:boolean;reader?:SupplyReader;observedAt?:string}
+  {actor:string;orderId:string;revision:string;arrivals:boolean;reader?:SupplyReader;observedAt?:string;requestNumbers:boolean}
 function orderStock(db:SupabaseClient,reference:OrderRef,today:string,choice:StockChoice,dispatchFrom?:string){
   const item='selected' in choice?{...choice.selected}:null
   return checkDelivery(db,reference,today,async(view,{first,scope,ref,recheck})=>{
@@ -504,9 +507,15 @@ function orderStock(db:SupabaseClient,reference:OrderRef,today:string,choice:Sto
     const index=scope.lines.findIndex(l=>l.quote_id===selected.source_quote_id)
     const row=stockLine(view,first,scope,index)
     const plans=choice.observedAt && (!choice.reader || choice.reader.source==='record')?first.plans:undefined
-    const {finish,prepared,delivery}=await prepareLine(db,ref,row,period,choice.reader,plans)
+    const {finish,prepared,delivery,outboundRequests}=await prepareLine(db,ref,row,
+      period && {...period,requestNumbers:choice.requestNumbers},choice.reader,plans)
     await recheck()
-    return stockView(row,await finish(),prepared,delivery)
+    const result=stockView(row,await finish(),prepared,delivery)
+    if(!choice.requestNumbers)return result
+    // The request list belongs to this purchase's verified item, not to a
+    // specific customer inspection. No partial list for unmatched movements.
+    check(outboundRequests && result.deliveryReview?.stock.unmatchedOutbound===0,reason)
+    return {...result,orderId:choice.orderId,outboundRequests} as const
   },dispatchFrom!==undefined)
 }
 
