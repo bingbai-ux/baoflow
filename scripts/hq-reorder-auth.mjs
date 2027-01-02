@@ -16,7 +16,7 @@ const cupStudio=process.argv.length===3 && process.argv[2]==='--print-studio'
 const printing=cupStudio||factoryScreen||process.argv.length===3 && process.argv[2]==='--print-purchase'
 const approved=printing||purchaseRecovery||process.argv.length===3 && process.argv[2]==='--purchase'
 const screens=[
-  ['src/components/portal/client-portal.tsx',approved?'094cd45d5bf0b79e8d87a5fab59bdbc15c361cde':'4e9228989c1db40e5e2ebbd5847903adbc5fda63'],
+  ['src/components/portal/client-portal.tsx','c4ecdc222bfff38d4997c6fbb79d293a2a29f12f'],
   ['src/lib/growth/case-publications.ts','e3ec61ce240510c4b99d282a51b6e00a1ee2dd85'],
   ['src/app/(main)/deals/[id]/page.tsx','9c333078a2421d47bdce1497f933b69063867a38'],
   ['src/app/(main)/deals/[id]/production/page.tsx',factoryScreen?'538f84a1f49e1121b366cc1bc79786fe09c6d11e':'38672732de30e48d1db9ebdbed85a3189eb60a93'],
@@ -24,10 +24,11 @@ const screens=[
 ]
 const business=approved||process.argv.length===3 && process.argv[2]==='--business'
 if(approved)screens.push(
-  ['src/lib/commerce/portal-originals.ts','0ed2a8c6694cc70c720568154d6fec25c2534a92'],
-  ['src/lib/commerce/portal-purchase.ts','5f233aabe1219c506666b461b33024c5bf98c8b7'])
+  ['src/lib/commerce/portal-originals.ts','0ed2a8c6694cc70c720568154d6fec25c2534a92'])
+screens.push(['src/lib/commerce/portal-purchase.ts',approved?'9ea7efbb897a107c744ebc04d08f7c2ccbfd8c32':'9fbf70ae0f1665ef8ca43686e8531df0034ef5aa'])
+screens.push(['src/lib/product/print-studio.ts',cupStudio?'d333328200c108018008b5ab95f317c425651c76':'04d245e649853d6ef2e032afbc7b9e2ad140373c'])
 screens.push(['src/app/external/packaging-file/route.ts',printing?'223ada400875eddb273cf6a1f8130b47de5f11cb':'4c45de19130207baf66bbce3add623f25f19c0f5'])
-if(cupStudio)screens.push(['src/app/portal/shipments/[id]/page.tsx','567adc5ea7da9f3796f459c1e9828f92a3009cec'])
+screens.push(['src/app/portal/shipments/[id]/page.tsx','b055017ea60fbcd80d77054a178b6a73066a9f51'])
 const original=process.argv.length===3 && process.argv[2]==='--original-packing'
 const portal=original?'a59593781ace199103e81bb82f8c62c70d2517be':'0e8d89b4774d8d8a2e3b01987e05e5119709bd78'
 if((!original && !business && process.argv.length!==2) || process.env.BAO_TEST_STACK!=='isolated' ||

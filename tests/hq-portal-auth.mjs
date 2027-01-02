@@ -461,11 +461,11 @@ async function verifyPortalRecord(ctx,buyer,session,first,after){
       if(rollBack)await sql.query('update exercise_inspection set active=false where id=$1',[id])
     },
   })
-  const open=(db,actor=buyer.actorId)=>bindPortalReorder(db,dealId,actor,adapter)
+  const open=(db,actor=buyer.actorId)=>bindPortalReorder(db,dealId,actor,adapter,buyer.clientId)
   const history=await open(session).history()
   verify(history.state==='read' && history.quantity===100 && history.previousTotalJpy===2787 && !history.canReorder,
     'single order history and prior price')
-  verify((await bindPortalReorder(session,dealId,buyer.actorId).prepare()).state==='held',
+  verify((await bindPortalReorder(session,dealId,buyer.actorId,null,buyer.clientId).prepare()).state==='held',
     'unconfigured normal page remains read only')
   const checked=await open(session).prepare()
   verify(checked.state==='ready' && checked.quantity===100 && checked.totalJpy===2787,'fresh price and signed line')

@@ -15,7 +15,7 @@ const usage=process.argv.length===3 && process.argv[2]==='--usage'
 const trial=process.argv.length===3 && process.argv[2]==='--trial'
 const business=usage||trial||process.argv.length===3 && process.argv[2]==='--business'
 const screens=[
-  ['src/components/portal/client-portal.tsx',usage?'381e439fc67eb5dcf1e34218f9f53a6df6475ab1':'4e9228989c1db40e5e2ebbd5847903adbc5fda63'],
+  ['src/components/portal/client-portal.tsx',usage?'07bd834137144baa0bcaf9a04f33b3aa9f5f2e15':'c4ecdc222bfff38d4997c6fbb79d293a2a29f12f'],
   ['src/lib/commerce/stock-action.ts',usage?'4f17dd445c2518b90f2f9323885c676f51bb2c54':
     trial?'78c9184736a08f84be8f04614f67ee1461c71918':'22fc7376f1dfa4ca92fb6b01528274e0bc1a626c'],
   ['src/lib/growth/case-publications.ts','e3ec61ce240510c4b99d282a51b6e00a1ee2dd85'],

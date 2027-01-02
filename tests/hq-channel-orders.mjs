@@ -13,6 +13,7 @@ import {sales} from './fixtures/standard-cup.ts'
 import {campaignCosts,conditions,director,id,referralRecord,reviewer} from './fixtures/growth.ts'
 import {publishedExample} from './hq-cost-review.mjs'
 import {readCampaignPosting} from '../src/lib/growth/case-outcome.ts'
+import {createCaseInbox} from '../src/lib/growth/case-inbox.ts'
 import {bindCampaignEdition} from '../src/lib/growth/campaign-case.ts'
 import {connectOutcomeRecords} from '../src/lib/growth/outcome-records.ts'
 import {projectOutcome} from '../src/lib/growth/outcome.ts'
@@ -391,6 +392,8 @@ async function exercise(withContract){
     assert.ok(bound?.current())
     const reader=bound.source
     const desk=createSalesPartnerHistory(reader,login)
+    const inbox=createCaseInbox({ownerDb:reader.ownerDb,partnerEvidence:evidence},login)
+    const referralCheck=()=>inbox.referralReview(repeat)
     // An approved order alone does not say how this customer ordered.
     f.control.assigned=false
     const pending=await desk(repeat)
@@ -412,9 +415,14 @@ async function exercise(withContract){
     assert.equal(after.orders[1].partialReturn,true)
     assert.equal(after.orders[2].product,'different')
     assert.deepEqual(await desk(repeat),after)
+    assert.equal((await referralCheck()).status,'hold','the original referral without independent review is provisional')
     const pastEdition=await reviewReturn(f,reader,service,project,Number(instant),partner)
     assert.ok(audits.filter(role=>role==='admin').length>=2,'manager reloads the independent buyer evidence')
     if(partner){
+      const review=await referralCheck()
+      assert.deepEqual([review.status,review.channel,review.partialReturn,review.canPay,review.shares],
+        ['observed','self',true,false,[{service:'referral',stage:'confirmed'}]])
+      assert.doesNotMatch(JSON.stringify(review),/partnerId|receiptId|contractId|amountJpy|costJpy|accessUntilMs|displayForMs/)
       const reviewed=await desk(repeat)
       assert.deepEqual([reviewed.canPay,reviewed.bookedJpy,reviewed.selfJpy,reviewed.orders[1].shares],
         [false,4966,2433,[{service:'referral',stage:'confirmed'}]])
@@ -428,7 +436,9 @@ async function exercise(withContract){
     await pastEdition()
     if(partner){
       assert.equal((await desk(repeat)).status,'hold','the previous contract claim cannot authorize a new sales edition')
+      assert.equal((await referralCheck()).status,'hold','the sales inbox cannot use the superseded edition')
       partner.withdraw()
+      assert.equal((await referralCheck()).status,'hold','withdrawal is not permission to distribute')
       const missing=await desk(repeat)
       assert.deepEqual([missing.bookedJpy,missing.selfJpy,missing.orders[1].reward,missing.canPay],
         [4966,2433,'unknown',false])

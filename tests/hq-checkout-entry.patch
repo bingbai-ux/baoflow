@@ -12,7 +12,7 @@ diff --git a/src/components/portal/client-portal.tsx b/src/components/portal/cli
 +    if(!delivered.has(id))return null
 +    const code=delivered.get(id)
 +    return <PurchaseHistory key={actorId+companyId+id} actor={actorId} dealId={id}
-+      repeat={code?{code,companyId}:undefined}/>
++      companyId={companyId} code={code??undefined}/>
 +  })
    const offers=deals.filter(d=>dates.rows[d.id]?.proposedOn)
    const quotations=deals.filter(d=>d.document?.stage==='reply')

@@ -1,28 +1,18 @@
 diff --git a/src/app/portal/shipments/[id]/page.tsx b/src/app/portal/shipments/[id]/page.tsx
 --- a/src/app/portal/shipments/[id]/page.tsx
 +++ b/src/app/portal/shipments/[id]/page.tsx
-@@ -1,3 +1,11 @@
+@@ -1,3 +1,8 @@
  import Link from 'next/link'
 +import { notFound } from 'next/navigation'
 +import { createClient } from '@/lib/supabase/server'
 +import { CupDesigner } from '@/components/product/cup-designer'
 +import type { CupQuoteCheck } from '@/lib/product/catalog-adoption'
-+import { bindPrintStudio } from '@/lib/product/print-studio'
-+import { readProofs } from '@/lib/actions/artwork'
-+import { proofState } from '@/lib/process/artwork'
-+import { resolvePrintStudio } from '../../../../../tests/product-print-source'
++import { bindPendingStudio,printStudioSource } from '@/lib/product/print-studio'
  import { shippingDetail } from '@/lib/shipping/detail'
  import { ShipmentPanel } from '@/components/shipping/shipment-panel'
-@@ -6,11 +14,36 @@
+@@ -6,11 +11,26 @@
  import { PortalShell } from '@/components/external/portal-shell'
 
-+async function pendingProof(orderId:string){
-+  const {rows,error}=await readProofs(null,orderId)
-+  if(error||rows.length!==1||rows[0].role!=='client'||rows[0].orderId!==orderId)return null
-+  const {canReview,latest}=proofState(rows[0])
-+  return canReview&&latest&&!latest.decisions.length?latest:null
-+}
-+
  export default async function Page({params,searchParams}:{
    params:Promise<{id:string}>
 -  searchParams:Promise<{plan?:string|string[]}>
@@ -32,30 +22,27 @@ diff --git a/src/app/portal/shipments/[id]/page.tsx b/src/app/portal/shipments/[
 +  const [{id},{plan,quote}]=await Promise.all([params,searchParams])
    const detail=await shippingDetail('client',id,plan)
    const prepared=detail?.kind==='typed' && detail.order.plans.length>0
-+  const pending=detail?.kind==='typed'&&!prepared&&plan===undefined&&detail.order.proof==='review'
-+    ?await pendingProof(id):null
-+  const current=pending&&(quote===undefined||quote===pending.id)
-+    ?await bindPrintStudio(await createClient(),id,pending.id,resolvePrintStudio).studio():null
++  const current=printStudioSource&&detail?.kind==='typed'&&!prepared&&plan===undefined&&detail.order.proof==='review'
++    ?await bindPendingStudio(await createClient(),id,printStudioSource).open():null
 +  if(quote!==undefined){
-+    if(typeof quote!=='string'||quote!==pending?.id||current?.state!=='quote')notFound()
++    if(typeof quote!=='string'||!current||quote!==current.proofId)notFound()
 +    const proofId=quote
 +    async function readQuote(input:CupQuoteCheck){
 +      'use server'
-+      if((await pendingProof(id))?.id!==proofId)return {state:'held',purchase:false,manufacture:false,publish:false} as const
-+      return bindPrintStudio(await createClient(),id,proofId,resolvePrintStudio).readQuote(input)
++      return bindPendingStudio(await createClient(),id,printStudioSource).readQuote(proofId,input)
 +    }
 +    return <PortalShell wide title="入稿・校正" loginPath="/portal/login" userLabel={null}>
 +      <div className="transport-title"><Link href={`/portal/shipments/${id}`} className="min-h-11 inline-flex items-center underline">入稿・校正に戻る</Link></div>
-+      <p className="hub-note">{pending.version}の規格を使います。登録した画像は表示されません。校正の回答や発注内容は変わりません。</p>
++      <p className="hub-note">{current.version}の規格を使います。登録した画像は表示されません。校正の回答や発注内容は変わりません。</p>
 +      <CupDesigner {...current.props} readQuote={readQuote}/>
 +    </PortalShell>
 +  }
    return <PortalShell title="配送・受領確認" loginPath="/portal/login" userLabel={null}>
      <div className="transport-title"><Link href="/portal/shipments" className="min-h-11 inline-flex items-center underline">一覧へ戻る</Link>
-@@ -27,4 +60,6 @@
+@@ -27,4 +47,6 @@
          {!detail.order.proof && <p className="hub-note">現在製造中です。発送計画が確定すると、ここで配送状況を確認できます。</p>}
          <ProofPanel orderId={id} audience="client"/>
-+        {pending&&current?.state==='quote'&&<Link prefetch={false} className="min-h-11 inline-flex items-center underline"
-+          href={`/portal/shipments/${id}?quote=${pending.id}`}>{pending.version}の規格で見積条件を確認</Link>}
++        {current&&<Link prefetch={false} className="min-h-11 inline-flex items-center underline"
++          href={`/portal/shipments/${id}?quote=${current.proofId}`}>{current.version}の規格で見積条件を確認</Link>}
        </>}
    </PortalShell>

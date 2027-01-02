@@ -1,14 +1,9 @@
 diff --git a/src/lib/commerce/portal-purchase.ts b/src/lib/commerce/portal-purchase.ts
 --- a/src/lib/commerce/portal-purchase.ts
 +++ b/src/lib/commerce/portal-purchase.ts
-@@ -12,7 +12,7 @@
- }
-
--// No approved issuer is configured on the normal portal. Its existing
--// document read remains available, with no fallback to a synthetic issuer.
--const reorder=createOwnerPortalAction(createClient,null)
-+// Only the disposable candidate connects the isolated owner transaction.
-+import {checkoutSource} from '../../../tests/hq-portal-issuer.mjs'
-+const reorder=createOwnerPortalAction(createClient,checkoutSource)
- export async function reviewPortalPurchase(dealId:string,displayedActor:string,command:PortalReorderCommand,displayedCompany:string){
-   if(typeof displayedCompany!=='string'||!displayedCompany.trim())return {state:'held'} as const
+@@ -7,3 +7,4 @@
+ // Only the server can supply this connection. It does not grant eligibility.
+-const checkoutSource:PortalOwnerSource|null=null
++import {checkoutSource as testIssuer} from '../../../tests/hq-portal-issuer.mjs'
++const checkoutSource:PortalOwnerSource|null=testIssuer
+ const issuer=checkoutSource?createOwnerPortalIssuer(createClient,checkoutSource):null

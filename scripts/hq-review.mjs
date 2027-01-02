@@ -210,6 +210,14 @@ try{
       // or a substitute for a missing publication on an ordinary portal.
       checks.push(['usage-entry','src/components/portal/client-portal.tsx','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8','4e9228989c1db40e5e2ebbd5847903adbc5fda63'])
       assert.equal(git(['rev-parse',tree+':src/lib/commerce/stock-action.ts']),'22fc7376f1dfa4ca92fb6b01528274e0bc1a626c')
+      // The same approved history and quote entries are used with or
+      // without an issuer. No test issuer is installed by this section.
+      checks.push(['checkout-entry','src/components/portal/client-portal.tsx','4e9228989c1db40e5e2ebbd5847903adbc5fda63','c4ecdc222bfff38d4997c6fbb79d293a2a29f12f'])
+      assert.equal(git(['rev-parse',tree+':src/lib/commerce/portal-purchase.ts']),'9fbf70ae0f1665ef8ca43686e8531df0034ef5aa')
+      assert.equal(git(['rev-parse',tree+':src/lib/product/print-studio.ts']),'04d245e649853d6ef2e032afbc7b9e2ad140373c')
+      const pin='b055017ea60fbcd80d77054a178b6a73066a9f51'
+      assert.ok(git(['show',gate+':scripts/hq-reorder-auth.mjs']).includes("['src/app/portal/shipments/[id]/page.tsx','"+pin+"']"))
+      checks.push(['print-studio','src/app/portal/shipments/[id]/page.tsx','8fd3349076c8f07335dd43ae678c2325462ecdb5',pin])
       checks.push(['case-intake','src/app/(main)/deals/[id]/page.tsx','376cc22128573a21a4f03fe076ba1491f990e1b1','239211d86c88036ef43351a4efc5034706a2d895'])
       // Approved R100 and R105 entries are independent. No fixture or
       // private source can be selected by a query or a browser action.
@@ -249,7 +257,7 @@ try{
     if(usage){
       // Keep the approved entry independent from its private, temporary
       // issuer. A normal inventory row never imports the sample artwork.
-      checks.push(['usage-sample','src/components/portal/client-portal.tsx','4e9228989c1db40e5e2ebbd5847903adbc5fda63','381e439fc67eb5dcf1e34218f9f53a6df6475ab1'])
+      checks.push(['usage-sample','src/components/portal/client-portal.tsx','c4ecdc222bfff38d4997c6fbb79d293a2a29f12f','07bd834137144baa0bcaf9a04f33b3aa9f5f2e15'])
       checks.push(['usage-issuer','src/lib/commerce/stock-action.ts','22fc7376f1dfa4ca92fb6b01528274e0bc1a626c','4f17dd445c2518b90f2f9323885c676f51bb2c54'])
     }
     if(stock){
@@ -258,21 +266,16 @@ try{
       checks.push(['purchase-supply','src/app/(main)/deals/[id]/production/page.tsx',
         '38672732de30e48d1db9ebdbed85a3189eb60a93','9c1afa957f3161852c854c08a624e0b8a3648fc4'])
     }
-    if(studio){
-      const pin='567adc5ea7da9f3796f459c1e9828f92a3009cec'
-      assert.ok(git(['show',gate+':scripts/hq-reorder-auth.mjs']).includes("['src/app/portal/shipments/[id]/page.tsx','"+pin+"']"))
-      checks.push(['print-studio','src/app/portal/shipments/[id]/page.tsx','8fd3349076c8f07335dd43ae678c2325462ecdb5',pin])
-    }
+    if(studio)checks.push(['studio-issuer','src/lib/product/print-studio.ts',
+      '04d245e649853d6ef2e032afbc7b9e2ad140373c','d333328200c108018008b5ab95f317c425651c76'])
     if(printing){
       assert.equal(git(['rev-parse',phase1+':src/app/external/packaging-file/route.ts']),'4c45de19130207baf66bbce3add623f25f19c0f5')
       checks.push(['print-route','src/app/external/packaging-file/route.ts','4c45de19130207baf66bbce3add623f25f19c0f5','223ada400875eddb273cf6a1f8130b47de5f11cb'])
     }
     if(purchase){
-      // The customer UI and the synthetic issuer are independent patches.
       // The private test transport is never imported by an ordinary build.
-      checks.push(['checkout-entry','src/components/portal/client-portal.tsx','4e9228989c1db40e5e2ebbd5847903adbc5fda63','094cd45d5bf0b79e8d87a5fab59bdbc15c361cde'])
       assert.equal(git(['rev-parse',tree+':src/lib/commerce/portal-originals.ts']),'0ed2a8c6694cc70c720568154d6fec25c2534a92')
-      checks.push(['checkout-issuer','src/lib/commerce/portal-purchase.ts','43b78bd7e0d881cd3f44e42b5eacb29831525cb3','5f233aabe1219c506666b461b33024c5bf98c8b7'])
+      checks.push(['checkout-issuer','src/lib/commerce/portal-purchase.ts','9fbf70ae0f1665ef8ca43686e8531df0034ef5aa','9ea7efbb897a107c744ebc04d08f7c2ccbfd8c32'])
     }
     if(actions){
       const spec='tests/local/phase1-paper-cup.spec.ts'

@@ -1,0 +1,10 @@
+diff --git a/src/lib/product/print-studio.ts b/src/lib/product/print-studio.ts
+--- a/src/lib/product/print-studio.ts
++++ b/src/lib/product/print-studio.ts
+@@ -18,4 +18,5 @@
+ // Keep the shipment page unchanged until an authorised issuer is connected.
+-export const printStudioSource: ResolvePrintStudio | null = null
++import {resolvePrintStudio} from '../../../tests/product-print-source'
++export const printStudioSource: ResolvePrintStudio | null = resolvePrintStudio
+
+ const id=(value:unknown):value is string=>typeof value==='string'&&artworkId.test(value)

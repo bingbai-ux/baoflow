@@ -973,7 +973,7 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
     requireFact(held&&observed===2&&refused,'refused changed '+field)
   }
   requireFact(same(prior,await recorded()),'no receipt after refusal')
-  const open=db=>bindPortalReorder(db,dealId,buyer.actorId,createOwnerPortalIssuer(async()=>db,checkoutSource))
+  const open=db=>bindPortalReorder(db,dealId,buyer.actorId,createOwnerPortalIssuer(async()=>db,checkoutSource),company)
   const action=createOwnerPortalAction(async()=>session,checkoutSource)
   const review=input=>action(dealId,buyer.actorId,input,company)
   const prepared=await review({action:'inspect'})
