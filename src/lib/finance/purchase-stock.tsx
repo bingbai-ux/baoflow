@@ -60,6 +60,7 @@ export async function PurchaseStock({db,dealId,orderId,open,reader,supply,resolv
   const yen=(n:number)=>n.toLocaleString('ja-JP')+'円'
   if(asOf!==todayInJapan())return <p role="alert">日付が変わりました。再度確認してください。</p>
   const stock=view.state==='read'?view.stock:null
+  const delivery=view.state==='read'?view.deliveryReview:null
   const plan=view.state==='read'?view.replenishment:null
   const review=stock?.dispatchReview
   const gap=review&&'timing' in review?review.timing?.firstDatedGap:null
@@ -67,6 +68,9 @@ export async function PurchaseStock({db,dealId,orderId,open,reader,supply,resolv
     <h2 className="font-semibold">在庫・保管料</h2>
     {stock&&view.state==='read'?<>
       <p>帳簿 {stock.onHand}{view.unit}　確保済み {stock.reserved}{view.unit}　利用可能 {stock.available}{view.unit}</p>
+      {delivery&&<p>{delivery.direct.planned>0?
+        <>直送検収 {delivery.direct.accepted}{view.unit}／{delivery.direct.planned}{view.unit}</>:'直送なし'}　入庫 {delivery.stock.received}{view.unit}　倉庫出庫 {delivery.stock.outbound}{view.unit}
+        {delivery.stock.outbound>0&&'（顧客の検収は未確認）'}</p>}
       {gap&&<p>{gap.desiredDate}までの依頼に対して {gap.bookShortfall}{view.unit}不足しています。</p>}
       {review&&'inTransit' in review&&review.inTransit?.map((item,index)=>
         <p key={index}>未入庫 {item.quantity}{view.unit}　到着予定 {item.eta??'未確認'}</p>)}

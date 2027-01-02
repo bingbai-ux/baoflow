@@ -344,7 +344,33 @@ export async function readClosedDirect(db:SupabaseClient,ref:OrderRef,orderId:st
     accepted:line.accepted,count:line.planCount,plans,proof:stableSnapshot(data)}
 }
 
-function stockView({order,quote,line}:StockLine,stock:Stock,prepared?:Prepared){
+// Capture request totals within the same observation as the stock ledger.
+// The request state is not a customer inspection or a movement-to-request FK.
+function prepareDelivery(row:StockLine,plans:Plan[],asOf:string,register:PurchaseRegister){
+  const {order,line}=row
+  let shipped=0,deliveryRecorded=0,documented=0
+  for(const {header,units} of register.requests.values()){
+    if(header.status==='shipped')shipped+=units
+    if(header.status==='delivered')deliveryRecorded+=units
+  }
+  // reconcilePlan has checked each note against its fully accepted plan.
+  for(const plan of plans){
+    if(plan.order_id===order.id && one(plan.shipment_delivery_documents))documented+=plan.quantity
+  }
+  return ({received,onHand,reserved,available,outbound}:Stock)=>{
+    check(todayInJapan()===asOf && line.planned+received===line.ordered &&
+      shipped+deliveryRecorded<=outbound,reason)
+    // Reservations remain on the shelf. The two outstanding proof counts
+    // overlap, so neither may be added to the other.
+    const reviewUnits=line.planned+outbound
+    return {direct:{planned:line.planned,accepted:line.accepted,openDefects:line.openDefects,documented},
+      stock:{received,onHand,reserved,available,outbound,shipped,deliveryRecorded,
+        unmatchedOutbound:outbound-shipped-deliveryRecorded,accepted:null,documented:null},
+      unverified:{customerInspection:reviewUnits-line.accepted,deliveryNote:reviewUnits-documented}} as const
+  }
+}
+
+function stockView({order,quote,line}:StockLine,stock:Stock,prepared?:Prepared,delivery?:ReturnType<typeof prepareDelivery>){
   // The original production quote can inform a recheck. It is neither an
   // observed duration nor a lead time promised for a new replenishment.
   const {dispatchReview:review,...counts}=stock
@@ -355,7 +381,11 @@ function stockView({order,quote,line}:StockLine,stock:Stock,prepared?:Prepared){
     previousProductionDays=days
   }
   const replenishment=prepared && review?prepared.project(review.pending,review.outbound):null
+  // Only record owners that verified the reverse item links return inbound.
+  // Older readers can keep their estimate without certifying the allocation.
+  const deliveryReview=delivery && (!prepared || replenishment?.inbound)?delivery(stock):null
   return {state:'read',unit:line.unit,ordered:line.ordered,...(replenishment?{replenishment}:{}),
+    ...(deliveryReview?{deliveryReview}:{}),
     direct:{planned:line.planned,accepted:line.accepted,
     openDefects:line.openDefects,resolvedDefects:line.resolvedDefects,planCount:line.planCount,receivedCount:line.receivedCount},
     stock:{...counts,...(review?{dispatchReview:{...review,previousProductionDays}}:{})}} as const
@@ -398,13 +428,25 @@ export async function readItemInflows(db:SupabaseClient,itemId:string,register?:
 }
 
 async function prepareLine(db:SupabaseClient,ref:OrderRef,row:StockLine,period:Period,
-  reader?:SupplyReader|{source:'catalog';itemId:string}){
+  reader?:SupplyReader|{source:'catalog';itemId:string},plans?:Plan[]){
   const {order,link}=row
   check(amount(link.due,1),reason)
   let prepared:Prepared|undefined
   let purchase:StockPurchase|undefined
-  const observe=reader?async (register:PurchaseRegister)=>{
+  let delivery:ReturnType<typeof prepareDelivery>|undefined
+  const observe=reader||plans?async (register:PurchaseRegister)=>{
     check(period?.arrivals,reason)
+    const {remaining,shortReceived,unplanned}=register.remainder
+    if(plans && !remaining)delivery=prepareDelivery(row,plans,period.asOf,register)
+    if(!reader){
+      // Attaching an observer enables remainder tracking. Preserve the
+      // register-only rule: a named in-transit booking can remain open,
+      // but neither an unallocated unit nor a short receipt is a booking.
+      check(!unplanned && !shortReceived,reason)
+      const verify=async()=>{if(delivery)await readItemInflows(db,register.item.id,register)}
+      await verify()
+      return verify
+    }
     purchase={...ref,salesId:link.actor,orderId:order.id,
       agreementRevision:order.revision,variantId:order.variant,specRevision:order.spec,
       itemId:register.item.id,updatedAt:register.item.updatedAt,unit:link.unit,asOf:period.asOf,from:period.from}
@@ -420,7 +462,7 @@ async function prepareLine(db:SupabaseClient,ref:OrderRef,row:StockLine,period:P
     return prepared.recheck
   }:undefined
   const finish=await preparePurchaseStock(db,ref.dealId,ref.clientId,link,period,observe)
-  return {row,finish,prepared,purchase}
+  return {row,finish,prepared,purchase,delivery}
 }
 
 type StockChoice={selected:Parameters<typeof readAllocatedStock>[1]} |
@@ -444,9 +486,10 @@ function orderStock(db:SupabaseClient,reference:OrderRef,today:string,choice:Sto
     check(selected,reason)
     const index=scope.lines.findIndex(l=>l.quote_id===selected.source_quote_id)
     const row=stockLine(view,first,scope,index)
-    const {finish,prepared}=await prepareLine(db,ref,row,period,choice.reader)
+    const plans=choice.observedAt && (!choice.reader || choice.reader.source==='record')?first.plans:undefined
+    const {finish,prepared,delivery}=await prepareLine(db,ref,row,period,choice.reader,plans)
     await recheck()
-    return stockView(row,await finish(),prepared)
+    return stockView(row,await finish(),prepared,delivery)
   },dispatchFrom!==undefined)
 }
 
@@ -516,36 +559,11 @@ export function readPurchaseDeliveryReview(db:SupabaseClient,dealId:string,order
   return assignedCase(db,dealId,async(ref,rows,periodFor,recheck,_issuer,plans)=>{
     const matches=rows.filter(row=>row.order.id===orderId)
     check(matches.length===1,reason)
-    const {line,link}=matches[0],period=periodFor(previousDay(todayInJapan()))
-    let shipped=0,deliveryRecorded=0
-    const finish=await preparePurchaseStock(db,dealId,ref.clientId,link,period,async register=>{
-      check(register.remainder.remaining===0,reason)
-      const verify=async()=>{await readItemInflows(db,register.item.id,register)}
-      await verify()
-      for(const {header,units} of register.requests.values()){
-        if(header.status==='shipped')shipped+=units
-        if(header.status==='delivered')deliveryRecorded+=units
-      }
-      return verify
-    })
+    const {line}=matches[0],period=periodFor(previousDay(todayInJapan()))
+    const {finish,delivery}=await prepareLine(db,ref,matches[0],period,undefined,plans)
+    check(delivery,reason)
     await recheck()
-    const {received,onHand,reserved,available,outbound}=await finish()
-    check(todayInJapan()===period.asOf && line.planned+received===line.ordered &&
-      shipped+deliveryRecorded<=outbound,reason)
-    // reconcilePlan has checked the note against the fully accepted plan,
-    // including its client, quantity, unit, transport reference and date.
-    let documented=0
-    for(const plan of plans){
-      if(plan.order_id===orderId && one(plan.shipment_delivery_documents))documented+=plan.quantity
-    }
-    // Exclude stock still on the shelf, including reservations. The two
-    // outstanding proof counts overlap and must never be added together.
-    const reviewUnits=line.planned+outbound
-    return {state:'read',orderId,unit:line.unit,ordered:line.ordered,
-      direct:{planned:line.planned,accepted:line.accepted,openDefects:line.openDefects,documented},
-      stock:{received,onHand,reserved,available,outbound,shipped,deliveryRecorded,
-        unmatchedOutbound:outbound-shipped-deliveryRecorded,accepted:null,documented:null},
-      unverified:{customerInspection:reviewUnits-line.accepted,deliveryNote:reviewUnits-documented}} as const
+    return {state:'read',orderId,unit:line.unit,ordered:line.ordered,...delivery(await finish())} as const
   })
 }
 
@@ -586,7 +604,7 @@ type SelectedStock=Readonly<{
 // final projections run together without awaiting between consent checks.
 export function readCurrentCaseSupply(db:SupabaseClient,dealId:string,
   ...selection:[from:string,forOrder:ReaderForOrder]|[selected:SelectedStock]){
-  return assignedCase(db,dealId,async(ref,rows,periodFor,recheck,companyId)=>{
+  return assignedCase(db,dealId,async(ref,rows,periodFor,recheck,companyId,plans)=>{
     let owners
     if(selection.length===1){
       const {orderId,resolve}=selection[0]
@@ -602,9 +620,9 @@ export function readCurrentCaseSupply(db:SupabaseClient,dealId:string,
     for(const row of rows){
       const reader=forOrder(row.order.id)
       check(reader?.source==='record' && reader.from===from,reason)
-      const {finish,prepared}=await prepareLine(db,ref,row,period,reader)
+      const {finish,prepared,delivery}=await prepareLine(db,ref,row,period,reader,plans)
       check(prepared,reason)
-      pending.push({row,finish,prepared})
+      pending.push({row,finish,prepared,delivery})
     }
     for(const key of ['item','count','usage'] as const)
       check(new Set(pending.map(p=>p.prepared.proof[key])).size===pending.length,reason)
@@ -613,9 +631,9 @@ export function readCurrentCaseSupply(db:SupabaseClient,dealId:string,
     check(new Set(pools).size===pools.length && new Set(entries).size===entries.length,reason)
     await recheck()
     const verified=[]
-    for(const {row,finish,prepared} of pending)verified.push({row,stock:await finish(),prepared})
-    const orders=verified.map(({row,stock,prepared})=>{
-      const result=stockView(row,stock,prepared)
+    for(const {row,finish,prepared,delivery} of pending)verified.push({row,stock:await finish(),prepared,delivery})
+    const orders=verified.map(({row,stock,prepared,delivery})=>{
+      const result=stockView(row,stock,prepared,delivery)
       check(result.replenishment?.source==='record',reason)
       return {orderId:row.order.id,...result}
     })

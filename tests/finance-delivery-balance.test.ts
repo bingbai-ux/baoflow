@@ -155,6 +155,21 @@ test('発注ごとの納品照合 | 直送検収60、倉庫40の確保・出庫�
   const indexed={...data,inbound_shipment_items:data.inbound_shipments.flatMap(
     p=>p.inbound_shipment_items.map(item=>({...item,inbound_shipments:p})))}
   const run=(hook?:Hook,user=actor)=>readPurchaseDeliveryReview(local(indexed,hook,user).db,ref.dealId,uuid(4))
+  const current=(hook?:Hook,user=actor)=>readCurrentOrderSupply(local(indexed,hook,user).db,ref.dealId,uuid(4))
+  async function sameReview(expected:Awaited<ReturnType<typeof run>>){
+    const {db,requests}=local(indexed,undefined,actor)
+    const view=await readCurrentOrderSupply(db,ref.dealId,uuid(4))
+    assert.ok(view.state==='read' && expected.state==='read')
+    assert.deepEqual(view.deliveryReview,{direct:expected.direct,stock:expected.stock,unverified:expected.unverified})
+    assert.doesNotMatch(JSON.stringify(view),/00000000-|actorId|shipmentId|itemId/)
+    for(const table of ['factory_purchase_orders','fulfillment_inspections','inbound_shipments',
+      'inbound_shipment_items','inventory_transactions','shipment_request_items'])
+      assert.equal(requests.filter(q=>q.table===table).length,2,table)
+    const html=renderToStaticMarkup(await PurchaseStock({db,dealId:ref.dealId,orderId:uuid(4),open:true}))
+    assert.match(html,/直送検収 60個／60個　入庫 40個　倉庫出庫 /)
+    if(expected.stock.outbound===0)assert.match(html,/倉庫出庫 0個<\/p>/)
+    else assert.match(html,/倉庫出庫 10個（顧客の検収は未確認）/)
+  }
   const lines=data.shipment_request_items
   lines.shift()
   const [line]=lines,sent=structuredClone(line.request)
@@ -168,6 +183,7 @@ test('発注ごとの納品照合 | 直送検収60、倉庫40の確保・出庫�
   assert.deepEqual(reserved.stock,{received:40,onHand:40,reserved:10,available:30,outbound:0,
     shipped:0,deliveryRecorded:0,unmatchedOutbound:0,accepted:null,documented:null})
   assert.deepEqual(reserved.unverified,{customerInspection:0,deliveryNote:0})
+  await sameReview(reserved)
   data.inventory_transactions.push(outbound)
   data.inventory_items[0].quantity_on_hand=30
   Object.assign(line.request,sent)
@@ -176,6 +192,7 @@ test('発注ごとの納品照合 | 直送検収60、倉庫40の確保・出庫�
   assert.deepEqual(shipped.stock,{received:40,onHand:30,reserved:0,available:30,outbound:10,
     shipped:10,deliveryRecorded:0,unmatchedOutbound:0,accepted:null,documented:null})
   assert.deepEqual(shipped.unverified,{customerInspection:10,deliveryNote:10})
+  await sameReview(shipped)
   for(const plan of data.shipment_plans){
     plan.shipment_delivery_documents=[]
     plan.shipment_mail_receipts=[]
@@ -186,6 +203,11 @@ test('発注ごとの納品照合 | 直送検収60、倉庫40の確保・出庫�
   assert.deepEqual(arrived.direct,{planned:60,accepted:60,openDefects:0,documented:0})
   assert.deepEqual(arrived.stock,{...shipped.stock,shipped:0,deliveryRecorded:10})
   assert.deepEqual(arrived.unverified,{customerInspection:10,deliveryNote:70})
+  await sameReview(arrived)
+  assert.deepEqual(await current(undefined,uuid(91)),{state:'held'})
+  assert.deepEqual(await current((table,n,rows)=>{
+    if(table==='fulfillment_inspections' && n===2)rows[0]={...data.fulfillment_inspections[0],id:'replaced'}
+  }),{state:'held'})
   assert.deepEqual(await run(undefined,uuid(91)),{state:'held'})
   assert.deepEqual(await run((table,n)=>{
     if(table==='shipment_request_items' && n===2)line.request.status='shipped'
@@ -194,6 +216,24 @@ test('発注ごとの納品照合 | 直送検収60、倉庫40の確保・出庫�
   extra.id=uuid(70)
   extra.inbound_shipments.purchase_order_id=uuid(71)
   indexed.inbound_shipment_items.push(extra)
+  assert.deepEqual(await run(),{state:'held'})
+  assert.deepEqual(await current(),{state:'held'})
+})
+
+test('通常の在庫照会 | 入庫中は予定だけを残し、未割当や入庫不足を検収数にしない',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T10:00:00+09:00')})
+  const {actor,data}=partialSupply()
+  const run=()=>readCurrentOrderSupply(local(data,undefined,actor).db,ref.dealId,uuid(4))
+  const partial=await run()
+  assert.ok(partial.state==='read' && !partial.deliveryReview)
+  assert.equal(partial.stock.received,30)
+  const html=renderToStaticMarkup(await PurchaseStock({db:local(data,undefined,actor).db,
+    dealId:ref.dealId,orderId:uuid(4),open:true}))
+  assert.match(html,/未入庫 10個/)
+  assert.doesNotMatch(html,/直送検収|直送なし|倉庫出庫/)
+  data.inbound_shipments.pop()
+  assert.deepEqual(await run(),{state:'held'})
+  data.inbound_shipments[0].inbound_shipment_items[0].expected_quantity=40
   assert.deepEqual(await run(),{state:'held'})
 })
 
@@ -512,6 +552,7 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
     const original=indexed(),before=structuredClone(original)
     const {result,requests}=await inspect(original)
     assert.equal(result.state,'read')
+    assert.equal(result.deliveryReview,undefined)
     const {direct,stock,replenishment:p}=result
     assert.ok(p)
     assert.deepEqual([direct.accepted,direct.resolvedDefects,stock.received,stock.outbound,p.onHand,
@@ -692,6 +733,10 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
     const {db,requests}=local(original,undefined,actor)
     const view=await readCaseSupply(db,ref.dealId,received,owners)
     assert.equal(view.state,'read')
+    assert.equal(view.orders[0].deliveryReview,undefined)
+    assert.deepEqual(view.orders[1].deliveryReview?.unverified,{customerInspection:0,deliveryNote:0})
+    assert.equal(view.orders[1].deliveryReview?.stock.received,100)
+    assert.equal(requests.filter(r=>r.table==='inbound_shipment_items').length,4)
     assert.deepEqual(view.orders.map(({orderId,direct,stock,replenishment:r})=>[orderId,direct.accepted,stock.received,
       stock.onHand,r?.counted,r?.usage.consumed,r?.arrivals.map(a=>a.quantity),r?.canOrder,r?.canSend]),
     [[uuid(4),60,30,20,20,8,[10],false,false],[uuid(30),0,100,100,100,5,[],false,false]])
@@ -763,6 +808,7 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
       const hidden=/この発注に対応する在庫を確認できません/
       const page=await display(all)
       assert.match(page,/実棚 100個　推計消費 120個/)
+      assert.match(page,/直送なし　入庫 100個　倉庫出庫 0個<\/p>/)
       assert.doesNotMatch(page,/実棚 20個|00000000-|consentId|evidenceId/)
       assert.match(await display(all,uuid(4)),/実棚 20個　推計消費 120個/)
       assert.match(await showAssigned(all,uuid(90)),hidden)
