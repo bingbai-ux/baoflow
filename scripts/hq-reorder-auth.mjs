@@ -41,7 +41,7 @@ if((!original && !business && process.argv.length!==2) || process.env.BAO_TEST_S
   (business?screens.some(([path,hash])=>git('hash-object',path)!==hash):
     git('hash-object','src/components/portal/client-portal.tsx')!==portal) ||
   git('log','-1','--format=%s')!=='Ephemeral offline BAO review only' || git('diff','--name-only','HEAD') ||
-  [file,'.next',...(cupStudio?['cup-quote-wide.png','cup-quote-mobile.png']:[]),...(factoryScreen?['factory.png','purchase-spec.png']:[]),...(business?['history-line.png']:[]),...(approved?['history-cart.png','history-confirm.png','history-saved.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
+  [file,'.next',...(cupStudio?['cup-quote-wide.png','cup-quote-mobile.png']:[]),...(factoryScreen?['factory.png','purchase-spec.png','purchase-before.png']:[]),...(business?['history-line.png']:[]),...(approved?['history-cart.png','history-confirm.png','history-saved.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Use the pinned isolated workspace for the original carton, or the reorder candidate for matching cartons')
 
 let contents=readFileSync(base,'utf8')
@@ -428,6 +428,28 @@ ${cupStudio?`
   await page.setViewportSize(priorSize)
   console.log('PASS HQ print studio / customer portal to proof and current V2, material and carton terms, unsent 101 units in 6 cartons. V1 withheld, both original versions retained. No purchase.')`:''}
   console.log('PASS HQ print / client V1 return and V2. Lost V2 response recovered by receipt only. Same customer history, three unchanged originals including the diagram. Synthetic rights and material only.')`)
+  if(factoryScreen){
+    const ready="  expect(await nextFactory()).toBe('start')"
+    replaceOnce(ready,`${ready}
+  // Examine the existing production record before the factory starts.
+  // The only available rights are this run's exact submitted V2.
+  {
+    if(!issuedMaterial)throw Error('missing V2 material issuer')
+    const {withQualityScreen}=await loadPrint(resolve(testInfo.file,'../../hq-screen-records.mjs'),testInfo.file)
+    const scope={actorId:printer.purchase.actorId,dealId,orderId}
+    await withQualityScreen({scope,spec:printer.purchase,material:await issuedMaterial(),stage:'print-only'},async()=>{
+      await view(detail+'/production?order='+orderId)
+      const proof=page.locator('details').filter({has:page.getByText('紙カップの梱包・校正を確認',{exact:true})})
+      await proof.locator('summary').click()
+      await expect(proof).toContainText('1箱 20個　規格・工場回答・発注が一致')
+      await expect(proof).toContainText('営業担当　校正の最新版を確認してください。')
+      await expect(proof).not.toContainText('製造を開始しています')
+      await proof.screenshot({path:resolve(testInfo.file,'../../../purchase-before.png')})
+      console.log('PASS HQ print before production / logged-in reviewer held the missing print terms after both V2 reviews. Order, packing and proof intact.')
+    })
+    await checkProduction('before start after print review',{state:'approved'})
+  }`)
+  }
   const finish='  verifyRender()\n})'
   replaceOnce(finish,'  verifyRender()\n  }finally{await printer.close()}\n})')
 }

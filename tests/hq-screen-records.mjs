@@ -93,13 +93,16 @@ export const specExercise=async({actorId,orderId,key,agreementRevision})=>{
 }
 
 /** @returns {{originals:import('../src/lib/product/quality.ts').ReadQualityOriginals,
- * source:import('../src/lib/product/quality.ts').CupQualitySource}} */
+ * source:import('../src/lib/product/quality.ts').CupQualitySource}|null} */
 export function qualityExercise(actorId,dealId,orderId){
   const path=file()
   if(!lstatSync(path,{throwIfNoEntry:false}))return null
   const body=load(path)
-  const {scope,allocation,selected,current,originals,renewal,authority}=JSON.parse(body)
-  valid(same({actorId,dealId,orderId},scope)&&allocation.orderId===orderId&&
+  const {scope,allocation,selected,current,originals,renewal,authority,stage}=JSON.parse(body)
+  valid(same({actorId,dealId,orderId},scope))
+  // Before manufacturing there is a registered print but no inspected lot.
+  if(stage==='print-only')return null
+  valid(allocation.orderId===orderId&&
     selected.target.key.dealId===dealId&&current.target.key.dealId===dealId)
   const match=req=>same(req,scope)&&load(path)===body
   return {
