@@ -18,6 +18,20 @@ const empty:Usage={text:'',period:'day'}
 const title={loading:'設定を確認しています',input:'使用量を入力',confirm:'保存内容の確認',saved:'使用量の設定',
   remove:'使用量の利用をやめますか？',held:'使用量を確認できません',recheck:'変更結果を確認できません'}
 const label={day:'1日あたり',month:'1か月あたり'}
+const versionKey=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value)
+const topic='bao-stock-usage-recheck'
+function listen(){
+  try{return new BroadcastChannel(topic)}catch{return null}
+}
+// A write can finish after its dialog has closed. Send only the previous
+// opaque version, even when the result is unknown. This never confirms a save.
+function retire(version:string){
+  if(!versionKey(version))return
+  const channel=listen()
+  try{channel?.postMessage(version)}catch{
+    // A tab with unavailable messaging must recheck when it returns.
+  }finally{channel?.close()}
+}
 const count=(quantity:number)=>quantity.toLocaleString('ja-JP',{maximumFractionDigits:1})
 function daysText(days:number){
   if(days===0)return '0日分'
@@ -66,7 +80,8 @@ function UsageSession({product,unit,onHand,art,action}:Omit<Props,'actorId'|'cli
   const [attempted,setAttempted]=useState(false)
   const [notice,setNotice]=useState('')
   const [pending,setPending]=useState(false)
-  const running=useRef(false),generation=useRef(0)
+  const running=useRef<{retired:Set<string>;recheck:boolean}|null>(null),generation=useRef(0)
+  const displayed=useRef<string|null>(null),edited=useRef(false)
   const panel=useRef<HTMLDialogElement>(null),field=useRef<HTMLInputElement>(null),heading=useRef<HTMLHeadingElement>(null)
   const headingId=useId(),noteId=useId()
   const opened=page!=='closed'
@@ -85,6 +100,8 @@ function UsageSession({product,unit,onHand,art,action}:Omit<Props,'actorId'|'cli
   },[])
   const close=useCallback(()=>{
     generation.current++
+    displayed.current=null
+    edited.current=false
     setView(null)
     setDraft(empty)
     open('closed')
@@ -93,12 +110,42 @@ function UsageSession({product,unit,onHand,art,action}:Omit<Props,'actorId'|'cli
     if(!opened)return
     const dialog=panel.current!
     dialog.showModal()
+    let channel=listen()
+    const invalidate=()=>{
+      if(!displayed.current)return
+      displayed.current=null
+      setView(null)
+      if(!edited.current)setDraft(empty)
+      open('held')
+    }
+    const resume=()=>{
+      if(channel||document.hidden)return
+      if(running.current)running.current.recheck=true
+      invalidate()
+    }
+    if(channel){
+      channel.onmessage=({data})=>{
+        if(!versionKey(data))return
+        running.current?.retired.add(data)
+        if(data===displayed.current)invalidate()
+      }
+      channel.onmessageerror=()=>{
+        channel?.close()
+        channel=null
+        resume()
+      }
+    }
+    document.addEventListener('visibilitychange',resume)
+    window.addEventListener('focus',resume)
     window.addEventListener('pagehide',close)
     return ()=>{
+      channel?.close()
+      document.removeEventListener('visibilitychange',resume)
+      window.removeEventListener('focus',resume)
       window.removeEventListener('pagehide',close)
       dialog.close()
     }
-  },[opened,close])
+  },[opened,close,open])
   useLayoutEffect(()=>{
     if(opened)heading.current?.focus({preventScroll:true})
   },[opened,page])
@@ -108,18 +155,23 @@ function UsageSession({product,unit,onHand,art,action}:Omit<Props,'actorId'|'cli
   async function run(command:BuyerUsageCommand){
     if(running.current)return
     if(command.kind!=='read'){
-      if(!record)return
+      if(!record||displayed.current!==command.version)return
       issued.current=true
     }
-    running.current=true
+    const flight={retired:new Set<string>(),recheck:false}
+    running.current=flight
+    displayed.current=null
     const turn=++generation.current
     const changing=!!record?.usage
+    const keepInput=edited.current&&command.kind==='read'&&(page==='held'||page==='recheck')
     setPending(true)
     setView(null)
-    setDraft(empty)
+    if(!keepInput){edited.current=false;setDraft(empty)}
     open('loading')
+    let possibleChange=command.kind!=='read'
     try{
       const answer=await action(command)
+      possibleChange=answer.state==='read'||answer.state==='recheck'
       // Never mask an existing declaration or a lost acknowledgement with
       // a local estimate, even after closing and reopening this item.
       if(answer.state==='read'||answer.state==='recheck')issued.current=true
@@ -132,9 +184,13 @@ function UsageSession({product,unit,onHand,art,action}:Omit<Props,'actorId'|'cli
         return open('input')
       }
       if(answer.state!=='read')return open(answer.state==='recheck'?'recheck':'held')
-      if(!answer.version||answer.unit!==unit||(answer.usage!==null&&usageRate(answer.usage).state!=='ready')||
+      if(!versionKey(answer.version)||flight.recheck||flight.retired.has(answer.version)||
+        answer.unit!==unit||(answer.usage!==null&&usageRate(answer.usage).state!=='ready')||
         !matches(command,answer))return open(command.kind==='read'?'held':'recheck')
+      displayed.current=answer.version
       setView(answer)
+      // Restoring a typed trial never resumes the prior confirmation.
+      if(keepInput)return open('input')
       setDraft(answer.usage??empty)
       setPeriod(answer.usage?.period??'day')
       open(answer.usage?'saved':'input',command.kind==='read'?'':command.kind==='withdraw'?
@@ -142,7 +198,8 @@ function UsageSession({product,unit,onHand,art,action}:Omit<Props,'actorId'|'cli
     }catch{
       if(turn===generation.current)open(command.kind==='read'?'held':'recheck')
     }finally{
-      running.current=false
+      if(command.kind!=='read'&&possibleChange)retire(command.version)
+      running.current=null
       setPending(false)
     }
   }
@@ -193,7 +250,7 @@ function UsageSession({product,unit,onHand,art,action}:Omit<Props,'actorId'|'cli
                       aria-label={'全拠点の使用量、'+label[period]} aria-invalid={invalid} aria-describedby={noteId}
                       placeholder={period==='day'?'例 10':'例 300'} value={displayRate(draft,period)}
                       onKeyDown={e=>{if(e.key==='Enter'&&!e.nativeEvent.isComposing)confirm()}}
-                      onChange={e=>{setDraft({text:e.target.value,period});setNotice('')}}/>
+                      onChange={e=>{edited.current=true;setDraft({text:e.target.value,period});setNotice('')}}/>
                     <span>{unit}</span>
                   </label>
                   <p id={noteId} className={invalid?'su-error':'su-tip'} role="status">
