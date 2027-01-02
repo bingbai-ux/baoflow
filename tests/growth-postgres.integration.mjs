@@ -1647,7 +1647,15 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
       const linked=await consult({action:'communication',dealId})
       assert.deepEqual(linked.history,{...arrived.history,reply:'matched'})
       assert.deepEqual([linked.canSend,linked.canRetry,linked.canContact,linked.canOrder],[false,false,false,false])
+      step='case / resume from the same handoff before a schedule exists'
+      const {readCaseSalesRecord}=require('../src/lib/growth/operations-sales.ts')
+      const reopen=()=>readCaseSalesRecord(dealId,(actor,id)=>actor===assignment.ownerId&&id===dealId
+        ?(staff,selected)=>resolveSales(staff,selected,left,source()):null,reentry.identify)
+      const current={...safe,canSend:false,canRetry:false,state:'receipts',leadId:lead.leadId,leadVersion:lead.version,
+        handoff:handoffId,schedule:{state:'unknown',requestId:null},dueOn:null}
+      assert.deepEqual(await reopen(),{...current,history:linked.history})
       issued.revokeMatch()
+      assert.deepEqual(await reopen(),{...current,history:null})
       const revoked=await consult({action:'communication',dealId})
       assert.deepEqual([revoked.state,revoked.history],['hold',null])
       withdraw()

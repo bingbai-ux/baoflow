@@ -103,11 +103,13 @@ function readOnlySales(source:NonNullable<Awaited<ReturnType<SalesOperationSourc
   }){
     const saved=await services.receipts()
     const {target,receipt,dueOn}=saved
-    if(receipt.schedule.state!=='saved'||target.dealId!==dealId||target.lead.version!==expected.leadVersion||
-      target.evidenceVersion!==expected.evidenceVersion||!dueOn||dueOn!==expected.dueOn||
+    const scheduled=receipt.schedule.state==='saved'
+    if(target.dealId!==dealId||target.lead.version!==expected.leadVersion||
+      target.evidenceVersion!==expected.evidenceVersion||
+      (scheduled?!dueOn||dueOn!==expected.dueOn:dueOn!==undefined||expected.handoffId!==undefined)||
       expected.handoffId!==undefined&&receipt.handoff.requestId!==expected.handoffId||!valid())return null
     let contact:CommunicationGuard|undefined
-    const correspondence=communication&&scheduledContact?await services.communication(login,expected,{
+    const correspondence=communication&&(!scheduled||scheduledContact)?await services.communication(login,expected,{
       handoffId:receipt.handoff.requestId,scheduleId:receipt.schedule.requestId,retain:guard=>{contact=guard},
     }):null
     // Losing only an attribution must not erase a saved pair. Read the
@@ -115,12 +117,17 @@ function readOnlySales(source:NonNullable<Awaited<ReturnType<SalesOperationSourc
     // supersede the follow without another #9 revision.
     const latest=await readSalesIntake(target,login)
     if(latest.status!=='checked'||latest.permission!=='allowed'||latest.leadVersion!==expected.leadVersion||
-      latest.evidenceVersion!==expected.evidenceVersion||latest.dueOn!==dueOn||
+      latest.evidenceVersion!==expected.evidenceVersion||latest.dueOn!==expected.dueOn||
       expected.phase!==undefined&&latest.phase!==expected.phase||!await login()||!valid()||
       stableRecord(saved)!==stableRecord(await services.receipts())||!await login()||!valid())return null
-    return {state:'recorded',leadId:target.lead.leadId,leadVersion:target.lead.version,dueOn,
-      handoff:receipt.handoff,schedule:receipt.schedule,history:contact?.current()?correspondence?.history??null:null,
+    const record={leadId:target.lead.leadId,leadVersion:target.lead.version,handoff:receipt.handoff,
+      history:contact?.current()?correspondence?.history??null:null,
       canSend:false,canRetry:false,canContact:false,canOrder:false} as const
+    // A previous intake deadline is not evidence that the new follow was
+    // saved. Only the verified follow event can supply its date and ID.
+    return receipt.schedule.state==='saved'&&dueOn
+      ?{...record,state:'recorded',schedule:receipt.schedule,dueOn} as const
+      :{...record,state:'receipts',schedule:receipt.schedule,dueOn:null} as const
   }
   return {services,grants,valid,record}
 }

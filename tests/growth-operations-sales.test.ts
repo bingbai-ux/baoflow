@@ -6,7 +6,7 @@ import { connectAssignedSales, createAssignedSalesCase } from '../src/lib/growth
 import { createPartnerDesk } from '../src/lib/growth/partner'
 import { createOperationsInbox } from '../src/lib/growth/operations-inbox'
 import { caseOperationSource } from '../src/lib/growth/case-operations'
-import { bindSalesOperation, createCaseNext, type CaseOperationSource, type SalesOperationSource } from '../src/lib/growth/operations-sales'
+import { bindSalesOperation, createCaseNext, readCaseSalesRecord, type CaseOperationSource, type SalesOperationSource } from '../src/lib/growth/operations-sales'
 import { id, mockPlanner, pilot, reviewer } from './fixtures/growth'
 import { exerciseNow, lead, sales } from './fixtures/standard-cup'
 
@@ -167,10 +167,17 @@ test('営業受付 | 引取と予定の保存を別々に確認。記録権・�
   const handoff={state:'saved',requestId:assignment.requestId}
   Object.assign(f.state,{current:true,revision:3,scheduleId:null})
   assert.deepEqual(await f.receipts(),{state:'receipts',handoff,schedule:{state:'unknown',requestId:null}})
+  const reopen=()=>readCaseSalesRecord(dealId,()=>f.resolve,f.login)
+  const facts={leadId:lead.leadId,handoff,history:null,canContact:false,canOrder:false,canSend:false,canRetry:false}
+  assert.deepEqual(await reopen(),{...facts,state:'receipts',leadVersion:3,dueOn:null,schedule:{state:'unknown',requestId:null}})
+  f.state.evidenceVersion++
+  assert.deepEqual(await reopen(),{state:'hold',action:null})
+  f.state.evidenceVersion--
   assert.equal(f.state.readSchedule,false)
   // The reply was lost. Only the existing event and owner records advance.
   Object.assign(f.state,{current:false,revision:4,scheduleId})
   const saved={state:'receipts',handoff,schedule:{state:'saved',requestId:scheduleId}}
+  assert.deepEqual(await reopen(),{...facts,...saved,state:'recorded',leadVersion:4,dueOn})
   assert.deepEqual(await f.receipts(),saved)
   assert.equal(f.state.readSchedule,true)
   assert.deepEqual(await f.receipts(),saved)

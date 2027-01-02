@@ -421,7 +421,7 @@ async function history(db:Session['db'],file:Evidence,saved?:Pick<ScheduledConta
     // The contact can be reassigned without changing the ID kept on the deal.
     const clientFields=`${fields},customer:deals!deal_id(id,client_id,contact_id,sales_user_id,archived_at,person:client_contacts!contact_id(id,client_id))` as const
     const table=db.from('phase1_talk_receipts')
-    const {data:r,error}=clientMail?
+    const {data:r,error}=a.party==='client'?
       await table.select(clientFields).eq('deal_id',dealId).eq('id',attempt.id).maybeSingle():
       await table.select(fields).eq('deal_id',dealId).eq('id',attempt.id).maybeSingle()
     check(!error&&r?.id===attempt.id&&r.deal_id===dealId&&r.created_by===actorId&&r.revision===attempt.revision&&
@@ -429,7 +429,8 @@ async function history(db:Session['db'],file:Evidence,saved?:Pick<ScheduledConta
       r.communication_id===attempt.communication_id&&r.party===a.party&&r.factory_id===latest.factoryId&&
       instant(r.created_at)>=receivedAt&&
       (r.status==='attempting'?r.finished_at===null:instant(r.finished_at)>=instant(r.created_at)&&instant(r.finished_at)<=now))
-    if(clientMail)check(r.handoff_source===clientMail.handoffSource&&'customer' in r&&same(r.customer,{
+    if(clientMail)check(r.handoff_source===clientMail.handoffSource)
+    if(a.party==='client')check('customer' in r&&same(r.customer,{
       id:dealId,client_id:lead.clientId,contact_id:lead.contactId,sales_user_id:actorId,archived_at:null,
       person:{id:lead.contactId,client_id:lead.clientId},
     }))
@@ -513,14 +514,18 @@ type Observation={
   follow?:{key:Key;pin:(guard:CommunicationGuard,edition:string)=>void}
 }
 export type RecordedObservation={
-  scheduleId:string;handoffId:string;retain:(guard:CommunicationGuard)=>void
+  // Null means the owner verified a handoff, but no saved schedule.
+  // This must select the current review, never a previous follow.
+  scheduleId:string|null;handoffId:string;retain:(guard:CommunicationGuard)=>void
 }
 
 export function createCommunicationInbox(reader:CommunicationReader|null=null,identify=staffForLeads,
   saved?:SavedContactReader){
   const hold={...restrictions,state:'hold',history:null,next:'担当・利用許可・連絡記録を再確認'} as const
   async function review(dealId:string,expected?:CommunicationEdition,observe?:Observation|RecordedObservation){
-    if(typeof window!=='undefined'||!reader||!canonicalId(dealId)||observe&&'scheduleId' in observe&&!saved)return hold
+    const receipt=observe&&'scheduleId' in observe?observe:undefined
+    const scheduled=!!receipt&&receipt.scheduleId!==null
+    if(typeof window!=='undefined'||!reader||!canonicalId(dealId)||scheduled&&!saved)return hold
     try{
       const source=reader,original=reader.original
       const first=await identify()
@@ -530,12 +535,12 @@ export function createCommunicationInbox(reader:CommunicationReader|null=null,id
       // concession, a current draft or an instruction to the case inbox.
       const grants:AbortSignal[]=[]
       const activeDraft=observe&&'handoff' in observe?observe:undefined
-      const readScope=()=>scope(source,actor,dealId,activeDraft?undefined:saved,grants,!!observe&&!activeDraft)
+      const readScope=()=>scope(source,actor,dealId,activeDraft||receipt&&!scheduled?undefined:saved,grants,scheduled)
       const start=structuredClone(await readScope())
       if(expected)check(start.source.version===expected.leadVersion&&
         start.source.evidenceVersion===expected.evidenceVersion)
-      if(observe&&'scheduleId' in observe)check(!start.review&&start.scheduleId===observe.scheduleId&&
-        start.key.draftId===observe.handoffId)
+      if(receipt)check(start.key.draftId===receipt.handoffId&&
+        (scheduled?!start.review&&start.scheduleId===receipt.scheduleId:!!start.review))
       if(activeDraft)check(same(activeDraft.handoff,start.review))
       if(activeDraft?.follow)check(same(activeDraft.follow.key,start.key))
       const file=await reader.original(structuredClone(start.key))

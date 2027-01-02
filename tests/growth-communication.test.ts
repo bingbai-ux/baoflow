@@ -632,6 +632,29 @@ test('営業受付 | 工場への送信受付に明示した引継ぎだけを�
   assert.deepEqual(await check(),denied)
 })
 
+test('営業受付 | 予定の確認前は現行引取の返信のみ。別の受付・連絡先移管・失効で保留',async()=>{
+  const {s,reader,identify,revoked}=exercise()
+  s.submission='accepted'
+  s.evidence={...s.evidence,attempt,reply}
+  let oldScheduleReads=0
+  const inbox=createCommunicationInbox(reader,identify,async()=>{oldScheduleReads++;return null})
+  const retained:CommunicationGuard[]=[]
+  const read=(handoffId=key.draftId)=>inbox.review(dealId,{leadVersion:3,evidenceVersion:2},
+    {handoffId,scheduleId:null,retain:guard=>retained.push(guard)})
+  assert.deepEqual(await read(id(953)),denied)
+  assert.equal(s.reads,0)
+  assert.deepEqual(await read(),{...restrictions,state:'hold',next:'再送せず受付・到達と相手の記録を確認',
+    history:{...empty,submission:'accepted',reply:'matched'}})
+  s.customer.person.client_id=id(954)
+  assert.deepEqual(await read(),denied)
+  s.customer.person.client_id=lead.clientId
+  revoked.abort()
+  assert.equal(retained.length,1)
+  assert.equal(retained[0].current(),false)
+  assert.deepEqual(await read(),denied)
+  assert.equal(oldScheduleReads,0)
+})
+
 test('営業受付 | 予定と同じ顧客メールだけで受付・到達・返信を区別し、連絡先の会社変更や撤回で履歴を伏せる',async()=>{
   const {s,ownerDb,identify,reader}=exercise(true)
   const assigned=new AbortController(),linked=new AbortController(),sent=new AbortController()
