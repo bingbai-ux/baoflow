@@ -119,7 +119,7 @@ export function cupForms(input,stock){
   }else{
     // Start the lost-reply observation in a blank document, retaining
     // only the staff sign-in that just succeeded at the real entry.
-    source=replace(source,"  const {openWithLostReply}=await",`  await expect(page).toHaveURL('http://127.0.0.1:3200/')
+    source=replace(source,"  const {openWithLostReply}=await",`  await expect(page).toHaveURL('http://127.0.0.1:3200/leads')
   await page.goto('about:blank')
   const {openWithLostReply}=await`)
     source=replace(source,"  const last=await ok(finance(client,'report_payment',{...inv,amount_jpy:1393,paid_on:date(),reference:'TEST-'+uuid()}))",
