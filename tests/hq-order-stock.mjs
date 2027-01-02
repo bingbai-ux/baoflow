@@ -4,7 +4,7 @@
 import {randomUUID} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
 import {readPackingCheck} from '../src/lib/product/packing-check.ts'
-import {readCaseShipment,readPurchaseAllocation,readInboundQuality} from '../src/lib/product/shipment.ts'
+import {readCaseShipment,readPurchaseAllocation,readPurchaseWork,readInboundQuality} from '../src/lib/product/shipment.ts'
 import {bindPortalReorder} from '../src/lib/commerce/portal-reorder.ts'
 import {readCustomerInspection,readPartialDelivery,readDeliveredSource} from '../src/lib/commerce/delivered-source.ts'
 import {assignedAgreement} from '../src/lib/finance/factory-receipts.ts'
@@ -50,8 +50,63 @@ async function compareAllocation(staff,dealId,orderId,specRevision,directPlanned
     approved:100,reserved,current:true,available:unallocated,dispatch:false}),
     'same reviewed purchase, reserved quantity and current QC evidence')
   const actual=await readPurchaseInboundAllocation(staff,dealId,orderId)
+  const work=await readPurchaseWork(staff,key)
+  const {priority,...after}=work
   check(same(actual,{state:'read',orderId,unit:'個',ordered:100,directPlanned,inboundBooked,unallocated}) &&
-    same(before,await readPurchaseAllocation(staff,key)),'selected purchase remains the same across finance and shipping')
+    priority!==undefined && same(before,after),'selected purchase remains the same across finance and shipping')
+  return work
+}
+
+// Evaluate the one next action with existing, authorised reads. This
+// isolated comparison issues no instruction and cannot book or retry.
+// Existing assigned work and discrepancies come before an open balance.
+function allocationStep(work,current,booking){
+  const hold={kind:'review',orderId:null}
+  if(work.state!=='read' || current.state!=='read' || work.dispatch!==false ||
+    current.selected?.orderId!==work.orderId)return hold
+  const {orderId,priority,unallocated}=work
+  const order=current.orders.find(o=>o.orderId===orderId)
+  if(!order || order.specRevision!==work.specRevision || order.quantity!==work.quantity ||
+    order.unit!==work.unit || order.unallocated!==unallocated)return hold
+  if(priority){
+    if(priority.orderId!==null && !current.orders.some(p=>p.orderId===priority.orderId))return hold
+    return priority
+  }
+  if(priority!==null)return hold
+  if(!unallocated){
+    const others=current.orders.filter(o=>o.orderId!==orderId && o.unallocated>0)
+    if(others.length>1)return hold
+    // Never turn a different order's balance into a booking on this one.
+    return others.length?{kind:'select',orderId:others[0].orderId}:{kind:'allocated',orderId}
+  }
+  if(!work.current || work.available===null || work.available<unallocated)return {kind:'quality',orderId}
+  if(!booking || order.warehouse.length!==1)return hold
+  const {receipt,lineId,itemId,draft}=booking,[first]=order.warehouse
+  if(receipt.state!=='read' || receipt.canResend!==false || receipt.orderId!==orderId ||
+    receipt.unit!==order.unit || receipt.shipmentId!==first.id || receipt.lineId!==lineId ||
+    receipt.status!==first.status || receipt.expectedQuantity!==first.expected ||
+    receipt.receivedQuantity!==first.received)return hold
+  // Only an identified open receipt establishes the wait. A reservation
+  // without dates is not evidence of dispatch or an overdue shipment.
+  if(first.status==='in_transit' && first.received===null)return {kind:'await-receipt',orderId}
+  if(first.status!=='received' || first.expected!==first.received || !itemId ||
+    draft.state!=='read' || draft.orderId!==orderId || draft.unallocated!==unallocated ||
+    draft.unit!==work.unit || draft.quality?.available!==work.available ||
+    draft.preparation?.purchase_order_id!==orderId || draft.preparation.line.item_id!==itemId)return hold
+  return {kind:'review-next',orderId}
+}
+
+// Keep the real next action in the signed-in example. Evaluate the same
+// quantities without that priority only as a labelled synthetic contrast.
+function checkPriority(work,current,booking,expected){
+  const actual=allocationStep(work,current,booking)
+  if(work.priority){
+    check(same(actual,work.priority) && actual.party===current.party && actual.action===current.next,
+      'one existing priority, with its original owner and target')
+  }else check(same(actual,expected),'selected next review')
+  const isolated={...work,priority:null}
+  check(same(allocationStep(isolated,current,booking),expected),'separate balance-only comparison')
+  return actual.kind
 }
 
 async function isolatedActors(databases){
@@ -128,7 +183,7 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
     return proposed.input
   }
   async function assignment(booked){
-    await compareAllocation(staff,dealId,orderId,order.spec_revision,60,booked)
+    return compareAllocation(staff,dealId,orderId,order.spec_revision,60,booked)
   }
   // Direct plans already consume 60 approved units. A second allocation
   // to stock must fit the remaining 40, including concurrent receipts.
@@ -216,15 +271,28 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
       plan.id===shipmentId && plan.expected===observed.expectedQuantity && plan.status===observed.status &&
       plan.received===observed.receivedQuantity && plan.shippedOn===null && plan.etaOn===null,
       'the first PO booking has no recorded transport dates')
-    await assignment(20)
+    const work=await assignment(20)
     const next=await readPurchaseInboundAllocation(staff,dealId,orderId,readInboundQuality)
     if(itemId){
       check(next.state==='read' && next.unallocated===20 && next.quality?.available===20 &&
         same(next.preparation,onFile(itemId)),
         'only the first posted receipt identifies the item for the remaining carton')
     }else held(next)
+    const booking={receipt:observed,lineId,itemId,draft:next}
+    const kind=itemId?'review-next':'await-receipt'
+    const actual=checkPriority(work,current,booking,{kind,orderId})
+    const noTask={...work,priority:null}
+    check(same(allocationStep(noTask,current,{...booking,receipt:{state:'held',canResend:false}}),
+      {kind:'review',orderId:null}),'no reason or retry inferred from a missing receipt')
+    if(itemId){
+      check(same(allocationStep({...noTask,approved:92,available:12},current,booking),
+        {kind:'quality',orderId}),'a smaller QC balance cannot authorize the outstanding carton')
+      check(same(allocationStep(noTask,current,{...booking,itemId:uuid()}),
+        {kind:'review',orderId:null}),'a different item cannot continue the booking')
+    }
     check(same(observed,await readPurchaseInboundReceipt(staff,dealId,orderId,key)),
       'same receipt before and after the assignment review')
+    console.log('PASS HQ selected work / actual',actual,'without priority (synthetic)',kind,'no ETA, no resend')
     console.log('PASS HQ first warehouse booking / 20 remaining, shipment unknown,',
       itemId?'first 20 received, same item available for review':'no receipt or item yet, do not schedule again')
   }
@@ -683,11 +751,22 @@ export async function verifyPairStock({staff,colleague,client,foreign,company,de
   check(first!==second,'one dedicated stock item for each PO')
   async function byOrder(index,booked){
     const {orderId,specRevision}=orders[index]
-    await compareAllocation(staff,dealId,orderId,specRevision,0,booked)
+    return compareAllocation(staff,dealId,orderId,specRevision,0,booked)
   }
-  await byOrder(1,100)
-  await byOrder(0,80)
-  await byOrder(1,100)
+  const full=await byOrder(1,100)
+  const firstPartial=await byOrder(0,80)
+  const fullAgain=await byOrder(1,100)
+  const selectionView=await readCaseShipment(staff,{id:dealId,order:full.orderId})
+  check(same(full,fullAgain) && full.unallocated===0 && firstPartial.unallocated===20 &&
+    selectionView.state==='read' && selectionView.orders.length===2 &&
+    selectionView.orders.some(o=>o.orderId===firstPartial.orderId && o.specRevision===firstPartial.specRevision &&
+      o.unallocated===20),'other PO remains fully assigned across the selection')
+  const action=checkPriority(full,selectionView,null,{kind:'select',orderId:firstPartial.orderId})
+  const foreignStep=allocationStep(firstPartial,selectionView,null)
+  check(same(foreignStep,{kind:'review',orderId:null}),'the selected order cannot adopt the other balance')
+  check(issued[0].order_no && issued[1].order_no!==issued[0].order_no && issued[0].id===firstPartial.orderId,
+    'existing PO number available for the separate order selection')
+  console.log('PASS HQ two PO focus / actual',action,'without priority (synthetic) select 20 on other PO, no booking')
   const held={state:'held',canResend:false}
   for(const db of [client,colleague,foreign])check(same(
     await readPurchaseInboundReceipt(db,dealId,issued[1].id,fullKey),held),'receipt remains with the assigned staff')
