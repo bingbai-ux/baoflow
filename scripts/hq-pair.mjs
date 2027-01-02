@@ -657,26 +657,47 @@ function supplyExample(){
   const colleague=await actor('colleague','sales')
   await deliverPair({admin,staff,client,factory,page,company,dealId,orders,media,uuid,date,warehouse:true,
     afterFirst:async()=>{throw Error('Unexpected direct delivery')}})
-  async function bookFull(number:string){
-    // Sign in afresh through the staff form; do not reuse the data setup's
-    // active browser session to access the warehouse control.
+  async function compareScreens(rows:{id:string;order_no:string;snapshot:{item_name:string}}[]){
+    // Fresh form login. All warehouse bookings here have already been
+    // supplied by the isolated fixture. This route only reads the balances.
     await limitDesk(context)
     await access.role('staff')
     const item=page.getByRole('table',{name:'案件一覧',exact:true}).locator('a#case-'+dealId)
     await expect(item).toHaveAccessibleName('コーヒースタンド 紙カップ')
-    const path=detail+'?step=11&from=%2F'
+    const root='http://127.0.0.1:3200',path=detail+'?step=11&from=%2F'
     await expect(item).toHaveAttribute('href',path)
     await item.click()
-    await expect(page).toHaveURL('http://127.0.0.1:3200'+path)
-    await expect(page.locator('header.work-top summary[aria-label="アカウント"]')).toHaveAttribute('title','合成 staff')
-    const button=btn(number+' を入庫予定にする')
-    await expect(button).toHaveCount(1)
-    await expect(button).toBeEnabled()
-    await button.click()
-    await expect(btn('入庫予定を保存済み')).toBeDisabled()
-    console.log('PASS HQ full receipt / staff login, case list, verified whole PO, one click, no quantity or date input')
+    await expect(page).toHaveURL(root+path)
+    const account=page.locator('header.work-top summary[aria-label="アカウント"]')
+    await expect(account).toHaveAttribute('title','合成 staff')
+    const desk=page.getByRole('group',{name:'発注ごとに検品・出荷を確認',exact:true})
+    await expect(desk.getByRole('article')).toHaveCount(2)
+    const route=(i:number)=>detail+'/shipping?order='+rows[i].id
+    for(const [index,row] of rows.entries()){
+      const card=desk.getByRole('article').filter({hasText:row.order_no})
+      await expect(card.getByRole('link',{name:'出荷条件・便・検収を開く',exact:true})).toHaveAttribute('href',route(index))
+    }
+    await expect(desk.getByRole('button',{name:/入庫予定/})).toHaveCount(0)
+    await desk.locator('a[href="'+route(1)+'"]').click()
+    const menu=page.getByRole('navigation',{name:'発注を選択',exact:true})
+    const panel=page.getByRole('region',{name:'製造ロット・出荷・検収',exact:true})
+    async function selected(index:number,reserved:number){
+      await expect(page).toHaveURL(root+route(index))
+      await expect(account).toHaveAttribute('title','合成 staff')
+      const active=menu.locator('a[aria-current="page"]')
+      await expect(active).toHaveAttribute('href',route(index))
+      await expect(active).toHaveText(rows[index].order_no+'・'+rows[index].snapshot.item_name)
+      await expect(panel).toContainText('発注 100個 ／ 検品承認 100個 ／ 配送・倉庫への割当 '+reserved+'個')
+      await expect(panel.getByRole('button',{name:/入庫予定/})).toHaveCount(0)
+    }
+    await selected(1,100)
+    await menu.locator('a[href="'+route(0)+'"]').click()
+    await selected(0,80)
+    await menu.locator('a[href="'+route(1)+'"]').click()
+    await selected(1,100)
+    console.log('PASS HQ same case / normal staff login, two purchases, selected allocated 100, 80, 100. No booking button.')
   }
-  const stock=await verifyPairStock({staff,colleague,client,foreign,company,dealId,agreementId,orders,today:date(),uuid,readCaseAtClose,bookFull})${supplyScreen?`
+  const stock=await verifyPairStock({staff,colleague,client,foreign,company,dealId,agreementId,orders,today:date(),uuid,readCaseAtClose,compareScreens})${supplyScreen?`
   const {withStockScreen}=await import('../hq-supply.mjs')
   await role('staff')
   const cwd=process.cwd()

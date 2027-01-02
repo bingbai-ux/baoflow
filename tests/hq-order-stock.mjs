@@ -589,7 +589,7 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
 
 // Paired fixture only. Use the signed-in salesperson and #9's existing
 // inbound commands. No storage rate, new permission or customer shipment.
-export async function verifyPairStock({staff,colleague,client,foreign,company,dealId,agreementId,orders,today,uuid,readCaseAtClose,bookFull}){
+export async function verifyPairStock({staff,colleague,client,foreign,company,dealId,agreementId,orders,today,uuid,readCaseAtClose,compareScreens}){
   const {ref,actors,through,cutoff}=await isolatedStock({staff,colleague,client,foreign,company,dealId,agreementId,today})
   const salesId=actors.get(staff),buyerId=actors.get(client)
   const profile=await read(staff.from('profiles').select('role').eq('id',salesId).single(),'assigned role')
@@ -638,15 +638,19 @@ export async function verifyPairStock({staff,colleague,client,foreign,company,de
   const fullKey=issued[1].id+':full'
   async function wholeBooking(){
     const selected=issued[1]
-    check(typeof bookFull==='function' && selected.order_no &&
-      rows.filter(row=>row.order_no===selected.order_no).length===1,'choose one exact full-order form')
+    check(typeof compareScreens==='function' && selected.order_no &&
+      rows.filter(row=>row.order_no===selected.order_no).length===1,'verify the full receipt on a single order')
     await compareAllocation(staff,dealId,selected.id,orders[1].specRevision,0,0)
     const existing=await read(staff.from('inbound_shipments').select('id')
       .eq('purchase_order_id',selected.id),'pre-existing full booking')
     check(!existing.length,'do not repeat an existing reservation')
-    // Only this wholly unassigned order uses the normal full-order form.
-    // Never invoke the synthetic partial booking if the UI is unavailable.
-    await bookFull(selected.order_no)
+    // Explicit setup C for the wholly unassigned order. The versioned desk
+    // only links to production and shipping. It cannot create this booking.
+    const booked=await read(staff.rpc('create_inbound_shipment_atomic',{
+      p_input:{purchase_order_id:selected.id,deal_id:dealId,request_key:fullKey,
+        lines:[{item_name:selected.snapshot.item_name,quantity_unit:'個',expected_quantity:100,expected_cartons:5}]},
+      p_shipment_no:'TEST-'+uuid()}),'synthetic full booking')
+    check(booked.success && booked.shipmentId,'full booking setup')
     async function observed(receivedQuantity){
       const original=await read(staff.from('inbound_shipments').select(
         'id,created_by,updated_at,status,inbound_shipment_items(id,expected_quantity,received_quantity,quantity_unit)')
@@ -655,7 +659,7 @@ export async function verifyPairStock({staff,colleague,client,foreign,company,de
       await afterRecord(original.updated_at)
       const [line]=original.inbound_shipment_items
       const status=receivedQuantity===null?'in_transit':'received'
-      check(original.created_by===salesId && original.status===status && original.inbound_shipment_items.length===1 &&
+      check(original.id===booked.shipmentId && original.created_by===salesId && original.status===status && original.inbound_shipment_items.length===1 &&
         line.expected_quantity===100 && line.received_quantity===receivedQuantity && line.quantity_unit==='個',
         'only this salesperson and one full booking')
       const receipt=await readPurchaseInboundReceipt(staff,dealId,selected.id,fullKey)
@@ -688,7 +692,8 @@ export async function verifyPairStock({staff,colleague,client,foreign,company,de
     await readPurchaseInboundReceipt(db,dealId,issued[1].id,fullKey),held),'receipt remains with the assigned staff')
   check(same(await readPurchaseInboundReceipt(staff,dealId,issued[0].id,fullKey),held),
     'the full booking is not transferable to the partial order')
-  console.log('PASS HQ paired warehouse / signed full order booked once, synthetic receipt 100. Selected balances 0 / 20 / 0.')
+  await compareScreens(issued)
+  console.log('PASS HQ paired warehouse / synthetic full booking and receipt 100. Owner lookup, selected balances 0 / 20 / 0.')
   const original=await schedule(issued[0],20,first)
   await afterRecord(original.arrival.updatedAt)
   await byOrder(0,100)
