@@ -418,7 +418,7 @@ async function exercise(withContract){
       const reviewed=await desk(repeat)
       assert.deepEqual([reviewed.canPay,reviewed.bookedJpy,reviewed.selfJpy,reviewed.orders[1].shares],
         [false,4966,2433,[{service:'referral',stage:'confirmed'}]])
-      assert.doesNotMatch(JSON.stringify(reviewed),/partnerId|receiptId|contractId|amountJpy|costJpy/)
+      assert.doesNotMatch(JSON.stringify(reviewed),/partnerId|receiptId|contractId|amountJpy|costJpy|accessUntilMs|displayForMs/)
     }
     // An accounting correction can keep the amount and change only its
     // edition. A result spanning that cut must be withheld until reopened.

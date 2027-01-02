@@ -113,7 +113,7 @@ async function verifyCase(basis){
       estimate:null,costs:{media:{additionalJpy:100,inGrossJpy:0},production:{additionalJpy:12,inGrossJpy:8},
         referral:{additionalJpy:fee,inGrossJpy:60-fee}}})
     assert.ok(!result.canPublish&&!result.canSpend&&!result.canOrder&&!result.canContact)
-    assert.doesNotMatch(JSON.stringify(result),/orderId|journalId|invoiceDigest|publisherId|officeId|settlementId|receiptId|scheduleId|contractId|partnerId|approvalId|checkedMs/)
+    assert.doesNotMatch(JSON.stringify(result),/orderId|journalId|invoiceDigest|publisherId|officeId|settlementId|receiptId|scheduleId|contractId|partnerId|approvalId|checkedMs|accessUntilMs|displayForMs/)
   }
   await reconcile()
   assert.ok(visits>0&&referral.reads.payment>0)

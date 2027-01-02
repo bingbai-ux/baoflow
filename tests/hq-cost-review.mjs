@@ -40,6 +40,7 @@ export function exerciseIssuedCosts(db,sample){
     else{
       assert.ok(result)
       assert.deepEqual(result.lines,lines)
+      assert.ok(Number.isSafeInteger(result.accessUntilMs)&&result.accessUntilMs>Date.now())
       assert.equal(visits-before,2)
       console.log('PASS HQ campaign sources / original manager login plus the same signed invoice. Two rights checks. Synthetic posting only.')
     }
@@ -48,10 +49,11 @@ export function exerciseIssuedCosts(db,sample){
 }
 
 // Same synthetic finance publishers for the in-memory CRM and the
-// disposable server. Both receive only a single issued order at a time.
+// disposable server. Only #19 determines the access deadline from both
+// retained approvals. No date from the sales sample can authorize a view.
 /**
  * @param {import('@supabase/supabase-js').SupabaseClient} db
- * @param {NonNullable<Awaited<ReturnType<import('../src/lib/growth/order-cost.ts').ReadIssuedOrderCosts>>>} sample
+ * @param {Omit<NonNullable<Awaited<ReturnType<import('../src/lib/growth/order-cost.ts').ReadIssuedOrderCosts>>>,'accessUntilMs'>} sample
  * @param {()=>void} visit
  */
 export function publishedExample(db,sample,visit){
