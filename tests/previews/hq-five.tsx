@@ -66,6 +66,33 @@ function Changes({deliver,cancel}:{deliver:(rows:string[])=>void;cancel:()=>void
   </fieldset>
 }
 
+// Read-only examples inside the handoff. Viewing another point in time
+// never changes the selected direct delivery or enables an approval.
+function WarehouseReview(){
+  const [received,setReceived]=useState(false)
+  const selected=warehousePlan[received?2:1]
+  const approved=100
+  const remaining=approved-scopeOf('direct').amount-selected.booked
+  return <>
+    <div className="five-time" role="group" aria-label="初回の入庫前後を比べる">
+      <button type="button" aria-pressed={!received} onClick={()=>setReceived(false)}>W-01 入庫前</button>
+      <button type="button" aria-pressed={received} onClick={()=>setReceived(true)}>W-01 入庫後</button>
+    </div>
+    <div className="five-balance" aria-live="polite" aria-atomic="true">
+      <b>{received?'営業が次の20個の予定を確認':'初回20個の入庫記録待ち'}</b>
+      <p>未割当 {selected.unallocated}個　検品承認残 {remaining}個</p>
+      <span>{received?'同じ品目に W-02 を追加する準備ができます。':'輸送日は未確認です。次の便はまだ手配しません。'}</span>
+    </div>
+    <table className="five-bookings" aria-label="入庫予定を登録した時点ごとの数量">
+      <thead><tr><th scope="col">発注 PO-35</th><th scope="col">予定累計</th><th scope="col">入庫済み</th><th scope="col">未割当</th></tr></thead>
+      <tbody>{warehousePlan.map(row=><tr key={row.label} aria-current={selected===row?'step':undefined}>
+        <th scope="row">{row.label}</th><td>{row.booked}個</td><td>{row.received}個</td><td>{row.unallocated}個</td>
+      </tr>)}</tbody>
+    </table>
+    <small>検品承認は{approved}個。入庫予定だけでは在庫は増えません。</small>
+  </>
+}
+
 function Detail({state,cup}:{state:Exercise;cup:Cup}){
   const {step,showPrice,operator,buyer,stock,showPo}=display(state)
   const {id}=step,customerOrOffice=operator||buyer
@@ -109,6 +136,14 @@ function Detail({state,cup}:{state:Exercise;cup:Cup}){
           <div><dt>発注前の前受分</dt><dd>1,394 円</dd></div><div><dt>納品後の残額</dt><dd>1,393 円</dd></div></dl>
       </details>
     </div>}
+    {id==='contract'&&<details className="five-spec"><summary>ログイン後の戻り先</summary>
+      <ol className="five-return">
+        <li><b>同じ画面からログイン</b><span>発注後に「顧客ポータルで支払条件を確認」を開きます。</span></li>
+        <li><b>マイページで紙カップを選択</b><span>「見積を確認して回答」から、見積 I-07-Q の金額と支払条件を確認し、本人が承認します。</span></li>
+        <li><b>「見積・請求」で請求 I-07 を開く</b><span>振込後に「請求と申告履歴を確認」から前受分を申告します。</span></li>
+      </ol>
+      <small>見本では書類名と手順だけを表示します。</small>
+    </details>}
     {id==='firstProof'&&<div className="five-evidence"><b>対象</b><span>校正 V1</span>
       <b>修正依頼</b><span>ロゴを正面中央に移してください。</span></div>}
     {['revise','proof','sign'].includes(id)&&<div className="five-evidence">
@@ -153,15 +188,7 @@ function Detail({state,cup}:{state:Exercise;cup:Cup}){
       }}><summary>{id==='handover'?'注文全体と倉庫の入庫予定':'注文全体の内訳'}</summary>
       <p>合計100個　20個入り × 5箱</p>
       <p>直送60個（3箱）と倉庫分40個（入庫時2箱）です。</p>
-      {id==='handover'&&operator&&<>
-        <table className="five-bookings" aria-label="入庫予定を登録した時点ごとの数量">
-          <thead><tr><th scope="col">発注 PO-35</th><th scope="col">予定累計</th><th scope="col">入庫済み</th><th scope="col">未割当</th></tr></thead>
-          <tbody>{warehousePlan.map(row=><tr key={row.label}>
-            <th scope="row">{row.label}</th><td>{row.booked}個</td><td>{row.received}個</td><td>{row.unallocated}個</td>
-          </tr>)}</tbody>
-        </table>
-        <small>入庫予定だけでは在庫は増えません。W-01 の入庫記録を待ち、同じ品目と分かってから、営業が残り20個の予定を確認します。</small>
-      </>}
+      {id==='handover'&&operator&&<WarehouseReview/>}
       {scope.amount===10&&<p>今回の10個は倉庫分の一部です。注文数には加算しません。</p>}
     </details>}
     {warehouse&&id==='release'&&<details className="five-spec"><summary>入庫時の記録</summary>
