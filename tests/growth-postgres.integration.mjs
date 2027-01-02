@@ -1434,21 +1434,32 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
           return {key,version:1,permission:'allowed',approved:audience,recorded:audience,
             attempt:null,manual:null,linkId:null,invalidated:revoked.signal}
         }}}
-      const consult=createAssignedSalesCase(async(login,selected)=>{
+      const {readCaseSalesRecord}=require('../src/lib/growth/operations-sales.ts')
+      /** @type {import('../src/lib/growth/operations-sales.ts').SalesOperationSource} */
+      const contactSource=async(login,selected)=>{
         const owner=await resolveSales(login,selected,left,readers.communication,readers.scheduledContact)
         return owner&&{...owner,delivery:null}
-      },fresh.identify)
+      }
+      const consult=createAssignedSalesCase(contactSource,fresh.identify)
+      /** @type {import('../src/lib/growth/operations-sales.ts').CaseOperationSource} */
+      const route=(actor,id)=>actor===assignment.ownerId&&id===dealId?contactSource:null
+      /** @param {{identify: typeof import('../src/lib/leads/repository.ts').staffForLeads}} session */
+      const readRecord=session=>readCaseSalesRecord(dealId,route,session.identify)
       const contact=()=>consult({action:'communication',dealId})
       const original=await contact()
       assert.ok('history' in original)
       assert.deepEqual(original.history,{link:null,submission:null,arrival:null,reply:null,manual:null})
       assert.deepEqual([original.canSend,original.canRetry,original.canContact,original.canOrder],[false,false,false,false])
+      const savedCase={...safe,state:'recorded',leadId:lead.leadId,leadVersion:revision,dueOn:form.dueOn,
+        handoff:handoffId,schedule:{state:'saved',requestId},canSend:false,canRetry:false}
+      assert.deepEqual(await readRecord(fresh),{...savedCase,history:original.history})
       step='case / withdrawing the contact match hides history but keeps both saved numbers'
       match.abort()
       const hidden=await contact()
       assert.ok('history' in hidden)
       assert.deepEqual([hidden.state,hidden.history,hidden.canSend,hidden.canRetry],['hold',null,false,false])
       assert.deepEqual(await consult({action:'receipts',dealId}),observed)
+      assert.deepEqual(await readRecord(fresh),{...savedCase,history:null})
       step='case / the assigned case sees the saved schedule after both reply losses'
       assert.deepEqual(await caseNext(fresh),{...safe,canSend:false,status:'review',reminder:null,
         next:{party:'us',action:'相談に記録した次の対応を確認',dueOn:form.dueOn,zone:'Asia/Tokyo',
@@ -1475,6 +1486,7 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
         assert.deepEqual(await ordinary(recipient),inaccessible)
         assert.deepEqual(await ordinary(fresh),{...inaccessible,reason:'changed',section:{kind:'missing'}})
         for(const actor of [fresh,recipient]){
+          assert.deepEqual(await readRecord(actor),denied)
           const result=await caseNext(actor)
           assert.equal(result.status,'hold')
           assert.equal(result.next,null)

@@ -308,12 +308,13 @@ export function bindIssuedCommunication(source:CommunicationIssuers|ReceiptSourc
 export type ScheduledContact=Version & Readonly<{key:Key;scheduleId:string;rightsUntil:string}>
 type SavedContactReader=(target:CrmTarget)=>Promise<ScheduledContact|null>
 async function scope(reader:CommunicationReader,actorId:string,dealId:string,
-  saved:SavedContactReader|undefined,pins:AbortSignal[]){
+  saved:SavedContactReader|undefined,pins:AbortSignal[],scheduledOnly:boolean){
   const db=await reader.ownerDb(actorId)
   check(db)
   const target=await assignedCrmTarget(db,actorId,dealId)
   const {source}=await readCrmFields(db,{actorId,role:'sales'},target)
   const job=await assignedCaseDraft(db,dealId,actorId)
+  if(scheduledOnly)check(!job)
   if(!job&&saved){
     const row=await saved(structuredClone(target))
     check(row&&canonicalId(row.scheduleId)&&Number.isSafeInteger(row.revision)&&row.revision>0)
@@ -461,12 +462,15 @@ type Observation={
   // inside the server's version check, never in the visible history.
   follow?:{key:Key;pin:(guard:CommunicationGuard,edition:string)=>void}
 }
+export type RecordedObservation={
+  scheduleId:string;handoffId:string;retain:(guard:CommunicationGuard)=>void
+}
 
 export function createCommunicationInbox(reader:CommunicationReader|null=null,identify=staffForLeads,
   saved?:SavedContactReader){
   const hold={...restrictions,state:'hold',history:null,next:'担当・利用許可・連絡記録を再確認'} as const
-  async function review(dealId:string,expected?:CommunicationEdition,observe?:Observation){
-    if(typeof window!=='undefined'||!reader||!canonicalId(dealId))return hold
+  async function review(dealId:string,expected?:CommunicationEdition,observe?:Observation|RecordedObservation){
+    if(typeof window!=='undefined'||!reader||!canonicalId(dealId)||observe&&'scheduleId' in observe&&!saved)return hold
     try{
       const source=reader,original=reader.original
       const first=await identify()
@@ -475,12 +479,15 @@ export function createCommunicationInbox(reader:CommunicationReader|null=null,id
       // The schedule route is read-only. Never use it as an unsent
       // concession, a current draft or an instruction to the case inbox.
       const grants:AbortSignal[]=[]
-      const readScope=()=>scope(source,actor,dealId,observe?undefined:saved,grants)
+      const activeDraft=observe&&'handoff' in observe?observe:undefined
+      const readScope=()=>scope(source,actor,dealId,activeDraft?undefined:saved,grants,!!observe&&!activeDraft)
       const start=structuredClone(await readScope())
       if(expected)check(start.source.version===expected.leadVersion&&
         start.source.evidenceVersion===expected.evidenceVersion)
-      if(observe)check(same(observe.handoff,start.review))
-      if(observe?.follow)check(same(observe.follow.key,start.key))
+      if(observe&&'scheduleId' in observe)check(!start.review&&start.scheduleId===observe.scheduleId&&
+        start.key.draftId===observe.handoffId)
+      if(activeDraft)check(same(activeDraft.handoff,start.review))
+      if(activeDraft?.follow)check(same(activeDraft.follow.key,start.key))
       const file=await reader.original(structuredClone(start.key))
       check(file&&same(file.key,start.key))
       const {invalidated}=file
@@ -527,7 +534,7 @@ export function createCommunicationInbox(reader:CommunicationReader|null=null,id
       check(await reread())
       observe?.retain?.({current:active,reread})
       if(operations.status!=='hold'&&Object.values(current).every(value=>value===null))
-        observe?.follow?.pin({current:active,reread},version)
+        activeDraft?.follow?.pin({current:active,reread},version)
       check(active())
       const stopped=current.submission==='attempting'||current.submission==='unknown'||current.submission==='rejected'||
         current.arrival==='undelivered'||current.submission==='accepted'&&!current.arrival||

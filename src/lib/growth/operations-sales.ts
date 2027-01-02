@@ -1,7 +1,7 @@
 import { isPartner, type Channel, type Source } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
-import type { CommunicationGuard } from './communication'
+import type { CommunicationEdition, CommunicationGuard } from './communication'
 import { CrmReadError, readCrmFields } from './crm'
 import type { Transaction } from './crm-save'
 import { readAccountOperation, readSalesBrief, readSalesIntake } from './intake'
@@ -73,6 +73,80 @@ function review(leadId:string,action:string,reason:string,dueOn:string|null):Nex
 // only receive fixed guidance, never the instruction, draft or private notes.
 export function bindSalesOperation(resolve:SalesOperationSource){
   return (session:Session,deal:Deal,identify:typeof staffForLeads)=>salesTask(resolve,session,deal,identify,false)
+}
+
+// Pin one assignment for all receipt and contact reads. Neither this
+// review nor the case's next instruction needs a delivery concession.
+function readOnlySales(source:NonNullable<Awaited<ReturnType<SalesOperationSource>>>,actor:string,dealId:string){
+  if('ownerId' in source&&source.ownerId!==actor||'dealId' in source&&source.dealId!==dealId)
+    throw new CrmReadError('mismatch')
+  const {current,db,policy,communication,scheduledContact}=source
+  const grants=new Set<AbortSignal>()
+  let assignment:string|undefined
+  const services=connectAssignedSales({...source,ownerId:actor,dealId,delivery:null,current(a){
+    assignment??=stableRecord(a)
+    if(source.current!==current||assignment!==stableRecord(a))throw new CrmReadError('mismatch')
+    const signal=source.current(a)
+    grants.add(signal)
+    return signal
+  }})
+  function valid(){
+    requireActive(...grants)
+    return source.current===current&&source.db===db&&source.policy===policy&&policy.disabled===false&&
+      (!('ownerId' in source)||source.ownerId===actor)&&(!('dealId' in source)||source.dealId===dealId)&&
+      source.communication===communication&&source.scheduledContact===scheduledContact
+  }
+  // Both the private record and the summary use this same assignment.
+  // An attributed reply never replaces the action saved in the enquiry.
+  async function record(login:typeof staffForLeads,expected:CommunicationEdition&{
+    dueOn:string|null;phase?:string;handoffId?:string
+  }){
+    const saved=await services.receipts()
+    const {target,receipt,dueOn}=saved
+    if(receipt.schedule.state!=='saved'||target.dealId!==dealId||target.lead.version!==expected.leadVersion||
+      target.evidenceVersion!==expected.evidenceVersion||!dueOn||dueOn!==expected.dueOn||
+      expected.handoffId!==undefined&&receipt.handoff.requestId!==expected.handoffId||!valid())return null
+    let contact:CommunicationGuard|undefined
+    const correspondence=communication&&scheduledContact?await services.communication(login,expected,{
+      handoffId:receipt.handoff.requestId,scheduleId:receipt.schedule.requestId,retain:guard=>{contact=guard},
+    }):null
+    // Losing only an attribution must not erase a saved pair. Read the
+    // exact pair again after checking the owner: a new admission can
+    // supersede the follow without another #9 revision.
+    const latest=await readSalesIntake(target,login)
+    if(latest.status!=='checked'||latest.permission!=='allowed'||latest.leadVersion!==expected.leadVersion||
+      latest.evidenceVersion!==expected.evidenceVersion||latest.dueOn!==dueOn||
+      expected.phase!==undefined&&latest.phase!==expected.phase||!await login()||!valid()||
+      stableRecord(saved)!==stableRecord(await services.receipts())||!await login()||!valid())return null
+    return {state:'recorded',leadId:target.lead.leadId,leadVersion:target.lead.version,dueOn,
+      handoff:receipt.handoff,schedule:receipt.schedule,history:contact?.current()?correspondence?.history??null:null,
+      canSend:false,canRetry:false,canContact:false,canOrder:false} as const
+  }
+  return {services,grants,valid,record}
+}
+
+// Private, read-only case history. The caller can name the case only.
+// Use the same server route as createCaseNext. Do not reopen a draft,
+// select a different desk or combine separate logins to reconstruct it.
+export async function readCaseSalesRecord(dealId:string,assignment:CaseOperationSource|null,identify=staffForLeads){
+  const held={state:'hold',action:null} as const
+  if(typeof window!=='undefined'||!assignment||!canonicalId(dealId))return held
+  try{
+    const session=await identify()
+    if(!session||!canonicalId(session.actor))return held
+    const {actor}=session
+    const login=async()=>{
+      const current=await identify()
+      return current?.actor===actor?current:null
+    }
+    const intake=await readSalesIntake(dealId,login)
+    if(intake.status!=='checked'||intake.permission!=='allowed')return held
+    const route=await assignment(actor,dealId)
+    if(typeof route!=='function')return held
+    const source=await route(session,dealId)
+    if(!source||!await login())return held
+    return await readOnlySales(source,actor,dealId).record(login,intake)??held
+  }catch{return held}
 }
 
 type Section={kind:'missing'|'check'|'contact-stopped'}|{kind:'sales';source:Source;channel:Channel}
@@ -187,16 +261,8 @@ async function salesTask(resolve:CaseSource,session:Session,deal:Deal,
   // A pre-bound runtime can check its current registered ticket. Recovering
   // a prior follow requires its separate live source, never the directory.
   const source=typeof resolve==='function'?await resolve(session,dealId):null
-  if(source&&('ownerId' in source&&source.ownerId!==actor||'dealId' in source&&source.dealId!==dealId))return null
-  const current=source?.current,grants=new Set<AbortSignal>()
-  let assignment:string|undefined
-  const services=source&&connectAssignedSales({...source,ownerId:actor,dealId,delivery:null,current(a){
-    assignment??=stableRecord(a)
-    if(source.current!==current||assignment!==stableRecord(a))throw new CrmReadError('mismatch')
-    const signal=source.current(a)
-    grants.add(signal)
-    return signal
-  }})
+  const desk=source&&readOnlySales(source,actor,dealId)
+  const services=desk?.services
   const runtime=typeof resolve==='function'?services?.runtime:resolve
   if(!runtime||!await login()||runtime.policy.disabled!==false)return null
   const db=await runtime.ownerDb(actor)
@@ -218,7 +284,7 @@ async function salesTask(resolve:CaseSource,session:Session,deal:Deal,
   if(original.ownerId!==actor||target.dealId!==dealId||target.lead.clientId!==deal.client_id)return null
   if(expected&&(expected.leadId!==target.lead.leadId||
     expected.version!==target.lead.version+Number(!first.current)))return null
-  const live=source?AbortSignal.any([...grants]):
+  const live=desk?AbortSignal.any([...desk.grants]):
     await db.transaction(tx=>runtime.storage.registry.pin(tx,structuredClone(original)))
   requireActive(live)
   let contact:CommunicationGuard|undefined
@@ -249,27 +315,14 @@ async function salesTask(resolve:CaseSource,session:Session,deal:Deal,
       })
       if(!same)return operationsHold('changed')
     }else{
-      // After a lost save reply, recover only the already committed pair.
-      // Recheck the owner's queue date against the exact follow event.
-      const saved=await services?.receipts()
-      if(!saved||saved.receipt.handoff.requestId!==original.requestId||
-        saved.receipt.schedule.state!=='saved'||saved.dueOn!==candidate.next?.dueOn)
-        return operationsHold('changed')
-      const intake=await readSalesIntake(saved.target,login)
-      if(intake.status!=='checked'||intake.permission!=='allowed'||intake.dueOn!==saved.dueOn||
-        intake.leadVersion!==target.lead.version+1||intake.evidenceVersion!==target.evidenceVersion)
-        return operationsHold('changed')
+      const saved=await desk?.record(login,{leadVersion:target.lead.version+1,evidenceVersion:target.evidenceVersion,
+        handoffId:original.requestId,dueOn:candidate.next?.dueOn??null})
+      return saved?.leadId===target.lead.leadId?candidate:operationsHold('changed')
     }
     if(live.aborted||!await login())return operationsHold('changed')
     if(contact&&(!contact.current()||!await contact.reread()||!await login()||!contact.current()))
       return operationsHold('changed')
-    // A new admission can supersede the saved follow without another #9
-    // revision while its queue date and consent are being read.
-    if(!first.current&&stableRecord(await db.transaction(load))!==stableRecord(first))
-      return operationsHold('changed')
-    requireActive(...grants)
-    if(live.aborted||runtime.policy.disabled!==false||source&&(source.current!==current||
-      source.policy.disabled!==false||source.db!==db))
+    if(live.aborted||runtime.policy.disabled!==false||desk&&!desk.valid())
       return operationsHold('changed')
     return candidate
   }

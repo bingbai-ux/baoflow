@@ -4,6 +4,7 @@ import { bindCommunicationRecords,bindFactoryLinkMatch,bindIssuedCommunication,c
   type CommunicationGuard, type CommunicationIssuers, type CommunicationReader, type CommunicationSources,
   type FactoryReplyRecords } from '../src/lib/growth/communication'
 import { createSalesCase } from '../src/lib/growth/sales-case'
+import { createCaseNext,readCaseSalesRecord, type CaseOperationSource } from '../src/lib/growth/operations-sales'
 import { bindSalesFollow } from '../src/lib/growth/sales-follow'
 import type { SalesRuntime } from '../src/lib/growth/workflow'
 import { bindIssuedSales, connectAssignedSales, createAssignedSalesCase, type AssignedSales } from '../src/lib/growth/sales-owner'
@@ -67,8 +68,9 @@ function exercise(scheduled=false){
     },
     from(table:string){
       const rows:Record<string,unknown>={
-        profiles:{role:s.role},sales_lead_deals:{lead_id:lead.leadId,linked_by:actorId,linked_at:date(-500)},
-        sales_lead_queue:{owner_id:s.owner,client_id:lead.clientId,version,phase:'deal',due_on:dueOn},
+        profiles:{role:s.role},sales_lead_deals:{lead_id:lead.leadId,linked_by:actorId,linked_at:date(-500),
+          channel:'assisted',term_revision:null},
+        sales_lead_queue:{owner_id:s.owner,client_id:lead.clientId,version,phase:'deal',due_on:dueOn,source:'web'},
         sales_leads:{version,created_by:actorId,created_at:date(-900),qualified_at:date(-700)},
         sales_lead_events:{version:3,actor_id:actorId,action:'project',created_at:date(-500)},
         sales_lead_cases:{archived:false,mismatched:false,missing_evidence:false,quoted:false,agreed:false,
@@ -645,8 +647,21 @@ test('営業受付 | 予定保存後も元の引取と発注だけで受付・�
       async match(){return {...issued,matchedBy:actorId,updatedAt:reply.updatedAt,
         mail:{...reply.inbound,communication_id:reply.id}}},
     }}
-  const consult=createAssignedSalesCase(async()=>bindIssuedSales(assignment,()=>source),identify)
+  const resolve=async()=>bindIssuedSales(assignment,()=>source)
+  const consult=createAssignedSalesCase(resolve,identify)
   const read=()=>consult({action:'communication',dealId})
+  const route:CaseOperationSource=(actor,selected)=>actor===actorId&&selected===dealId?resolve:null
+  const record=()=>readCaseSalesRecord(dealId,route,identify)
+  const page=()=>createCaseNext(null,identify,{includeOrigin:true,assignment:route})(dealId)
+  const summary={status:'review',canSend:false,canContact:false,canOrder:false,reminder:null,
+    section:{kind:'sales',channel:'assisted',source:'web'},next:{party:'us',action:'相談に記録した次の対応を確認',
+      reason:'営業担当が記録した次の対応',dueOn:'2027-02-04',zone:'Asia/Tokyo',path:'/leads/'+lead.leadId}}
+  const hidden={state:'hold',action:null}
+  const saved={...restrictions,state:'recorded',leadId:lead.leadId,leadVersion:4,dueOn:'2027-02-04',
+    handoff:{state:'saved',requestId:key.draftId},schedule:{state:'saved',requestId:scheduleId},history:null}
+  assert.deepEqual(await readCaseSalesRecord(dealId,()=>'ordinary',identify),hidden)
+  assert.deepEqual(await record(),saved)
+  assert.deepEqual(await page(),summary)
   assert.deepEqual(await read(),denied)
   assert.equal(s.reads,0)
   source.scheduledContact=async ids=>{
@@ -656,12 +671,27 @@ test('営業受付 | 予定保存後も元の引取と発注だけで受付・�
   const found={...restrictions,state:'review',next:'案件の連絡履歴を確認',
     history:{...empty,submission:'accepted',arrival:'delivered',reply:'matched'}}
   assert.deepEqual(await read(),found)
+  assert.deepEqual(await record(),{...saved,history:found.history})
+  const before=s.reads
+  // Use the verified record on the case, without giving the summary any
+  // receipt IDs, contact history, personal instructions or second action.
+  assert.deepEqual(await page(),summary)
+  assert.ok(s.reads>before)
   observed=id(980)
   assert.deepEqual(await read(),denied)
+  assert.deepEqual(await record(),saved)
   observed=scheduleId
   s.recent=[{...task,subjectId:id(981)}]
   assert.deepEqual(await read(),denied)
   s.recent=[task]
+  for(const [change,expected] of [[()=>s.owner=reviewer.actorId,hidden],
+    [()=>s.permission='stopped',hidden],[()=>revision++,saved]] as const){
+    const last:number=s.reads+2
+    s.change=()=>{if(s.reads===last)change()}
+    assert.deepEqual(await record(),expected)
+    assert.equal(s.reads,last)
+    Object.assign(s,{owner:actorId,permission:'allowed'})
+  }
   for(const change of [()=>revision++,()=>s.owner=reviewer.actorId,()=>s.permission='stopped',()=>s.role='admin',
     ()=>linked.abort()]){
     const second:number=s.reads+2
@@ -672,6 +702,11 @@ test('営業受付 | 予定保存後も元の引取と発注だけで受付・�
   }
   assert.deepEqual(await consult({action:'receipts',dealId}),{state:'receipts',
     handoff:{state:'saved',requestId:key.draftId},schedule:{state:'saved',requestId:scheduleId}})
+  assert.deepEqual(await record(),saved)
+  assert.deepEqual(await page(),summary)
+  assigned.abort()
+  assert.deepEqual(await record(),hidden)
+  assert.equal((await page()).next,null)
   assert.equal(forbidden,0)
   assert.ok(s.sql.every(sql=>!/(?:for update|insert into|update bao|save_sales_lead|->'draft')/i.test(sql)))
 })

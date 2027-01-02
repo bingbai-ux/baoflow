@@ -3,7 +3,7 @@
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
 import { bindIssuedCommunication, createCommunicationInbox, type CommunicationEdition,
-  type CommunicationReader, type ScheduledContact } from './communication'
+  type CommunicationReader, type RecordedObservation, type ScheduledContact } from './communication'
 import { CrmReadError } from './crm'
 import { transactionPins, type Transaction } from './crm-save'
 import { readSalesIntake } from './intake'
@@ -500,13 +500,13 @@ export function connectAssignedSales(source:AssignedSales){
   // A new workflow per read keeps the archive and the session scoped to
   // this owner. No receipt, recipient or delivery decision from the caller.
   const {scheduledContact}=source
-  function communication(identify=staffForLeads,expected?:CommunicationEdition){
+  function communication(identify=staffForLeads,expected?:CommunicationEdition,observe?:RecordedObservation){
     const login=async()=>{
       const staff=await identify()
       return staff?.actor===ownerId?staff:null
     }
     const workflow=createSalesWorkflow(runtime,login)
-    if(!scheduledContact||!original)return workflow.communication.review(dealId,expected)
+    if(!scheduledContact||!original)return workflow.communication.review(dealId,expected,observe)
     return createCommunicationInbox({
       ownerDb:runtime.ownerDb,salesResult:workflow.inbox.salesResult,original,
     },login,async target=>{
@@ -522,7 +522,7 @@ export function connectAssignedSales(source:AssignedSales){
         source.policy.disabled===false&&row.scheduleId===schedule.requestId&&row.key.receivedAt===handed&&
         row.key.draftId===handoff.requestId&&same(row.key.target,assignment.target))
       return {...row,invalidated:AbortSignal.any([row.invalidated,revoked])}
-    }).review(dealId,expected)
+    }).review(dealId,expected,observe)
   }
   return {runtime:scoped,follow:delivery?follow:null,communication,receipts}
 }
