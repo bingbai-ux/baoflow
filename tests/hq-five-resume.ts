@@ -31,7 +31,7 @@ export async function watchOtherQuote(page:Page,staff:SupabaseClient,client:Supa
   async function reconcile(invoiceId:string,reportId?:string){
     const {data:docs,error}=await client.rpc('phase1_customer_documents',{p_active_only:false})
       .select('id,deal_id,company_id,stage,number,total')
-    if(error||!docs||docs.length!==3||!same(await readOther(),baseline))throw Error()
+    if(error||!Array.isArray(docs)||docs.length!==3||!same(await readOther(),baseline))throw Error()
     for(const [id,deal,stage,number] of [
       [signed.id,dealId,'approved',signed.snapshot.number],
       [invoiceId,dealId,reportId?'pending':'invoice',invoiceNumber],
