@@ -56,6 +56,15 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
         assert.match(await job.innerText(),/良品19個・再検収で1個/)
         assert.doesNotMatch(await job.innerText(),/合計100個/)
       }
+      if(s.id==='contract'){
+        assert.match(await doc.innerText(),/請求 I-07/)
+        assert.match(await job.innerText(),/発注後にログインし、見積 I-07-Q の金額と支払条件を最終確認/)
+        assert.match(await page.locator('.five-handoff').innerText(),/ログインと見積承認後の例/)
+      }
+      if(s.id==='report'){
+        assert.match(await page.locator('.five-incoming').innerText(),/本人が見積 I-07-Q を承認した後の例/)
+        assert.match(await job.innerText(),/ログインと見積の承認操作を省いています/)
+      }
       if(['bank','report'].includes(s.id)){
         assert.match(await job.locator('.five-note').first().innerText(),/1,394円/)
         assert.equal(await job.locator('.five-numbers dd').first().textContent(),'1,394円')
@@ -169,7 +178,7 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
         assert.deepEqual(await page.locator('.five-numbers dd').allTextContents(),['40個','10個','30個'])
       }
       if(width!==320&&['spec','customerSpec','invite','quote','rfq','export','release','direct','sign','handover','inbound'].includes(s.id)||
-          width===320&&['report','make','direct','release'].includes(s.id)){
+          width===320&&['report','make','direct','release'].includes(s.id)||s.id==='contract'){
         await waitCup()
         await snap(s.id.toLowerCase())
       }
@@ -212,6 +221,7 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
       }
       if(needsModal){
         await dialog.waitFor()
+        if(s.id==='contract')assert.match(await dialog.innerText(),/次はログインして見積 I-07-Q を最終確認/)
         const save=dialog.getByRole('button',{name:'見本で確定する'})
         if(s.check){
           assert.ok(await save.isDisabled())

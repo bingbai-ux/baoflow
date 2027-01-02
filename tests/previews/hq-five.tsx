@@ -198,7 +198,7 @@ function Confirm({state,submit,cancel}:{state:Exercise;submit:(id:string,checked
       <span>紙カップ 350 mL</span><b>{count}</b>
       {['quote','agree','invoice','contract','purchase'].includes(step.id)&&<span>税込2,787円　送料込み<br/>前受1,394円　／　納品後1,393円</span>}
       {isMoney(step.id)&&<b>今回 1,394円　／　請求額 2,787円</b>}
-      {next&&<p>次の画面　{roleName(next.owner)}</p>}
+      {step.id==='contract'?<p>次はログインして見積 I-07-Q を最終確認します。</p>:next&&<p>次の画面　{roleName(next.owner)}</p>}
     </div>
     {step.check&&<label className="five-attest"><input type="checkbox" checked={checked} onChange={e=>check(e.target.checked)}/>{step.check}</label>}
     <p className="five-note">合成データで流れを試します。実際の送信・取引・在庫変更はありません。</p>
@@ -244,7 +244,7 @@ const incoming:Record<string,string>={
   agree:'運営から見積 Q-02 が届きました',
   invoice:'顧客が見積 Q-02 に同意しました',
   contract:'運営から請求書 I-07 が届きました',
-  report:'注文内容を確認しました',
+  report:'本人が見積 I-07-Q を承認した後の例',
   bank:'顧客から振込の申告が届きました',
   purchase:'前受分の着金を確認しました',
   firstProof:'運営から初回の校正 V1 が届きました',
@@ -450,7 +450,7 @@ export default function Five({cup}:{cup:Cup}){
             </div>
           </section>}
           {!issue&&next&&<div className="five-handoff">
-            <span>{step.id==='direct'?'別便の作業例':'次の画面'}</span><div><Badge actor={next.owner}/><ChevronRight aria-hidden/>{next.title}</div>
+            <span>{step.id==='direct'?'別便の作業例':step.id==='contract'?'ログインと見積承認後の例':'次の画面'}</span><div><Badge actor={next.owner}/><ChevronRight aria-hidden/>{next.title}</div>
           </div>}
           <p className="five-disclaimer">BA-0350 <span>・　操作見本　実際の送信・保存はありません</span><span>・　画面の移動はキーボードの ← → でもできます</span></p>
         </div>
