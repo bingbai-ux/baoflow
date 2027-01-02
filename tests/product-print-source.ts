@@ -355,7 +355,12 @@ async function prepare(c:Case){
     }
     check(same(await current(),currentProof)&&item.lookup==='verified','unchanged proof and original order after estimate')
   }
-  return {read,studio:readStudio,verify}
+  // Keep the supplier edition from before the two proofs for a later
+  // sales inspection of this exact PO. No customer grant travels with it.
+  const purchase=structuredClone({actorId:facts.selected.actor,orderId:c.orderId,
+    agreementRevision:facts.selected.revision,link:catalog.link,product:catalog.master.product,
+    packing:catalog.master.carton.packing,original:catalog.original,decision:catalog.decision})
+  return {read,studio:readStudio,verify,purchase}
 }
 type Read=Awaited<ReturnType<typeof prepare>>['read']
 
@@ -373,7 +378,7 @@ async function receive(socket:Socket,limit:number){
 }
 export async function servePrintCase(c:Case){
   const path=fixturePath()
-  const {read,studio,verify}=await prepare(c)
+  const {read,studio,verify,purchase}=await prepare(c)
   const server=createServer({allowHalfOpen:true},async socket=>{
     try{
       const {step,input}=await receive(socket,2048)
@@ -386,7 +391,7 @@ export async function servePrintCase(c:Case){
     server.listen(path,()=>resolve())
   })
   chmodSync(path,0o600)
-  return {verify,close:()=>new Promise<void>((resolve,reject)=>server.close(err=>err?reject(err):resolve()))}
+  return {verify,purchase,close:()=>new Promise<void>((resolve,reject)=>server.close(err=>err?reject(err):resolve()))}
 }
 
 async function ask(message:{step:Step;input:Receipt}|{step:'studio';input:StudioLookup}){

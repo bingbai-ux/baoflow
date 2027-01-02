@@ -6,6 +6,7 @@ import {adoptedCup} from './fixtures/product-adoption'
 import {quoteArtwork} from '../src/lib/product/artwork'
 import {checkAdoptedMaster,reviewContent} from '../src/lib/product/catalog'
 import {bindCupCatalog} from '../src/lib/product/catalog-adoption'
+import {readPurchaseSpec,type ResolvePurchaseSpec} from '../src/lib/product/purchase-spec'
 import {readProofMaterialCheck,type CupMaterialSource} from '../src/lib/product/material-proof'
 import {readCupMaterialCheck,readPackingCheck,readProductionCheck,type ReadCupCatalog,type PackingKey,type ProductionSelection} from '../src/lib/product/packing-check'
 
@@ -560,6 +561,50 @@ test('管理者採用と包装印刷の利用記録を選択発注に限定。�
   const {actorId,proofId:proofKey,agreementRevision,agreementId,orderId:order,...line}=key
   assert.deepEqual([actorId,proofKey,agreementRevision,agreementId,order],[actor,proofId,revision,agreement_id,orderId])
   const link={key:line,originalId:original.id,decisionId:decision.id,packingRevision}
+  await t.test('発注画面は担当営業の購入時の採用と現行版を照合し、撤回後も元の梱包・校正の控えを保持',async t=>{
+    t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-31T14:59:59.999Z')})
+    const assigned=structuredClone(s)
+    Object.assign(assigned.item,{diagram:drawing})
+    const {db}=source(assigned)
+    const retained=await readProductionCheck(db,page)
+    assert.equal(retained.packing.state,'match')
+    const owner=new AbortController()
+    const catalog={read:store.read,forQuote:async()=>[link]}
+    const issue={actorId:actor,orderId,agreementRevision:revision,catalog,link,product,
+      packing:carton.packing,invalidated:owner.signal}
+    let calls=0
+    const resolve:ResolvePurchaseSpec=async scope=>{
+      calls++
+      assert.deepEqual(scope,{actorId:actor,orderId,agreementRevision:revision,key:line})
+      return issue
+    }
+    const open=async (issuer:ResolvePurchaseSpec|null=resolve)=>{
+      const {adoption,...receipt}=await readPurchaseSpec(db,page,issuer)
+      assert.deepEqual(receipt,retained)
+      return adoption
+    }
+    assert.equal((await open(null))(),'unlinked')
+    const current=await open()
+    assert.equal(current(),'adopted')
+    assert.equal(calls,1)
+    for(const different of [{orderId:id(45)},{agreementRevision:id(46)},{link:{...link,decisionId:id(47)}},
+      {product:{...product,catalogId:id(48)}},{packing:{...carton.packing,unitsPerCarton:99}},
+      {catalog:{...catalog,read:async()=>({original:{...original,current:false},decision})}}]){
+      assert.equal((await open(async()=>({...issue,...different})))(),'held')
+    }
+    owner.abort()
+    assert.equal(current(),'held')
+    assert.equal((await open())(),'held')
+    assigned.records.deals.sales_user_id=id(49)
+    const hidden=await readPurchaseSpec(db,page,resolve)
+    assert.equal(hidden.packing.state,'held')
+    assert.equal(hidden.adoption(),'held')
+    assert.equal(calls,2)
+    assigned.records.deals.sales_user_id=actor
+    t.mock.timers.tick(1)
+    assert.equal((await open())(),'held')
+    assert.equal(calls,2)
+  })
   await t.test('見積期限を過ぎた発注の採用品と梱包は在庫だけで参照。取消・不一致・差替は保留',async t=>{
     t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-31T14:59:59.999Z')})
     const assigned=structuredClone(s)

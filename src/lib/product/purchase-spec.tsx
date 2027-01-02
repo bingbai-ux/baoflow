@@ -1,11 +1,84 @@
 import React from 'react'
+import { isDeepStrictEqual as same } from 'node:util'
 import type { SupabaseClient } from '@supabase/supabase-js'
+import type { Packing, Product } from '../contracts/catalog'
 import type { PackageSpec } from '../process/package-spec'
 import { PARTY } from '../process/work'
 import { readCaseShipment } from './shipment'
 import { purchaseQualitySource, readPurchaseQuality, type CupQualitySource, type ReadQualityOriginals } from './quality'
 import { readFilmOrderCheck } from './film-order'
 import { readProductionCheck, type ProductionSelection } from './packing-check'
+import { productTimestamp } from './catalog'
+import { bindCupCatalog, matchesCupReply, type PrintCatalog } from './catalog-adoption'
+import { selectedCupLine, selectedCupReply, type CupLineKey } from './catalog-selection'
+
+type Scope=Readonly<{actorId:string;orderId:string;agreementRevision:string;key:CupLineKey}>
+type Issued=Omit<Scope,'key'>&Readonly<{
+  link:NonNullable<Awaited<ReturnType<PrintCatalog['forQuote']>>>[number]
+  product:Product;packing:Packing;catalog:PrintCatalog;invalidated:AbortSignal
+}>
+// The purchase owner retains the chosen edition separately from the live
+// catalogue. Withdraw the signal on replacement, cancellation or reassignment.
+export type ResolvePurchaseSpec=(scope:Scope)=>Promise<Issued|null>
+export const purchaseSpecSource:ResolvePurchaseSpec|null=null
+
+async function activeEdition(db:SupabaseClient,page:ProductionSelection,resolve:ResolvePurchaseSpec){
+  try{
+    const line=await selectedCupLine(db,page)
+    if(!line||line.specification.template!=='cup')return null
+    const scope={actorId:line.actor,orderId:page.order,agreementRevision:line.revision,key:line.key}
+    const issued=await resolve(Object.freeze({...scope,key:Object.freeze({...scope.key})}))
+    if(!issued||!(issued.invalidated instanceof AbortSignal)||issued.invalidated.aborted)return null
+    const {catalog,invalidated,...original}=issued
+    const pin=structuredClone(original),{link,product,packing}=pin
+    if(pin.actorId!==scope.actorId||pin.orderId!==scope.orderId||pin.agreementRevision!==scope.agreementRevision||
+      !same(link.key,scope.key)||link.packingRevision!==packing.packingRevision)return null
+    if('reply' in link){
+      const reply=await selectedCupReply(db,{id:page.id,quote:scope.key.quoteId})
+      if(!reply||!same(reply.key,scope.key)||!matchesCupReply(link.reply,reply)||reply.actor!==scope.actorId||
+        reply.revision!==line.revision||reply.confirmationId!==line.confirmationId)return null
+    }
+    const {read,forQuote}=catalog
+    const live=()=>!invalidated.aborted&&issued.invalidated===invalidated&&issued.catalog===catalog&&
+      catalog.read===read&&catalog.forQuote===forQuote&&same(issued,{...pin,catalog,invalidated})
+    let until=NaN
+    // Accept only the retained choice. Let the normal sales reader check the
+    // complete registration, decision, drawing, packing and signed PO again.
+    const result=await bindCupCatalog(db,{
+      async forQuote(key){
+        if(!live()||!same(key,scope.key))return null
+        const links=await forQuote.call(catalog,key)
+        return same(links,[link])?links:null
+      },
+      async read(id){
+        if(!live())return null
+        const entry=await read.call(catalog,id)
+        if(entry&&id===link.originalId){
+          if(!same(entry.original.product,product)||!same(entry.original.carton.packing,packing))return null
+          until=productTimestamp(entry.original.expiresAt)
+        }
+        return entry
+      },
+    }).read(page)
+    if(result.state!=='adopted'||!live()||!same(line,await selectedCupLine(db,page)))return null
+    return ()=>live()&&Date.now()*1000<until
+  }catch{return null}
+}
+
+// Historical packing and proof facts do not become a current adoption.
+export async function readPurchaseSpec(db:SupabaseClient,selection:ProductionSelection,
+  resolve:ResolvePurchaseSpec|null=purchaseSpecSource){
+  const page={id:selection?.id,order:selection?.order}
+  const active=resolve&&same(selection,page)?await activeEdition(db,page,resolve):null
+  // Read the authenticated order last. An unavailable catalogue leaves the
+  // receipt visible, while a transfer during resolution hides the receipt too.
+  const receipt=await readProductionCheck(db,selection)
+  function adoption(){
+    if(!resolve)return 'unlinked' as const
+    return receipt.packing.state==='match'&&same(selection,page)&&active?.()?'adopted' as const:'held' as const
+  }
+  return {...receipt,adoption}
+}
 
 // Keep the selected order visible while separating inspection approval
 // from the manufacturing and shipment decisions in the existing workflow.
@@ -14,10 +87,11 @@ export async function PurchaseSpec({quality,...props}: CheckProps & {
 }){
   const {db,selection}=props
   const review=props.template==='cup'?quality:undefined
-  const [spec,q]=await Promise.all([
+  const [checked,q]=await Promise.all([
     Specification(props),readPurchaseQuality(db,selection,review?.originals,review?.source,
       props.template==='cup'?purchaseQualitySource:null),
   ])
+  const spec=typeof checked==='function'?checked():checked
   if(q.state==='held')return <>{spec}<p className="hub-note">{q.next}してください。</p></>
   const units=(n:number)=>n.toLocaleString('ja-JP')+q.unit
   const trace=q.factoryTrace
@@ -85,7 +159,7 @@ async function Specification({db,selection,template,filmCatalog}:CheckProps){
       <p className="hub-note">営業担当　{machine.check}してください。図面と実機への適合は別途確認が必要です。</p>
     </details>
   }
-  const {packing,proof}=await readProductionCheck(db,selection)
+  const {packing,proof,adoption}=await readPurchaseSpec(db,selection)
   if(packing.state==='held')return held
   if(packing.state!=='match')return <p className="hub-note">営業担当　1箱の入数を規格・工場回答・発注で照合してください。</p>
   const next=proof.state==='initial'?'入稿担当　発注に対応する校正版を確認してください。':
@@ -93,9 +167,12 @@ async function Specification({db,selection,template,filmCatalog}:CheckProps){
     proof.state==='review'?'校正を確認する方　最新の原稿を確認してください。':
     proof.state==='approved'?'営業担当　製造前に図面と利用範囲を確認してください。':
     proof.state==='started'?'製造を開始しています。':'営業担当　校正の最新版を確認してください。'
-  return <details className="factory-history">
-    <summary>紙カップの梱包・校正を確認</summary>
-    <p>1箱 {packing.ordered}個　規格・工場回答・発注が一致</p>
-    <p className="hub-note">{next}</p>
-  </details>
+  // Recheck withdrawal after the parallel inspection read has finished.
+  return function cupReceipt(){
+    return <details className="factory-history">
+      <summary>紙カップの梱包・校正を確認</summary>
+      <p>1箱 {packing.ordered}個　規格・工場回答・発注が一致</p>
+      <p className="hub-note">{adoption()==='held'?'発注の規格と担当を確認してください。':next}</p>
+    </details>
+  }
 }
