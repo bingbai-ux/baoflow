@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { bindCampaignEdition,caseCampaign,createCampaignCase,type CampaignCaseResolver,type CampaignSales,type CampaignSummarySource } from '../src/lib/growth/campaign-case'
 import type { CampaignOutcomeSource } from '../src/lib/growth/campaign-outcome'
-import { connectCaseCampaign,createIssuedCampaignSource,type CreativeCampaignIssuer } from '../src/lib/growth/creative-issuer'
+import { bindCasePublications,casePublications } from '../src/lib/growth/case-publications'
+import { connectCaseCampaign,type CreativeCampaignIssuer } from '../src/lib/growth/creative-issuer'
 import { bindIssuedSales,connectAssignedSales,type AssignedSales } from '../src/lib/growth/sales-owner'
 import { createSalesWorkflow } from '../src/lib/growth/workflow'
 import { director,event,example,id,mockPlanner,pilot,reviewer } from './fixtures/growth'
@@ -107,7 +108,12 @@ test('G05/G07/K05 | 案件には照会だけを渡す。会計待ちと、任命
       },exec:unavailable,discard(){writes++},
     }}
   }
-  const source=createIssuedCampaignSource(resolve,identify)
+  assert.deepEqual(casePublications,{review:null,campaign:null})
+  assert.ok(Object.isFrozen(casePublications))
+  const access=bindCasePublications({review:null,campaign:resolve},identify)
+  const source=access.campaign
+  assert.ok(source&&Object.isFrozen(access))
+  assert.equal(access.review,null)
   const view=connectCaseCampaign(dealId,director.actorId,resolve,identify)
   assert.deepEqual(await connectCaseCampaign(dealId,director.actorId,null,identify)(),hidden)
   assert.deepEqual(await Reflect.apply(view,undefined,[dealId]),hidden)
@@ -116,13 +122,14 @@ test('G05/G07/K05 | 案件には照会だけを渡す。会計待ちと、任命
   const desk=await source(await identify(),dealId)
   assert.ok(desk)
   assert.deepEqual(Object.keys(desk),['summary'])
+  assert.deepEqual(await caseCampaign(dealId,director.actorId,source,identify),hold)
   assert.deepEqual(await view(),hold)
   deal.client_id=id(980)
   assert.deepEqual(await view(),hidden)
   deal.client_id=lead.clientId
   profile.role='sales'
   assert.deepEqual(await view(),hidden)
-  assert.equal(resolutions,3)
+  assert.equal(resolutions,4)
   profile.role='admin'
   replace=true
   assert.deepEqual(await view(),hidden)
@@ -136,7 +143,7 @@ test('G05/G07/K05 | 案件には照会だけを渡す。会計待ちと、任命
   assert.deepEqual(await caseCampaign(dealId,director.actorId,source,revokeAtReturn),hidden)
   assert.ok(stop.signal.aborted)
   assert.deepEqual(await view(),hidden)
-  assert.deepEqual({writes,reads},{writes:0,reads:3})
+  assert.deepEqual({writes,reads},{writes:0,reads:4})
 })
 
 test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で再照会。欠測・任命撤回で旧金額を返さない',async t=>{

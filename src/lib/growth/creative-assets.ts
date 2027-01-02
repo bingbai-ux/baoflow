@@ -47,15 +47,24 @@ export interface CreativeAssetReader {
 
 // A raw reference or a copy of a grant cannot open storage. This callback
 // lives only during the authorised read of one item in the matched set.
-const reads=new WeakMap<VerifyRead,{reader:CreativeAssetReader;actor:StaffScope;files:RecordSet<Material>;item:Material}>()
+const reads=new WeakMap<VerifyRead,{reader:CreativeAssetReader;actor:StaffScope;files:RecordSet<Material>;item:Material;refresh?:VerifyRead}>()
 export function verifyLibraryRead(reader:CreativeAssetReader,actor:StaffScope,files:RecordSet<Material>,
-  item:Material,verify?:VerifyRead):asserts verify is VerifyRead{
+  item:Material,verify?:VerifyRead){
   const active=verify&&reads.get(verify)
   check(verify&&active&&active.reader===reader&&active.actor===actor&&active.files===files&&active.item===item)
+  return async()=>{
+    check(reads.get(verify)===active)
+    if(active.refresh)await active.refresh()
+    await verify()
+  }
 }
 
 function check(ok:unknown):asserts ok{
   if(!ok)throw Error('制作素材の利用範囲と採用版を確認してください')
+}
+function editions(items:readonly Material[]){
+  check(Array.isArray(items))
+  return stableRecord(items.map(item=>stableRecord(item)).sort())
 }
 function pin(row:RecordSet<Material>,expected:Subject){
   const {invalidated}=row,stamp=stableRecord(row)
@@ -73,6 +82,7 @@ function pin(row:RecordSet<Material>,expected:Subject){
 export async function checkCreativeAssets(reader:CreativeAssetReader,actor:StaffScope,scope:Scope,
   assigned:Assignment,binding:string,media:{medium:string;validUntil:string},placement?:Placement){
   const {link,version:adoptedVersion,writerId,reviewerId,campaign}=assigned
+  const {actorId,role}=actor
   check(typeof window==='undefined'&&link?.stage==='adopted')
   const {choice,id:campaignId,directorId,revision}=campaign
   check(actor.role==='sales'?actor.actorId===writerId:actor.role==='admin'&&
@@ -92,11 +102,13 @@ export async function checkCreativeAssets(reader:CreativeAssetReader,actor:Staff
   const rights=await permissions.call(reader,actor,dealId,campaignId)
   check(rights&&rights.actorId===actor.actorId)
   const grant=pin(rights,subject)
-  let usage:(()=>void)|undefined
+  const usage:Array<()=>void>=[]
+  let refresh:VerifyRead|undefined
   const currentRights=()=>{
-    check(reader.permissions===permissions&&reader.reviewUse===reviewUse&&reader.originals===originals)
+    check(actor.actorId===actorId&&actor.role===role&&reader.permissions===permissions&&
+      reader.reviewUse===reviewUse&&reader.originals===originals)
     grant()
-    usage?.()
+    for(const confirm of usage)confirm()
   }
   const at=await databaseTime(ownerDb)
   placement?.verify(at)
@@ -121,7 +133,7 @@ export async function checkCreativeAssets(reader:CreativeAssetReader,actor:Staff
     check(reviewUse)
     const checked=await reviewUse.call(reader,actor,dealId,campaignId,rights)
     check(checked&&checked.actorId===rights.actorId)
-    usage=pin(checked,subject)
+    usage.push(pin(checked,subject))
     // Check every edition before looking up originals. A product decision
     // cannot replace a file, a viewer's licence or the adopted manuscript.
     const remaining=new Map(permitted)
@@ -134,6 +146,15 @@ export async function checkCreativeAssets(reader:CreativeAssetReader,actor:Staff
     }
     check(!remaining.size)
     currentRights()
+    // A product decision may disappear before a withdrawal signal arrives.
+    // Only the private library rereads it, retaining each signal through use.
+    const expected=editions(checked.materials)
+    refresh=async()=>{
+      currentRights()
+      const latest=await reviewUse.call(reader,actor,dealId,campaignId,rights)
+      check(latest&&latest.actorId===actorId&&editions(latest.materials)===expected)
+      usage.push(pin(latest,subject))
+    }
   }
   const files=await originals.call(reader,actor,dealId,campaignId)
   check(files)
@@ -141,10 +162,6 @@ export async function checkCreativeAssets(reader:CreativeAssetReader,actor:Staff
   // Ordering in the library is unrelated to placement. Match the entire
   // set, including each file's bytes and licence edition, before opening it.
   if(placement){
-    const editions=(items:readonly Material[])=>{
-      check(Array.isArray(items)&&items.length===files.materials.length)
-      return stableRecord(items.map(item=>stableRecord(item)).sort())
-    }
     const current=editions(files.materials)
     check(editions(placement.approved)===current&&editions(placement.permitted)===current)
   }
@@ -168,7 +185,7 @@ export async function checkCreativeAssets(reader:CreativeAssetReader,actor:Staff
       check(now>=at&&withinRights(validUntil,now)&&reader.content===read)
     }
     await verify()
-    reads.set(verify,{reader,actor,files,item})
+    reads.set(verify,{reader,actor,files,item,refresh})
     let chunks
     try{chunks=await read.call(reader,actor,files,item,verify)}
     finally{reads.delete(verify)}

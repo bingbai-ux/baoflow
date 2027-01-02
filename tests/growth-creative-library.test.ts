@@ -137,18 +137,20 @@ function restricted(){
     actorId:reviewer.actorId,invalidated:cancelled.signal}
   selected.materials[0].validUntil=until
   const counts={uses:0,files:0}
+  let current:typeof selected|null=selected
   const source:CreativeLibraryRecords={
     ...x.records,
     async reviewUse(actor,deal,campaign,right){
       assert.deepEqual([actor,deal,campaign],[reviewer,dealId,campaignId])
       assert.equal(right,x.rights)
       counts.uses++
-      return selected
+      return current
     },
     async originals(...key){counts.files++;return x.records.originals(...key)},
   }
   const library=x.connect(source)
-  return {...x,selected,cancelled,source,counts,until,open:()=>x.inspect(library)}
+  return {...x,selected,cancelled,source,counts,until,open:()=>x.inspect(library),
+    replace:(row:typeof current|null)=>{current=row}}
 }
 
 test('K02 素材の利用期間で社内審査を制限。元の許可と商品側の利用記録の双方を最後まで照合',async()=>{
@@ -157,7 +159,7 @@ test('K02 素材の利用期間で社内審査を制限。元の許可と商品�
     const confirm=await x.open()
     assert.deepEqual(confirm(at),{state:'available',use:'internal-review',adoptedRevision:2,validUntil:x.until,
       materials:[{kind:'video',revision:5}]})
-    assert.deepEqual(x.counts,{uses:1,files:1})
+    assert.deepEqual(x.counts,{uses:3,files:1})
     assert.equal(x.state.downloads,1)
     assert.throws(()=>confirm(Date.parse(x.until)))
     x[stop].abort()
@@ -167,6 +169,39 @@ test('K02 素材の利用期間で社内審査を制限。元の許可と商品�
   x.state.after=()=>x.cancelled.abort()
   await assert.rejects(x.open())
   assert.equal(x.state.downloads,1)
+})
+
+test('K02 取消通知がなくても、登録資料を開く直前と返す直前に商品側の同じ版と利用期限を確認',async()=>{
+  const before=restricted()
+  const original=before.source.originals
+  before.source.originals=async(...args)=>{
+    before.replace(null)
+    return original(...args)
+  }
+  await assert.rejects(before.open())
+  assert.deepEqual([before.counts.uses,before.state.downloads,before.cancelled.signal.aborted],[2,0,false])
+
+  for(const change of ['withdrawn','viewer','revision','deadline','current']){
+    const x=restricted(),live=new AbortController()
+    const next={...x.selected,materials:[{...x.selected.materials[0]}],invalidated:live.signal}
+    if(change==='viewer')next.actorId=directorId
+    if(change==='revision')next.materials[0].permissionRevision++
+    if(change==='deadline')next.materials[0].validUntil=new Date(at+500).toISOString()
+    x.state.after=()=>x.replace(change==='withdrawn'?null:next)
+    if(change==='current'){
+      const confirm=await x.open()
+      assert.equal(confirm(at).validUntil,x.until)
+      live.abort()
+      assert.throws(()=>confirm(at))
+    }else await assert.rejects(x.open(),change)
+    assert.deepEqual([x.counts.uses,x.state.downloads,x.cancelled.signal.aborted],[3,1,false])
+  }
+  const generic=restricted()
+  await generic.inspect({...generic.source,async content(_actor,_files,_item,verify){
+    await verify?.()
+    return (async function*(){yield generic.state.bytes})()
+  }})
+  assert.equal(generic.counts.uses,1)
 })
 
 test('K02 利用記録なし・別人・旧採用版・不一致・期限延長は原本を開く前に保留',async()=>{

@@ -72,18 +72,18 @@ export function createCreativeLibrary(records:CreativeLibraryRecords|null,identi
     async content(actor,files,item,verify){
       // checkCreativeAssets verifies the entire selected set, deadlines
       // against the DB clock, and the SHA-256 of these bytes before use.
-      verifyLibraryRead(this,actor,files,item,verify)
+      const confirm=verifyLibraryRead(this,actor,files,item,verify)
       const {dealId}=files.subject
       const db=await session(actor)
       const source=await registered(db,dealId,item)
-      await verify()
+      await confirm()
       const download=await db.storage.from('bao-work-files').download(source.path)
       const blob=download.data
       check(!download.error&&blob&&blob.size===source.size)
       const bytes=new Uint8Array(await blob.arrayBuffer())
       check(bytes.length===source.size)
       check(same(source,await registered(await session(actor),dealId,item)))
-      await verify()
+      await confirm()
       return (async function*(){yield bytes})()
     },
   }
