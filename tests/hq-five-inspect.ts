@@ -1,0 +1,114 @@
+import {expect,type Page} from '@playwright/test'
+import type {DeliveryPlan,Order} from '../src/lib/fulfillment/model'
+import {measureTask} from './hq-five-counts'
+import {limitDesk} from './hq-five-login'
+
+const origin='http://127.0.0.1:3200'
+const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/
+const damaged='Synthetic damaged rim',rechecked='Synthetic rim rechecked',normal='Synthetic verified custody record'
+type Inspection={id:string;plan_id:string;created_by:string;received_on:string;accepted:number;defective:number;
+  resolves:string|null;evidence:string}
+
+// The customer context supplies only this order's visible consignments.
+// Staff can read the private inspection IDs and the original resolution FK.
+// Both writes are on the signed-in customer's ordinary inspection form.
+export async function inspectShipment(page:Page,role:(name:string)=>Promise<void>,orderId:string,
+  plan:DeliveryPlan,index:number,day:string,buyer:string|undefined,
+  read:()=>Promise<Order>,records:()=>Promise<Inspection[]|null>){
+  let stage='専用の合成便と顧客'
+  try{
+    await limitDesk(page.context())
+    if(new URL(page.url()).origin!==origin||!buyer||![buyer,orderId,plan.id].every(id=>uuid.test(id))||
+      !plan.shipping_ref.startsWith('SYN-')||!uuid.test(plan.shipping_ref.slice(4))||plan.quantity!==20||
+      plan.cartons!==1||![0,1,2].includes(index)||!/^\d{4}-\d\d-\d\d$/.test(day))throw Error()
+    const first=index===0,detail='/portal/shipments/'+orderId+'?plan='+plan.id
+    const view=page.getByRole('region',{name:'お届けと検収',exact:true})
+    const selection=view.getByLabel('便を選択')
+    async function selected(){
+      if(page.url()!==origin+detail)throw Error()
+      await expect(selection).toHaveValue(plan.id)
+      await expect(view.getByRole('heading',{name:plan.shipping_ref+'・20個・1箱 ／ 船便',exact:true})).toBeVisible()
+    }
+    async function current(){
+      const order=await read()
+      const p=order.plans.find(item=>item.id===plan.id)
+      if(order.id!==orderId||order.unit!=='個'||order.plans.length!==3||
+        order.plans.some(item=>item.quantity!==20||item.cartons!==1)||!p||p.shipping_ref!==plan.shipping_ref||
+        p.recipient!=='Synthetic domestic recipient'||!p.reports.some(item=>item.kind==='carrier_delivered')||
+        !p.open||!p.inspections||p.document)throw Error()
+      return {...p,open:p.open,inspections:p.inspections}
+    }
+    stage='顧客のログインと対象便の選択'
+    await role('client')
+    await expect(page).toHaveURL(origin+'/portal')
+    const finish=measureTask(page,'client-inspect-'+(index+1))
+    await page.getByRole('navigation',{name:'作業メニュー'}).locator('a[href="/portal/shipments"]').click()
+    await expect(page).toHaveURL(origin+'/portal/shipments')
+    const link=page.locator(`a.partner-order[href="${detail}"]`).filter({hasText:plan.shipping_ref})
+    await expect(link).toContainText('20個')
+    await link.click()
+    await expect(page).toHaveURL(origin+detail)
+    await selected()
+    stage='配達済み・未検収の20個'
+    const before=await current()
+    if(before.accepted!==0||before.open.length||before.inspections.length||(await records())?.length!==0)throw Error()
+    await expect(view).toContainText('未確認 20個')
+    const expected:Inspection[]=[]
+    async function save(recheck:boolean){
+      const accepted=recheck?1:first?19:20,defective=first&&!recheck?1:0
+      const evidence=recheck?rechecked:first?damaged:normal
+      const total=20-defective
+      const action=recheck?'再検収を記録':'確認した数量を記録'
+      if(recheck)await view.getByText('交換・修正分の再検収',{exact:true}).click()
+      const submit=view.getByRole('button',{name:action,exact:true})
+      const form=view.locator('form').filter({has:submit})
+      await form.getByLabel(recheck?'再検収日':'実際の受領日').fill(day)
+      if(!recheck){
+        await form.getByLabel('良品（個）').fill(String(accepted))
+        await form.getByLabel('不良（個）').fill(String(defective))
+      }
+      await form.getByLabel(recheck?'交換・修正の確認内容':'確認した内容・不良の詳細').fill(evidence)
+      await form.getByRole('checkbox',{name:recheck?/該当の1個すべての解消/:/今回の受領日/}).check()
+      await selected()
+      await submit.click()
+      await expect(view.getByRole('heading',{name:`検収済み ${total} / 20個`,exact:true})).toBeVisible({timeout:20000})
+      await expect(view.getByRole('status').filter({hasText:'記録しました。'})).toBeVisible()
+      await selected()
+      await expect(submit).toHaveCount(0)
+      const p=await current(),rows=await records()
+      const item=rows?.find(r=>r.evidence===evidence)
+      if(!item||!uuid.test(item.id)||expected.some(row=>row.id===item.id))throw Error()
+      expected.push({id:item.id,created_by:buyer!,plan_id:plan.id,received_on:day,accepted,defective,evidence,
+        resolves:recheck?expected[0].id:null})
+      expect(rows).toHaveLength(expected.length)
+      expect(rows).toEqual(expect.arrayContaining(expected))
+      expect(p.accepted).toBe(total)
+      expect(p.inspections).toEqual(expected.map(r=>({accepted:r.accepted,defective:r.defective,
+        received_on:day,evidence:r.evidence,recheck:r.resolves!==null})))
+      expect(p.open).toEqual(defective?[{id:item.id,defective,evidence,received_on:day}]:[])
+      if(defective)await expect(view).toContainText('不良保留中 1個')
+      else await expect(view).toContainText('全数検収済み')
+    }
+    stage='初回の検収記録'
+    await save(false)
+    await finish()
+    if(first){
+      stage='同じ便の保留1個を再検収'
+      const done=measureTask(page,'client-recheck-defect')
+      await save(true)
+      await done()
+    }
+    stage='再読込後の数量と検収履歴'
+    await page.reload()
+    await selected()
+    await expect(view).toContainText('検収済み 20 / 20個')
+    await expect(view).not.toContainText('不良保留中')
+    await view.getByText('検収履歴',{exact:true}).click()
+    for(const item of expected){
+      const history=view.locator('details > div').filter({has:page.getByText(item.evidence,{exact:true})})
+      await expect(history).toBeVisible()
+      await expect(history).toContainText(day+'・'+(item.resolves?'再検収':'検収'))
+      await expect(history).toContainText(`良品 ${item.accepted}個 ／ 不良 ${item.defective}個`)
+    }
+  }catch{throw Error('合成直送便の検収を確認できません。'+stage)}
+}

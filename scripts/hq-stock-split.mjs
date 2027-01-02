@@ -119,16 +119,21 @@ partial=change(partial,'cartons:2,shipping_ref','cartons:1,shipping_ref')
 const start='  for (const [index,p] of planned.entries()) {'
 const path=before(source,"    if (index===0) {")
 if(path.split(start).length!==2)throw Error('Check delivery inspection anchor')
-partial+=`  for(const p of planned)await checked(execute(factory,'report',{
-    plan_id:p.id,kind:'factory_dispatched',clearance_id:p.clearance_id,occurred_at,source:'Synthetic dispatch',reference:'CN-'+uuid(),
-  }))
-`+start+path.split(start)[1]+`    if(index===0){
+const inspection=five?`    const {inspectShipment}=await import('../hq-five-inspect')
+    await inspectShipment(page,role,orderId,p,index,received_on,sessions.get('client')?.user.id,()=>context(client),
+      ()=>checked(staff.from('fulfillment_inspections')
+        .select('id,plan_id,created_by,received_on,accepted,defective,resolves,evidence').eq('plan_id',pid)))
+`:`    if(index===0){
       const pending=uuid()
       await checked(execute(client,'inspect',{...receipt,accepted:19,defective:1,evidence:'Synthetic damaged rim'},pending))
       await checked(execute(client,'inspect',{...receipt,accepted:1,expected_accepted:19,expected_defective:1,
         resolves:pending,evidence:'Synthetic rim rechecked'}))
     }else await checked(execute(client,'inspect',receipt))
-  }
+`
+partial+=`  for(const p of planned)await checked(execute(factory,'report',{
+    plan_id:p.id,kind:'factory_dispatched',clearance_id:p.clearance_id,occurred_at,source:'Synthetic dispatch',reference:'CN-'+uuid(),
+  }))
+`+start+path.split(start)[1]+`${inspection}  }
   expect((await current()).deal_status).toBe('in_production')
 }
 `

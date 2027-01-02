@@ -5,6 +5,37 @@ function replace(text,anchor,next){
   return text.replace(anchor,()=>next)
 }
 
+// Use the same local capture-only settings as the document dialog. The
+// untouched #9 exercise still races two requests. Here the second request
+// must be rejected after the original was confirmed in the recipient inbox.
+function issueForms(input){
+  let source=replace(input,"  const request=await invite()",`  const receipts=fiveReceipts(page,staff,dealId,customerMail)
+  const request=await receipts.request(read=>requestFiveSpec(page,dealId,customerMail,read))`)
+  source=replace(source,"  await blocked(price(18),/原価/)\n  await ok(price(25.33))",`  await blocked(price(18),/原価/)
+  await saveFirstPrice(page,staff,{dealId,supplier,quoteId:quote.id,productId:save.productId,variantId:save.variantId,
+    revision:restored.spec_revision,invitationId:created.invitations[0].invitationId})`)
+  source=replace(source,"p_kind:'offer',p_input:{p_mail_ready:false}","p_kind:'offer',p_input:{p_mail_ready:true}")
+  source=replace(source,"p_schedule:'校正承認後に製造、納期を双方で合意',p_mail_ready:false",
+    "p_schedule:'校正承認後に製造、納期を双方で合意',p_mail_ready:true")
+  source=replace(source,`  const competing=await Promise.all([issueOffer(reviewed.reviewKey),issueOffer(reviewed.reviewKey)])
+  expect(competing.filter(r=>!r.error)).toHaveLength(1)
+  expect(competing.find(r=>r.error)?.error?.message).toMatch(/回答待ち/)
+  const offer=competing.find(r=>r.data)?.data`,`  const offer=await receipts.offer(verify=>issueSalesOffer(page,dealId,customerMail,verify))
+  await blocked(issueOffer(reviewed.reviewKey),/回答待ち/)`)
+  source=replace(source,`  const issuedInvoices=await Promise.all([issueInvoice(),issueInvoice()])
+  expect(issuedInvoices.filter(r=>!r.error)).toHaveLength(1)
+  expect(issuedInvoices.find(r=>r.error)?.error?.message).toMatch(/回答待ち/)
+  const contract=issuedInvoices.find(r=>r.data)?.data`,`  const contract=await receipts.contract(verify=>issueAgreement(page,dealId,customerMail,contractArgs,verify))
+  await blocked(issueInvoice(),/回答待ち/)
+  expect(await ok(staff.from('order_agreements').select('id').eq('deal_id',dealId))).toEqual([{id:contract.id}])`)
+  return `import {fiveReceipts} from '../hq-five-receive'
+import {requestFiveSpec} from '../hq-five-spec'
+import {saveFirstPrice} from '../hq-five-price'
+import {issueSalesOffer} from '../hq-five-offer'
+import {issueAgreement} from '../hq-five-agreement'
+`+source
+}
+
 function instrument(input){
   let source=replace(input,'  const role=localRole(page,sessions)',`  const access=fiveLogin(page)
   const {role}=access
@@ -44,7 +75,7 @@ function instrument(input){
 }
 
 export function cupForms(input,stock){
-  let source=instrument(input)
+  let source=issueForms(instrument(input))
   if(stock){
     source=replace(source,'  const {verifyOrderStock}=await import',`  const {fiveWarehouse}=await import('../hq-five-warehouse')
   const warehouse=await fiveWarehouse({admin,staff,company,dealId,orderId,page,access})
