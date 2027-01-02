@@ -23,6 +23,11 @@ function instrument(input){
   source=replace(source,"  await role('staff')\n  await page.setViewportSize({width:390,height:844})",
     "  await role('staff')\n  await page.setViewportSize({width:390,height:844})\n  const openCase=measureTask(page,'staff-lead-to-project')")
   source=replace(source,'  expect(leadId).toBeTruthy()','  expect(leadId).toBeTruthy()\n  await openCase()')
+  source=replace(source,'  const save=await ok(product(payload))','  const save=await registerFiveCup(page,staff,payload)')
+  source=replace(source,"  const created=await ok(staff.rpc('phase1_create_rfq',{...args,p_request_id:uuid(),p_expected:preview}))",
+    "  const created=await factoryRfq(page,role,preview,()=>ok(factory.rpc('portal_factory_rfqs')))")
+  source=replace(source,"  await ok(external.rpc('ext_submit_rfq',{p_token:token,p_payload:{products:[response]}}))",
+    '  await created.answer(form,response)')
   source=replace(source,"  await ok(finance(client,'respond_quote',approved))",`  const createdInvoice=await approveQuote(page,approved,
     {company,dealId,actorId:sessions.get('client')?.user.id,offerId:offer.id,agreementId:contract.id,
       revision:contract.snapshot.revision,quoteId:quote.id},
@@ -35,7 +40,7 @@ function instrument(input){
   const report=await pay.report(1394)`)
   source=replace(source,"  await ok(finance(staff,'confirm_receipt',{...inv,report_id:report.report_id,amount_jpy:1394,received_on:date(),bank_reference:'TEST-'+uuid(),bank_confirmed:true}))",
     "  await pay.confirm(report.report_id)")
-  return "import {approveQuote} from '../hq-five-quote'\nimport {paymentFlow} from '../hq-five-payment'\nimport {approveFactoryProof,startFactoryProduction} from '../hq-five-proof'\nimport {fiveLogin,limitDesk} from '../hq-five-login'\nimport {observeDesk,measureTask} from '../hq-five-counts'\n"+source
+  return "import {factoryRfq} from '../hq-five-rfq'\nimport {registerFiveCup} from '../hq-five-item'\nimport {approveQuote} from '../hq-five-quote'\nimport {paymentFlow} from '../hq-five-payment'\nimport {approveFactoryProof,startFactoryProduction} from '../hq-five-proof'\nimport {fiveLogin,limitDesk} from '../hq-five-login'\nimport {observeDesk,measureTask} from '../hq-five-counts'\n"+source
 }
 
 export function cupForms(input,stock){
