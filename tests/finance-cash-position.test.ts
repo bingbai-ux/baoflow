@@ -701,14 +701,27 @@ test('C05/O06 | 管理者の受付額、銀行と仕訳、訂正後の返金・�
           entries:row.entries.map(({request,bank})=>({requestId:request.requestId,match:bank}))}))}
     }},
   }
-  const read=async(hook?:Parameters<typeof caseConnection>[1])=>renderToStaticMarkup(await SettlementCheck({
-    db:caseConnection(rows,hook).db,dealId,owners}))
+  let published:CollectionOwners|null=owners,resolutions=0
+  const read=async(hook?:Parameters<typeof caseConnection>[1])=>{
+    const {db}=caseConnection(rows,hook)
+    return renderToStaticMarkup(await SettlementCheck({db,dealId,async resolve(scope,day,session){
+      resolutions++
+      assert.deepEqual(scope,key)
+      assert.equal(day,data.asOf)
+      assert.equal(session,db)
+      return published
+    }}))
+  }
   const missingProvider=async()=>renderToStaticMarkup(await SettlementCheck({db:caseConnection(rows).db,dealId,owners:null}))
   for(const role of ['sales','client']){
     rows.profiles[0].role=role
     assert.equal(await read(),'')
   }
   rows.profiles[0].role='admin'
+  rows.deals[0].sales_user_id='other'
+  assert.doesNotMatch(await read(),/円/)
+  rows.deals[0].sales_user_id=officer.actorId
+  assert.equal(resolutions,0)
   assert.equal(reads,0)
   assert.equal(bankReads,0)
   const absent=await missingProvider()
@@ -729,6 +742,11 @@ test('C05/O06 | 管理者の受付額、銀行と仕訳、訂正後の返金・�
   assert.doesNotMatch(await read(),/仕訳の照合額/)
   bankRevision=null
   assert.match(await read(),/銀行明細と仕訳の照合額 2,745円/)
+  published=null
+  assert.equal(await read(),absent)
+  published=owners
+  const duplicate=await SettlementCheck({db:caseConnection(rows).db,dealId,owners,resolve:()=>owners})
+  assert.doesNotMatch(renderToStaticMarkup(duplicate),/円/)
   const conflicted=renderToStaticMarkup(await SettlementCheck({db:caseConnection(rows).db,dealId,owners,provider}))
   assert.doesNotMatch(conflicted,/差引入金記録|受付額|仕訳の照合額/)
   revision=3
@@ -1048,7 +1066,7 @@ test('O09/C05 | 同一請求の入金仕訳と残高のみ管理者照会に接�
   const owners={...receipts,funding:resolve(base,full)}
   const rows=financeCase()
   const render=async(source:CollectionOwners|CurrentCollectionRecords)=>renderToStaticMarkup(await SettlementCheck({
-    db:caseConnection(rows).db,dealId,owners:source}))
+    db:caseConnection(rows).db,dealId,...('accounting' in source?{resolve:()=>source}:{owners:source})}))
   for(const role of ['sales','client']){
     rows.profiles[0].role=role
     assert.equal(await render(owners),'')
