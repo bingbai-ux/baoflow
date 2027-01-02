@@ -165,7 +165,11 @@ export async function readCaseSalesRecord(dealId:string,assignment:CaseOperation
     // Retain the resolver's scope before the login refresh can change it.
     const desk=readOnlySales(source,actor,dealId)
     if(!await login())return held
-    return await desk.record(login,intake)??held
+    const record=await desk.record(login,intake)
+    if(!record)return held
+    if(record.state==='receipts'&&record.handoff.state==='saved'&&record.schedule.state==='unknown'&&!record.action)
+      return {...record,action:'引取は確認済みです。予定を作り直さず、元の相談で保存結果を確認してください'} as const
+    return record
   }catch{return held}
 }
 

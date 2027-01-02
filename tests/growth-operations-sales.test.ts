@@ -169,7 +169,8 @@ test('営業受付 | 引取と予定の保存を別々に確認。記録権・�
   assert.deepEqual(await f.receipts(),{state:'receipts',handoff,schedule:{state:'unknown',requestId:null}})
   const reopen=()=>readCaseSalesRecord(dealId,()=>f.resolve,f.login)
   const facts={leadId:lead.leadId,handoff,history:null,canContact:false,canOrder:false,canSend:false,canRetry:false}
-  assert.deepEqual(await reopen(),{...facts,state:'receipts',leadVersion:3,dueOn:null,schedule:{state:'unknown',requestId:null}})
+  assert.deepEqual(await reopen(),{...facts,state:'receipts',leadVersion:3,dueOn:null,schedule:{state:'unknown',requestId:null},
+    action:'引取は確認済みです。予定を作り直さず、元の相談で保存結果を確認してください'})
   f.state.evidenceVersion++
   assert.deepEqual(await reopen(),{state:'hold',action:null})
   f.state.evidenceVersion--
