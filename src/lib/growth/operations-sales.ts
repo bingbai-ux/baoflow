@@ -9,7 +9,8 @@ import { draftReceipt, requireActive } from './job-store'
 import { canonicalId } from './lead'
 import { registeredOrigin, registeredPartner } from './partner'
 import { operationsHold, type operationsNext } from './operations'
-import { connectOperationsHandoff, createOperationsInbox, type OperationsHandoffOwner } from './operations-inbox'
+import { connectOperationsHandoff, createOperationsInbox, type OperationsHandoffOwner,
+  type PendingReviewSource } from './operations-inbox'
 import { connectAssignedSales, type createAssignedSalesCase } from './sales-owner'
 import { createSalesWorkflow, type SalesRuntime } from './workflow'
 
@@ -23,9 +24,9 @@ type CaseNext=Next|(Omit<ReturnType<typeof operationsHold>,'reason'>&{reason:'re
 // Bound by the authenticated server for this case only. current() must
 // resolve a distinct personnel appointment, not infer one from #9 login.
 // Revoke its signal on stop, transfer or loss of authority even if restored.
-export type CaseOperations=Pick<OperationsHandoffOwner,'current'|'replacement'>&Readonly<{
+export type CaseOperations=(Pick<OperationsHandoffOwner,'current'|'replacement'>&Readonly<{
   actorId:string;dealId:string;stopped:boolean
-}>
+}>)|Readonly<{actorId:string;dealId:string;pendingReview:PendingReviewSource}>
 // A configured appointment owner selects one existing reader. Missing or
 // unreadable appointments cannot authorize the ordinary directory path.
 type Route='ordinary'|CaseOperations|SalesOperationSource|null|undefined
@@ -34,10 +35,22 @@ export type CaseOperationSource=(actorId:string,dealId:string)=>Route|Promise<Ro
 async function assignedCase(source:CaseOperations|null,identify:typeof staffForLeads,dealId:string):Promise<CaseNext>{
   if(!source||typeof window!=='undefined')return operationsHold('unavailable')
   try{
-    const {actorId,current,replacement}=source
+    const {actorId}=source
+    if(source.dealId!==dealId||!actorId)return operationsHold('access')
+    if('pendingReview' in source){
+      const {pendingReview}=source
+      const same=()=>source.actorId===actorId&&source.dealId===dealId&&source.pendingReview===pendingReview&&
+        !('current' in source||'replacement' in source||'stopped' in source)
+      const login=async()=>{
+        const session=await identify()
+        return same()&&session?.actor===actorId?session:null
+      }
+      const next=await createOperationsInbox({pendingReview},login).next(dealId)
+      return same()?next:operationsHold('changed')
+    }
+    const {current,replacement}=source
     const enabled=()=>source.stopped===false&&source.actorId===actorId&&source.dealId===dealId&&
       source.current===current&&source.replacement===replacement
-    if(source.dealId!==dealId||!actorId)return operationsHold('access')
     if(!enabled())return operationsHold('stopped')
     const login=async()=>{
       const session=await identify()

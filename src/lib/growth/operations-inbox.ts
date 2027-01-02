@@ -7,14 +7,24 @@ import { readPages } from '../supabase/read-pages'
 import { stableRecord } from './archive'
 import { requireTool, type AgentExercise } from './engine'
 import { canonicalId } from './lead'
-import { operationsHold, operationsNext, type ReminderBasis } from './operations'
+import { operationsHold, operationsNext, operationsPriority, type ReminderBasis } from './operations'
 import { bindHandoff, type HandoffAuthority, type HandoffSource } from './operations-handoff'
 import type { bindSalesOperation } from './operations-sales'
+import { registeredOrigin } from './partner'
 
 type Session=NonNullable<Awaited<ReturnType<typeof staffForLeads>>>
+// The server supplies the original consultation and the operator's explicit
+// selection. Never infer independence from a task name or a missing review.
+// Revoke on transfer, stop or any change of receipt, edition or selection.
+export type PendingReviewSource=(actorId:string,dealId:string)=>Promise<Readonly<{
+  actorId:string;dealId:string;clientId:string;leadId:string;leadVersion:number
+  requestId:string;revision:number;state:'held'
+  taskId:string;selectedBy:string;dependency:'independent'|'same-draft';invalidated:AbortSignal
+}>|null>
 type Services={
   handoff?:HandoffSource
   sales?:ReturnType<typeof bindSalesOperation>
+  pendingReview?:PendingReviewSource
   timing?:(dealId:string,sourceId:string)=>Promise<ReminderBasis|null>
   // A human can inspect the operational record without involving an agent.
   // An agent may only review evidence, never inherit the owner's authority.
@@ -81,6 +91,45 @@ async function read(session:Session,dealId:string,salesId=session.actor){
     .eq('item->>deal',dealId).order('id').range(from,to))
   if(page.error)throw Error('回答状況を確認できません')
   return snapshot(actor,{current,details:result.data,orderedCount,followups:page.rows,count:page.rows.length})
+}
+
+// Read just the selected #9 task. A first response, a transfer or a task
+// no longer present in the limited history cannot establish completion.
+async function selectedWork(source:PendingReviewSource,session:Session,work:NonNullable<Awaited<ReturnType<typeof read>>>){
+  const {id:dealId,sales_user_id:actor,client_id:client}=work.current
+  const row=await source(actor,dealId)
+  if(!row||row.actorId!==actor||row.dealId!==dealId||row.clientId!==client||row.state!=='held'||
+    ![row.clientId,row.leadId,row.requestId,row.taskId,row.selectedBy].every(canonicalId)||
+    row.requestId===row.taskId||!Number.isSafeInteger(row.revision)||row.revision<1||
+    (row.dependency!=='independent'&&row.dependency!=='same-draft'))return null
+  const {invalidated,leadId,taskId,dependency}=row
+  if(!(invalidated instanceof AbortSignal)||invalidated.aborted)return null
+  const {tasks,recent,summary}=work.details
+  const open=tasks.filter(t=>t.id===taskId),closed=recent.filter(t=>t.id===taskId)
+  const task=open[0]??closed[0]
+  if(open.length+closed.length!==1||task.party!=='us'||task.ownerId!==row.selectedBy||
+    !canonicalId(task.threadId)||!(Date.parse(task.openedAt)<=Date.now()))return null
+  const complete=closed.length===1
+  if(complete){
+    if(task.outcome!=='complete'||!task.closedAt||!(Date.parse(task.closedAt)>=Date.parse(task.openedAt)&&
+      Date.parse(task.closedAt)<=Date.now())||tasks.some(t=>t.threadId===task.threadId))return null
+  }else{
+    const next=summary.next
+    if(task.ownerId!==actor||task.closedAt!==null||task.outcome!==null||next?.id!==taskId||
+      next.party!=='us'||next.ownerId!==actor||next.dueAt!==task.dueAt||
+      !(Date.parse(task.dueAt)>Date.parse(task.openedAt)))return null
+  }
+  const stamp=stableRecord(row)
+  // The CRM edition is independent of the specialist's appointment. Read
+  // the case's actual lead under this login, never query a supplied lead ID.
+  // An urgent #9 action has its own route and must not wait on the CRM.
+  if(!operationsPriority(dealId,work.details,work.rows)){
+    const origin=await registeredOrigin(session,dealId)
+    if(!origin||origin.clientId!==client||origin.leadId!==leadId||origin.version!==row.leadVersion)return null
+  }
+  return {leadId,dependency,complete,
+    version:stableRecord([stamp,task.threadId,task.ownerId,task.openedAt,task.closedAt,task.outcome,task.subject,task.subjectId]),
+    current:()=>row.invalidated===invalidated&&!invalidated.aborted&&stableRecord(row)===stamp}
 }
 
 type Pending=Extract<HandoffAuthority,{state:'pending'}>
@@ -152,8 +201,10 @@ export function connectOperationsHandoff(owner:OperationsHandoffOwner,identify:t
 
 export function createOperationsInbox(services:Services={},identify:typeof staffForLeads=staffForLeads){
   if(typeof window!=='undefined')throw Error('運営の照合はサーバー専用です')
-  const agent=services.agent
+  const {agent,pendingReview}=services
   function enabled(){
+    if(services.pendingReview!==pendingReview||('pendingReview' in services&&
+      (typeof pendingReview!=='function'||agent||services.sales||services.handoff)))return false
     if(agent===undefined)return services.agent===undefined
     if(agent?.role!=='reviewer'||agent.engine.stopped!==false||agent!==services.agent)return false
     requireTool(agent.role,'check-evidence')
@@ -167,6 +218,8 @@ export function createOperationsInbox(services:Services={},identify:typeof staff
       if(!first||!canonicalId(first.actor))return operationsHold('access')
       const initial=await read(first,dealId)
       if(!initial)return operationsHold('access')
+      const selected=pendingReview&&await selectedWork(pendingReview,first,initial)
+      if(pendingReview&&!selected)return operationsHold('access')
       const task=initial.details.summary.next
       const basis=task&&initial.rows.some(row=>row.id===task.id&&row.reason==='waiting')&&services.timing
         ?await services.timing(dealId,task.id):null
@@ -179,6 +232,7 @@ export function createOperationsInbox(services:Services={},identify:typeof staff
       if(latest?.actor!==first.actor)return operationsHold('access')
       const current=await read(latest,dealId)
       if(!current||current.version!==initial.version)return operationsHold('changed')
+      const confirmed=pendingReview&&await selectedWork(pendingReview,latest,current)
       // The follow-up projection can span pages. A transfer during that
       // wait must not return an old owner's instruction.
       const end=await identify()
@@ -186,6 +240,16 @@ export function createOperationsInbox(services:Services={},identify:typeof staff
         return operationsHold('access')
       if(!enabled()||(basis&&(!(basis.revoked instanceof AbortSignal)||basis.revoked.aborted)))
         return operationsHold('stopped')
+      if(selected){
+        if(!confirmed||confirmed.version!==selected.version||!selected.current()||!confirmed.current())
+          return operationsHold('changed')
+        const priority=operationsPriority(dealId,current.details,current.rows)
+        if(priority)return priority
+        if(selected.dependency==='same-draft'||selected.complete)
+          return operationsHold('stopped',{party:'us',action:'元の受付を確認',
+            reason:selected.complete?'通常作業は完了・専任審査は保留中':'同じ原稿の審査を保留中',
+            path:'/leads/'+selected.leadId})
+      }
       const next=operationsNext(dealId,latest.actor,current.details,current.rows,Date.now(),basis)
       if(next.status!=='clear'||!sales)return next
       if(services.sales!==sales||!follow)return operationsHold('changed')

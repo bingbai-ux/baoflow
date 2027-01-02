@@ -3,7 +3,8 @@ import test from 'node:test'
 import type {HandoffDetails,Task} from '../src/lib/handoffs/types'
 import type {staffForLeads} from '../src/lib/leads/repository'
 import {createCaseNext,type CaseOperations} from '../src/lib/growth/operations-sales'
-import {connectOperationsHandoff,type OperationsHandoffOwner} from '../src/lib/growth/operations-inbox'
+import {connectOperationsHandoff,createOperationsInbox,type OperationsHandoffOwner,
+  type PendingReviewSource} from '../src/lib/growth/operations-inbox'
 
 const id=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
 const dealId=id(1),clientId=id(2),salesId=id(3),ownerId=id(4),threadId=id(5),taskId=id(6),requestId=id(7)
@@ -12,6 +13,8 @@ type Original=NonNullable<Awaited<ReturnType<OperationsHandoffOwner['current']>>
 
 function fixture(){
   const current={id:dealId,client_id:clientId,sales_user_id:salesId,updated_at:openedAt,archived_at:null}
+  const origin={lead_id:id(30),channel:'assisted',term_revision:null,owner_id:salesId,client_id:clientId,
+    source:'web',version:5,available:true}
   const head={id:taskId,action:'検収資料を照合',party:'us' as const,ownerId,owner:'作業担当',dueAt,
     priority:4,noticeStatus:null}
   const task:Task={...head,openedAt,closedAt:null,threadId,respondedAt:'2026-01-04T12:03:00Z',blocked:false,
@@ -26,6 +29,14 @@ function fixture(){
     staff:[{id:salesId,name:'担当営業'},{id:ownerId,name:'作業担当'},{id:id(8),name:'交替先'}]}
   const db={
     from(table:string){
+      if(table==='sales_lead_deals'||table==='sales_lead_queue'){
+        const filters:Record<string,string>={}
+        return {select(){return this},eq(key:string,value:string){filters[key]=value;return this},maybeSingle(){
+          const same=table==='sales_lead_deals'?filters.deal_id===dealId:
+            filters.id===origin.lead_id&&filters.owner_id===origin.owner_id
+          return {data:origin.available&&same?structuredClone(origin):null,error:null}
+        }}
+      }
       assert.ok(['deals','factory_purchase_orders'].includes(table))
       return {select(){return this},eq(){return this},is(){return this},not(){return {count:0,error:null}},
         maybeSingle(){return {data:structuredClone(current),error:null}}}
@@ -42,7 +53,7 @@ function fixture(){
   const change=new AbortController()
   const assignment={dealId,clientId,salesId,ownerId,taskId,threadId,dueAt,requestId,revision:'S1',state:'pending' as const}
   let original:Original={assignment,receipt:'none',revoked:change.signal}
-  const state={actor:ownerId,writes:0,lost:false,pin:()=>{},change,task,details}
+  const state={actor:ownerId,writes:0,lost:false,pin:()=>{},change,task,details,current,origin}
   const owner:OperationsHandoffOwner={
     async current(){return original},
     async transaction(actor,deal,run){
@@ -227,6 +238,114 @@ function caseRead(f:ReturnType<typeof fixture>,operations:CaseOperations|null){
   return createCaseNext(async()=>assert.fail('専用の担当照会から営業予定を参照しない'),f.identify,
     {includeOrigin:true,operations})(dealId)
 }
+
+function pendingFixture(){
+  const {state,identify}=fixture()
+  const {task,details}=state
+  state.actor=salesId
+  const work={ownerId:salesId,owner:'担当営業',action:'納期確認・非公開メモ'}
+  Object.assign(task,work,{threadId:task.id,respondedAt:null})
+  Object.assign(details.summary.next!,work)
+  details.recent=[]
+  const appointment={actorId:salesId,dealId,clientId,leadId:id(30),leadVersion:5,requestId,revision:2,state:'held' as const,
+    taskId,selectedBy:salesId,dependency:'independent' as const,invalidated:state.change.signal}
+  let issued:Awaited<ReturnType<PendingReviewSource>>=appointment
+  const pendingReview:PendingReviewSource=async()=>issued
+  const page=()=>createCaseNext(null,identify,{assignment:(actorId,dealId)=>({actorId,dealId,pendingReview})})(dealId)
+  const inbox=()=>createOperationsInbox({pendingReview},identify).next(dealId)
+  function completed(){
+    details.summary.next=null
+    details.summary.openCount=0
+    details.tasks=[]
+    details.recent=[{...task,outcome:'complete',closedAt:'2026-01-04T12:30:00Z',evidence:'非公開'}]
+  }
+  return {state,appointment,page,inbox,identify,completed,issue:(row:typeof issued)=>{issued=row}}
+}
+
+test('専任審査の保留中 | 本人指定の独立作業だけを案件と一覧から確認。完了後は同じ相談に戻る',async()=>{
+  const f=pendingFixture()
+  const pending=await f.page()
+  assert.deepEqual(pending,await f.inbox())
+  assert.deepEqual(pending.next,{party:'us',action:'引き継ぎ内容を確認',reason:'確認・連絡',dueAt,
+    path:'/deals/'+dealId+'#handoff-'+dealId})
+  assert.equal(pending.status,'review')
+  f.state.task.respondedAt='2026-01-04T12:03:00Z'
+  assert.equal((await f.page()).next?.action,'回答後の残作業を確認')
+  f.completed()
+  const history=structuredClone(f.state.details.recent)
+  const done=await f.inbox()
+  assert.deepEqual(done,await f.page())
+  assert.deepEqual(done.next,{party:'us',action:'元の受付を確認',reason:'通常作業は完了・専任審査は保留中',
+    path:'/leads/'+f.appointment.leadId})
+  assert.deepEqual(f.state.details.recent,history)
+  assert.equal(f.state.writes,0)
+})
+
+test('専任審査の保留中 | 同じ未承認原稿に依存する作業は元受付だけ。本人の明示がなければ案内なし',async()=>{
+  const f=pendingFixture()
+  f.issue({...f.appointment,dependency:'same-draft'})
+  const held=await f.inbox()
+  assert.deepEqual(await f.page(),held)
+  assert.deepEqual(held,{status:'hold',reason:'stopped',canContact:false,canSend:false,canOrder:false,reminder:null,
+    next:{party:'us',action:'元の受付を確認',reason:'同じ原稿の審査を保留中',path:'/leads/'+f.appointment.leadId}})
+  for(const grant of [null,{...f.appointment,selectedBy:ownerId},{...f.appointment,taskId:id(66)}]){
+    f.issue(grant)
+    assert.equal((await f.page()).next,null)
+  }
+  f.issue(f.appointment)
+  f.state.details.unresolvedParties=['factory']
+  f.state.origin.available=false
+  assert.equal((await f.inbox()).next?.reason,'送信結果不明')
+  assert.equal(f.state.writes,0)
+})
+
+test('専任審査の保留中 | 元相談の案件紐付・会社・営業本人・相談版が照合できないとリンクを出さない',async()=>{
+  const f=pendingFixture()
+  f.issue({...f.appointment,dependency:'same-draft'})
+  const original={...f.state.origin}
+  for(const change of [{available:false},{lead_id:id(31)},{client_id:id(33)},{owner_id:ownerId},{version:6}]){
+    Object.assign(f.state.origin,original,change)
+    assert.equal((await f.page()).next,null)
+  }
+  Object.assign(f.state.origin,original)
+  f.completed()
+  let reads=0
+  const pendingReview:PendingReviewSource=async()=>{
+    if(++reads===2)f.state.origin.version++
+    return f.appointment
+  }
+  assert.equal((await createOperationsInbox({pendingReview},f.identify).next(dealId)).next,null)
+  assert.equal(reads,2)
+  assert.equal(f.state.writes,0)
+})
+
+test('担当交代 | 旧担当と読取中の元受付・版変更は非開示。既に完了した通常作業を再開しない',async()=>{
+  const f=pendingFixture()
+  f.completed()
+  const history=structuredClone(f.state.details.recent)
+  for(const changed of [{requestId:id(32)},{revision:3},{actorId:ownerId}]){
+    let reads=0
+    const pendingReview:PendingReviewSource=async()=>++reads===1?f.appointment:{...f.appointment,...changed}
+    assert.equal((await createOperationsInbox({pendingReview},f.identify).next(dealId)).next,null)
+  }
+  f.state.current.sales_user_id=ownerId
+  f.state.change.abort()
+  assert.equal((await f.page()).next,null)
+  f.state.actor=ownerId
+  assert.equal((await f.inbox()).next,null)
+  f.issue({...f.appointment,actorId:ownerId,invalidated:new AbortController().signal})
+  assert.equal((await f.page()).next,null)
+  f.state.origin.owner_id=ownerId
+  f.state.origin.version++
+  f.issue({...f.appointment,actorId:ownerId,leadVersion:6,revision:3,invalidated:new AbortController().signal})
+  const next=await f.page()
+  assert.equal(next.next?.path,'/leads/'+f.appointment.leadId)
+  assert.doesNotMatch(JSON.stringify(next),/非公開|ownerId|requestId|revision|taskId/)
+  assert.deepEqual(f.state.details.recent,history)
+  f.state.details.recent[0].outcome='transfer'
+  assert.equal((await f.inbox()).next,null)
+  assert.equal(f.state.writes,0)
+})
 
 test('通常案件の主操作 | 営業の通常確認と後任本人の照会を分け、移管と引取を区別する',async()=>{
   const f=fixture()
