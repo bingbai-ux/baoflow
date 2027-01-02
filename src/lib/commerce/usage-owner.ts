@@ -3,8 +3,9 @@ import type { ClientScope, SupplyReader } from '../contracts/work'
 import { customerWorkspace, type CustomerStock } from '../portal/customer-workspace'
 import { sameBuyer, stableStamp } from './checkout'
 import type { CheckoutSession } from './customer-checkout'
-import { isRecord, requestNumber, reviewFingerprint } from './draft'
-import { activeUsagePermission, changeUsageDeclaration, inspectUsageDeclaration, type UsageCommand, type UsageOriginals, type readUsageStatement } from './usage'
+import { isRecord, requestNumber } from './draft'
+import { activeUsagePermission, changeUsageDeclaration, declaredUsage, inspectUsageDeclaration, usageVersion,
+  type UsageCommand, type UsageOriginals, type readUsageStatement } from './usage'
 
 type Key=Parameters<UsageOriginals['permission']>[0]
 type Version=Parameters<typeof changeUsageDeclaration>[2]
@@ -103,7 +104,7 @@ function usageAccess(access:Access,master:Master|null,issuer:UsageIssuer|null){
   const selected=master&&stableStamp([master.product,master.packing])
   let busy=false,uncertain=false,bound:ClientScope|undefined
   return async (input?:({expected:Version}|{version:string})&{command:UsageCommand})=>{
-    if(typeof window!=='undefined'||!issuer||!master?.packing||busy)return held
+    if(typeof window!=='undefined'||!issuer||!master?.packing||!selected||busy)return held
     if(input&&uncertain)return recheck
     busy=true
     let saving=false
@@ -146,10 +147,7 @@ function usageAccess(access:Access,master:Master|null,issuer:UsageIssuer|null){
         const context={scope:owner,offer:tx.master,permission,nowMs}
         // A customer sees only a comparison value, never the internal
         // evidence or grant. Compare inside the same locked transaction.
-        const fingerprint=(row:Projection)=>reviewFingerprint({
-          stamp:stableStamp(['buyer-usage',owner,selected,permission,row.expected,row.current,
-            ...(itemId===undefined?[]:[itemId])]),
-        })
+        const fingerprint=(row:Projection)=>usageVersion(owner,selected,permission,row,itemId)
         const expected=change&&'expected' in change?change.expected:structuredClone(prior.record.expected)
         if(change&&'version' in change)
           check(selectedBuyer&&change.version===await fingerprint(prior.record))
@@ -298,13 +296,7 @@ function buyerUsageAction(session:()=>Promise<CheckoutSession>,issuer:UsageIssue
       const {current,version}=result
       const view={state:'read',unit:master.product.unit,version,
         ...(result.replenishmentOnly?{replenishmentOnly:true as const}:{})} as const
-      if(!current)return {...view,usage:null}
-      // Restore the entered decimal and period exactly. A rounded day/month
-      // display must never become a new declaration.
-      const places=String(current.scale).length-1
-      const digits=String(current.quantity).padStart(places+1,'0')
-      const text=places?digits.slice(0,-places)+'.'+digits.slice(-places):digits
-      return {...view,usage:{text,period:current.period}}
+      return {...view,usage:declaredUsage(current)}
     }catch{return held}
   }
 }

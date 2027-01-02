@@ -3,6 +3,7 @@ import type { ClientScope } from '../contracts/work'
 import { priceRows, reviewCart, selectLine, type Shop } from './checkout'
 import { isRecord } from './draft'
 import { coverage, quantityFor, sum, usageRate, type Usage } from './forecast'
+import type { UsageOriginals } from './usage'
 import type { UsageIssuer } from './usage-owner'
 
 // Private optional sources. A price comparison never grants the right to
@@ -11,6 +12,8 @@ type Window=Readonly<{quantity:number;days:number;from:string;through:string
   invalidated:AbortSignal;active:()=>boolean}>
 export type BuyerDemandSources=Readonly<{
   actual?:(owner:ClientScope,offer:CatalogOffer)=>Promise<Window|null>
+  // Select one authority for declarations. Originals are read-only.
+  originals?:UsageOriginals
   declarations?:UsageIssuer
 }>
 export type PurchaseComparison=Readonly<{

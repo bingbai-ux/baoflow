@@ -97,8 +97,8 @@ export function portalReader(source:PortalCheckoutSources,now:()=>number=Date.no
 // This quote can read a declaration only. The stock action owns changes.
 // Keep the live issuer reference without forwarding other demand sources.
 export function bindPortalCheckout(db:CheckoutSession,dealId:string,source?:PortalCheckoutSources|null,
-  demand?:Pick<BuyerDemandSources,'declarations'>){
-  const {inspect,prepare,compare,statement}=bindCustomerCheckout(()=>db,dealId,source?portalReader(source):null,
-    null,{get declarations(){return demand?.declarations}})
-  return {inspect,prepare,compare,...(statement?{readStatement:(item:number)=>statement(item,{kind:'read'})}:{})}
+  demand?:Pick<BuyerDemandSources,'declarations'|'originals'>){
+  const {inspect,prepare,compare,readStatement}=bindCustomerCheckout(()=>db,dealId,source?portalReader(source):null,
+    null,{get declarations(){return demand?.declarations},get originals(){return demand?.originals}})
+  return {inspect,prepare,compare,...(readStatement?{readStatement}:{})}
 }

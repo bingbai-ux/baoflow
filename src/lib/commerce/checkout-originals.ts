@@ -297,6 +297,21 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
     }catch{return lookup}
   }
   let pending=false
+  const {statement,readStatement}=checkout
+  async function withUsage<T>(run:()=>Promise<T>,saving=false){
+    const held={state:'held'} as const
+    if(!inspected||!live||pending||attempted)return held
+    const previous=live
+    let started=false
+    try{
+      previous()
+      started=true
+      const result=await run()
+      previous()
+      live()
+      return result
+    }catch{return started&&saving?{state:'recheck'} as const:held}
+  }
   return {
     ...(issuer||recovery?{receipt}:{}),
     ...(issuer?{
@@ -338,20 +353,10 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
         return result
       }catch{return quote}
     },
-    ...(checkout.statement?{async statement(...args:Parameters<NonNullable<typeof checkout.statement>>){
-      const held={state:'held'} as const
-      if(!inspected||!live||!checkout.statement||pending||attempted)return held
-      const previous=live
-      let started=false
-      try{
-        previous()
-        started=true
-        const result=await checkout.statement(...args)
-        previous()
-        live()
-        return result
-      }catch{return started&&args[1]?.kind!=='read'?{state:'recheck'} as const:held}
-    }}:{}),
+    ...(statement?{statement:(...args:Parameters<typeof statement>)=>
+      withUsage(()=>statement(...args),args[1]?.kind!=='read')}:{}),
+    ...(!statement&&readStatement?{readStatement:(...args:Parameters<typeof readStatement>)=>
+      withUsage(()=>readStatement(...args))}:{}),
     async prepare(...args:Parameters<typeof checkout.prepare>){
       if(!inspected||!live)return quote
       const inspectedVersion=live

@@ -12,6 +12,7 @@ import { checkoutEntry } from './entry'
 import type { IssuedReceipt } from './history'
 import { validDeadline } from './period'
 import { comparePurchase, type BuyerDemandSources, type PurchaseComparison } from './purchase-comparison'
+import { readComparisonUsage } from './usage'
 import { createBuyerUsageAction, type BuyerUsageCommand } from './usage-owner'
 
 export type CheckoutSession=Pick<Awaited<ReturnType<typeof createClient>>,'auth'|'rpc'>
@@ -167,9 +168,12 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
     })
   }
 
-  const history=demand?.actual,records=demand?.declarations
+  const history=demand?.actual,records=demand?.declarations,originals=demand?.originals
   const transactUsage=records?.transact
-  const sameIssuer=()=>records===demand?.declarations&&records?.transact===transactUsage
+  const {permission,declaration,nowMs}=originals??{}
+  const sameIssuer=()=>records===demand?.declarations&&originals===demand?.originals&&
+    (originals===undefined?records?.transact===transactUsage:records===undefined&&
+      originals.permission===permission&&originals.declaration===declaration&&originals.nowMs===nowMs)
   function usageAction(shop:Shop,retain?:Parameters<typeof createBuyerUsageAction>[4]){
     requireCase(shop.offer.packing&&records&&sameIssuer())
     const {sku,specRevision,packingRevision}=shop.offer.packing
@@ -190,11 +194,20 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
   }
   const preparedFor=(fingerprint:string)=>!busy&&!lookupOnly&&prepared?.confirmation.fingerprint===fingerprint
   async function readStatement(item:number,shop:Shop){
+    requireCase(sameIssuer())
     let active:((now:number)=>boolean)|undefined
-    const read=usageAction(shop,(signal,checkedAt,until)=>{
-      active=now=>!signal.aborted&&checkedAt<=now&&now<until
-    })
-    const saved=await read({kind:'read'})
+    let saved
+    if(originals){
+      const original=await readComparisonUsage(shop.scope,shop.offer,originals)
+      requireCase(original)
+      active=original.current
+      saved=original.view
+    }else{
+      const read=usageAction(shop,(signal,checkedAt,until)=>{
+        active=now=>!signal.aborted&&checkedAt<=now&&now<until
+      })
+      saved=await read({kind:'read'})
+    }
     // The buyer can lose the reviewed quotation or change packing while
     // the independent declaration is loading. Reopen the same displayed
     // item and keep the declaration valid through that final review.
@@ -202,6 +215,23 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
     const now=time(reader.now())
     requireCase(sameIssuer()&&active?.(now)&&now<Date.parse(shop.offer.price!.expiresAt))
     return saved
+  }
+  // The read-only route never accepts a buyer command. Both routes
+  // recheck the displayed quote and use the same consent-bound version.
+  async function statement(item:number,command:BuyerUsageCommand){
+    const held={state:'held'} as const
+    if(!stamp||busy||lookupOnly||!sameIssuer())return held
+    busy=true
+    try{
+      const input=structuredClone(command)
+      const shop=await selected(item)
+      if(!shop)return held
+      if(input.kind==='read'){
+        requireCase(isRecord(input,['kind']))
+        return await readStatement(item,shop)
+      }
+      return await usageAction(shop)(input)
+    }catch{return held}finally{busy=false}
   }
   return {
     // The owner must not issue a request number while a recheck is in flight.
@@ -234,22 +264,10 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
         return comparePurchase(shop,request,null)??quote
       }catch{return blocked}finally{busy=false}
     },
-    // Declarations have their own permission and version. Never write a
-    // comparison result, the observed history or the state of the cart.
-    ...(records?{async statement(item:number,command:BuyerUsageCommand){
-      const held={state:'held'} as const
-      if(!stamp||busy||lookupOnly||!sameIssuer())return held
-      busy=true
-      try{
-        const input=structuredClone(command)
-        const shop=await selected(item)
-        if(!shop)return held
-        if(input.kind==='read'){
-          requireCase(isRecord(input,['kind']))
-          return await readStatement(item,shop)
-        }
-        return await usageAction(shop)(input)
-      }catch{return held}finally{busy=false}
+    ...(records&&originals===undefined?{statement}:{}),
+    ...(records||originals?{async readStatement(item:number){
+      if(arguments.length!==1)return {state:'held'} as const
+      return statement(item,{kind:'read'})
     }}:{}),
     async inspect(){
       if(busy||lookupOnly)return blocked

@@ -10,7 +10,7 @@ import { createCheckoutCustody, type InitialConfirmation, type InitialIssuer, ty
 import type { InitialReceiptRecovery, InitialReceiptTicket } from '../src/lib/commerce/checkout-recovery'
 import type { CheckoutSession } from '../src/lib/commerce/customer-checkout'
 import { bindPortalCheckout } from '../src/lib/commerce/portal-checkout'
-import { changeUsageDeclaration } from '../src/lib/commerce/usage'
+import { changeUsageDeclaration, type UsageOriginals } from '../src/lib/commerce/usage'
 import { bindUsagePublication, type UsageIssuer } from '../src/lib/commerce/usage-owner'
 import { sampleShop } from './fixtures/commerce'
 import { storageShop } from './fixtures/commerce-storage'
@@ -240,6 +240,71 @@ test('本人が選んだ保存版だけで保管を比較し、旧版・撤回�
   assert.deepEqual(result,manual)
   assert.equal(reads,2)
   assert.doesNotMatch(JSON.stringify(result),/savedVersion|version|1\.000000|consentId|evidenceId|actorId/)
+  await t.test('読取専用の同意を再照合し、同じ量の再同意でも旧版だけを無効にする',async t=>{
+    t.mock.timers.enable({apis:['Date'],now:state.now})
+    const purchase=rows.purchase[0],offer=purchase.review?.offers[0]
+    assert.ok(offer)
+    let grant={...permission},record=structuredClone(row),inspections=0
+    let consent=new AbortController(),edition=new AbortController()
+    const originals:UsageOriginals={
+      nowMs:()=>state.now,
+      permission:async()=>({record:grant,invalidated:consent.signal}),
+      declaration:async()=>{inspections++;return {record,invalidated:edition.signal}},
+    }
+    const source={purchase:async()=>purchase,offer:async()=>offer}
+    const quote=bindPortalCheckout(db,dealId,source,{originals})
+    const own=storageExample(),confirmation=custody(reviewedProof(initial(own)))
+    const checkout=bindOwnerCheckout(own.db,dealId,createCheckoutPublications(confirmation.sources),{originals})
+    assert.equal((await quote.inspect()).state,'approved')
+    assert.equal((await checkout.inspect()).state,'approved')
+    assert.ok(quote.readStatement&&checkout.readStatement)
+    assert.equal('statement' in checkout,false)
+    const change={kind:'withdraw',version:prior.version}
+    assert.deepEqual(await Reflect.apply(checkout.readStatement,null,[0,change]),{state:'held'})
+    const legacy=bindPortalCheckout(db,dealId,source,{originals:{...originals,
+      permission:async()=>({record:{...grant,purchaseComparison:undefined},invalidated:consent.signal})}})
+    const conflict=bindPortalCheckout(db,dealId,source,{...demand,originals})
+    for(const held of [legacy,conflict]){
+      assert.equal((await held.inspect()).state,'approved')
+      assert.deepEqual(await held.readStatement!(0),{state:'held'})
+    }
+    assert.equal(inspections,0)
+    assert.deepEqual(await quote.readStatement(0),prior)
+    assert.deepEqual(await checkout.readStatement(0),prior)
+    assert.deepEqual(await quote.compare(choice),manual)
+    const prepared=await checkout.prepare(picks,'transfer')
+    assert.ok(prepared.state==='prepared'&&prepared.canAccept&&prepared.totalJpy===2787)
+    consent.abort()
+    assert.deepEqual(await checkout.readStatement(0),{state:'held'})
+    consent=new AbortController()
+    grant={...grant,consentRevision:consentRevision+1}
+    assert.deepEqual(await quote.readStatement(0),{state:'held'})
+    const renewed={...empty,expected:{...expected,consentRevision:grant.consentRevision}}
+    const renewedContext={...context,permission:grant}
+    edition.abort()
+    edition=new AbortController()
+    record={...renewed,...changeUsageDeclaration(renewedContext,renewed,renewed.expected,{kind:'share',agreed:true,usage})}
+    const latest=await checkout.readStatement(0)
+    assert.ok(latest.state==='read'&&latest.version!==prior.version)
+    assert.deepEqual(latest.usage,prior.usage)
+    assert.equal((await checkout.compare(choice)).state,'blocked')
+    const fresh={...input,usage:{savedVersion:latest.version}}
+    assert.deepEqual(await quote.compare(fresh),manual)
+    const receipt=await checkout.accept!(prepared.fingerprint)
+    assert.equal(receipt.state,'review')
+    const retained=structuredClone(confirmation.saved.rows)
+    assert.equal(retained[0].draft.lines[0].quantity,100)
+    edition.abort()
+    edition=new AbortController()
+    record={...record,...changeUsageDeclaration(renewedContext,record,record.expected,{kind:'withdraw'})}
+    const withdrawn=await quote.readStatement(0)
+    assert.ok(withdrawn.state==='read'&&withdrawn.usage===null)
+    assert.equal((await quote.compare(fresh)).state,'blocked')
+    assert.deepEqual(await quote.compare({...input,usage}),manual)
+    assert.deepEqual(await confirmation.open().receipt!(),receipt)
+    assert.deepEqual(confirmation.saved.rows,retained)
+    assert.deepEqual([reads,stages],[2,0])
+  })
   await t.test('本人の見積で申告を読み、選択した版だけ比較。申告変更と購入受付は公開しない',async t=>{
     t.mock.timers.enable({apis:['Date'],now:state.now})
     const purchase=rows.purchase[0],offer=purchase.review?.offers[0]

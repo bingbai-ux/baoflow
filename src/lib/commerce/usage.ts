@@ -3,7 +3,7 @@ import type { ClientScope } from '../contracts/work'
 import { specIssues, type QuantityUnit } from '../process/package-spec'
 import { sameBuyer, stableStamp } from './checkout'
 import { validQuantity } from '../process/offer-format'
-import { isRecord, requestNumber } from './draft'
+import { isRecord, requestNumber, reviewFingerprint } from './draft'
 import { usageRate, type Period, type Usage } from './forecast'
 
 type Subject = PackingKey & Readonly<{ clientId: string; unit: QuantityUnit }>
@@ -193,11 +193,12 @@ export function activeUsagePermission(owner:Pick<ClientScope,'actorId'|'clientId
 
 // Validate the issuer's own empty revision or withdrawal as well as a
 // populated declaration. A missing record is not an empty revision.
-export function inspectUsageDeclaration(ctx:Omit<UsageContext,'offer'>&{offer:Master},prior:Declaration):Projection{
+function inspectDeclaration(ctx:Omit<UsageContext,'offer'>&{offer:Master},prior:Declaration,
+  basis:'approved'|'synthetic'):Projection{
   if(typeof window!=='undefined'||!ctx||prior?.available!==true)throw Error(stale)
   const {scope,offer,permission:p,nowMs}=ctx
   if(!sameBuyer(scope,prior.scope)||!requestNumber(scope.actorId)||!requestNumber(scope.clientId)||
-    !validTime(nowMs)||!activeUsagePermission(scope,offer,p,nowMs,'approved')||
+    !validTime(nowMs)||!activeUsagePermission(scope,offer,p,nowMs,basis)||
     stableStamp([prior.master.product,prior.master.packing])!==stableStamp([offer.product,offer.packing]))
     throw Error(stale)
   const {evidenceId,consentId,consentRevision}=p
@@ -207,6 +208,10 @@ export function inspectUsageDeclaration(ctx:Omit<UsageContext,'offer'>&{offer:Ma
     (prior.current!==null&&(!prior.current||!validStatement(prior.current,p,nowMs)||
       prior.current.revision!==last.revision)))throw Error(stale)
   return structuredClone({expected:last,current:prior.current,available:true})
+}
+
+export function inspectUsageDeclaration(ctx:Omit<UsageContext,'offer'>&{offer:Master},prior:Declaration):Projection{
+  return inspectDeclaration(ctx,prior,'approved')
 }
 
 /**
@@ -225,11 +230,24 @@ export function changeUsageDeclaration(ctx:Omit<UsageContext,'offer'>&{offer:Mas
   return revise({clientId,sku,specRevision,packingRevision,unit},new Date(ctx.nowMs).toISOString(),checked,expected,command)
 }
 
-// The authenticated replenishment reader supplies the buyer and its own stock
-// master. The customer's original retains its own master, not today's cart.
-// Do not convert the rate here. Finance alone applies the 30-day convention.
-export async function readUsageStatement(owner:ClientScope,offer:Master,source:UsageOriginals|null):
-  Promise<Readonly<{statement:UsageStatement;invalidated:AbortSignal}>|null>{
+// The same declaration and grant must produce the same version for readers
+// and editors. Stock commands additionally belong to the displayed item.
+export function usageVersion(owner:ClientScope,master:string,permission:UsageContext['permission'],
+  row:Projection,itemId?:string){
+  return reviewFingerprint({stamp:stableStamp(['buyer-usage',owner,master,permission,row.expected,row.current,
+    ...(itemId===undefined?[]:[itemId])])})
+}
+
+// Preserve the original period and decimal places, including trailing zeros.
+export function declaredUsage(current:UsageStatement|null){
+  if(!current)return null
+  const places=String(current.scale).length-1
+  const digits=String(current.quantity).padStart(places+1,'0')
+  const text=places?digits.slice(0,-places)+'.'+digits.slice(-places):digits
+  return {text,period:current.period}
+}
+
+async function readOriginals(owner:ClientScope,offer:Master,source:UsageOriginals|null,comparison:boolean){
   try{
     if(typeof window!=='undefined'||!source||owner.role!=='client'||!requestNumber(owner.actorId)||
       !requestNumber(owner.clientId)||!offer.packing)return null
@@ -237,10 +255,13 @@ export async function readUsageStatement(owner:ClientScope,offer:Master,source:U
     const {sku,specRevision,unit}=offer.product
     const key=Object.freeze({actorId,clientId,sku,specRevision,unit,packingRevision:offer.packing.packingRevision})
     const basis=offer.product.basis.kind
-    if(basis!=='approved'&&basis!=='synthetic')return null
+    if(basis!=='approved'&&(comparison||basis!=='synthetic'))return null
     const master=stableStamp([offer.product,offer.packing])
     const signals:AbortSignal[]=[]
-    const checks:(()=>boolean)[]=[]
+    const {permission,declaration,nowMs}=source
+    const checks=[()=>source.permission===permission&&source.declaration===declaration&&source.nowMs===nowMs&&
+      owner.actorId===actorId&&owner.clientId===clientId&&owner.role==='client'&&
+      stableStamp([offer.product,offer.packing])===master]
     function retain<T>(entry:Original<T>|null){
       if(!entry||!(entry.invalidated instanceof AbortSignal)||entry.invalidated.aborted)return null
       const {invalidated}=entry
@@ -249,27 +270,49 @@ export async function readUsageStatement(owner:ClientScope,offer:Master,source:U
       checks.push(()=>entry.invalidated===invalidated&&!invalidated.aborted&&stableStamp([entry.record])===stamp)
       return record
     }
-    let first:string|undefined,statement:UsageStatement|null=null
+    let first:string|undefined,latest:{permission:UsageContext['permission'];row:Projection}|undefined
     let time=source.nowMs()
     if(!validTime(time))return null
     for(let pass=0;pass<2;pass++){
-      const p=retain(await source.permission(key))
+      const p=retain(await permission.call(source,key))
       const now=source.nowMs()
       if(!p||!validTime(now)||now<time||!activeUsagePermission(key,offer,p,now,basis)||
+         comparison&&p.purchaseComparison!=='quantity-and-storage'||
          !checks.every(active=>active()))return null
-      const row=retain(await source.declaration(key))
+      const record=retain(await declaration.call(source,key))
       time=source.nowMs()
-      if(!row||!validTime(time)||time<now||time>=p.untilMs||!checks.every(active=>active())||
-         !sameBuyer(row.scope,owner)||owner.actorId!==actorId||owner.clientId!==clientId||
-         stableStamp([offer.product,offer.packing])!==master||stableStamp([row.master.product,row.master.packing])!==master||
-         row.available!==true||!row.current||!validStatement(row.current,p,time)||
-         !versions.every(k=>row.expected[k]===row.current![k]))return null
-      const stamp=stableStamp([p,row.current])
+      if(!record||!comparison&&!record.current||time<now||!checks.every(active=>active()))return null
+      const row=inspectDeclaration({scope:owner,offer,permission:p,nowMs:time},record,basis)
+      const stamp=stableStamp([p,row])
       if(first!==undefined&&first!==stamp)return null
       first=stamp
-      statement=row.current
+      latest={permission:p,row}
     }
     const invalidated=AbortSignal.any(signals)
-    return statement&&!invalidated.aborted?{statement:Object.freeze(statement),invalidated}:null
+    if(!latest||invalidated.aborted)return null
+    const {untilMs}=latest.permission
+    const valid=(at:number)=>validTime(at)&&at>=time&&at<untilMs
+    return {...latest,master,invalidated,current:(now?:number)=>(now===undefined||valid(now))&&valid(nowMs.call(source))&&
+      !invalidated.aborted&&checks.every(active=>active())}
   }catch{return null}
+}
+
+// The authenticated replenishment reader supplies the buyer and its own stock
+// master. Finance alone applies the 30-day convention.
+export async function readUsageStatement(owner:ClientScope,offer:Master,source:UsageOriginals|null):
+  Promise<Readonly<{statement:UsageStatement;invalidated:AbortSignal}>|null>{
+  const original=await readOriginals(owner,offer,source,false)
+  return original?.row.current&&!original.invalidated.aborted
+    ?{statement:Object.freeze(original.row.current),invalidated:original.invalidated}:null
+}
+
+// A read-only issuer offers neither a transaction nor a save capability.
+// Keep both independent originals live until the final checkout inspection.
+export async function readComparisonUsage(owner:ClientScope,offer:Master,source:UsageOriginals){
+  const original=await readOriginals(owner,offer,source,true)
+  if(!original)return null
+  const {master,permission,row,current}=original
+  const version=await usageVersion(owner,master,permission,row)
+  if(!current())return null
+  return {current,view:{state:'read',unit:offer.product.unit,version,usage:declaredUsage(row.current)} as const}
 }
