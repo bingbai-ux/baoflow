@@ -2,7 +2,7 @@ import {useEffect, useRef, useState} from 'react'
 import {ArrowLeft,ArrowRight,ChevronRight,Clock3,FileText,History,Mail,
   ListOrdered,Layers,RotateCcw,Store,Factory,Ship,Warehouse,BriefcaseBusiness,Check,AlertCircle} from 'lucide-react'
 import {WorkDialog} from '../../src/components/ui/work-dialog'
-import {display,finalReview,jumps,move,openScene,point,scopeOf,shipmentWork,stageNames,stepAt,terminal,type Who,type Exercise} from './hq-five-example'
+import {display,finalReview,jumps,move,openScene,point,scopeOf,warehousePlan,shipmentWork,stageNames,stepAt,terminal,type Who,type Exercise} from './hq-five-example'
 import './hq-five.css'
 
 type Cup={mark:Promise<HTMLImageElement|null>;paint:(canvas:HTMLCanvasElement,mark:HTMLImageElement)=>void}
@@ -134,13 +134,24 @@ function Detail({state,cup}:{state:Exercise;cup:Cup}){
       <b>第1便</b><span>良品19個・再検収で1個を確認</span>
       <b>第2・3便</b><span>各20個を受領</span>
     </div>}
-    {id==='handover'&&<div className="five-evidence"><b>直送</b><span>20個ずつ3便</span><b>日本ロジ</b><span>20個ずつ2便</span></div>}
+    {id==='handover'&&<div className="five-evidence">
+      <b>引き継ぎ先</b><span>国内の配送担当</span><b>到着予定</b><span>配送担当の回答待ち</span>
+    </div>}
     {id==='inbound'&&<Numbers data={[['入庫予定','40','個'],['入庫数','40','個'],['実箱数','2','箱']]}/>}
     {activeStock&&<><Numbers data={[['帳簿在庫',String(stock[0]),'個'],['確保済み',String(stock[1]),'個'],['追加依頼可',String(stock[2]),'個']]}/>
       {state.index===terminal&&<p className="five-note">出庫記録 1件　−10個　／　出庫後の実箱数は未確認</p>}</>}
-    {partial&&customerOrOffice&&<details className="five-spec"><summary>注文全体の内訳</summary>
+    {partial&&customerOrOffice&&<details className="five-spec"><summary>{id==='handover'?'注文全体と倉庫の入庫予定':'注文全体の内訳'}</summary>
       <p>合計100個　20個入り × 5箱</p>
       <p>直送60個（3箱）と倉庫分40個（入庫時2箱）です。</p>
+      {id==='handover'&&operator&&<>
+        <table className="five-bookings" aria-label="入庫予定を登録した時点ごとの数量">
+          <thead><tr><th scope="col">倉庫分の内訳</th><th scope="col">予定累計</th><th scope="col">未割当</th></tr></thead>
+          <tbody>{warehousePlan.map(row=><tr key={row.label}>
+            <th scope="row">{row.label}</th><td>{row.booked}個</td><td>{row.unallocated}個</td>
+          </tr>)}</tbody>
+        </table>
+        <small>入庫予定だけでは在庫は増えません。第2便を引き継いでも、倉庫の予定は変わりません。</small>
+      </>}
       {scope.amount===10&&<p>今回の10個は倉庫分の一部です。注文数には加算しません。</p>}
     </details>}
     {warehouse&&id==='release'&&<details className="five-spec"><summary>入庫時の記録</summary>
@@ -237,7 +248,7 @@ const incoming:Record<string,string>={
   pickup:'工場から第2便の出荷連絡が届きました',
   export:'第2便を現地で受領しました',
   handover:'第2便の輸出許可と輸入側の記録が届きました',
-  direct:'国内の配送担当から配達の連絡が届きました',
+  direct:'直送の3便すべてに配達の連絡が届きました',
   inbound:'入庫予定 W-01・W-02 が届きました',
   request:'日本ロジに40個が入庫されました',
   hold:'顧客から出荷依頼 R-10 が届きました',

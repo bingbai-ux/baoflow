@@ -53,8 +53,8 @@ const series:Scene[]=[
     ref:'第2便 D-02',due:'期限未設定',note:'荷札の便番号 D-02 と、20個入り1箱が一致することを確認してください。'},
   {id:'export',stage:8,owner:'輸出業者',title:'第2便の輸出許可を記録',action:'輸出許可を記録する',done:'第2便の輸出許可を記録',
     ref:'第2便 D-02',due:'期限未設定',note:'中国側で受領した便です。数量が同じ第1便と取り違えないよう、許可書の便名を確認します。',check:'第2便の許可書を照合しました'},
-  {id:'handover',stage:8,owner:'運営',title:'国内への引き継ぎを確認',action:'国内の担当に引き継ぐ',done:'国内の担当に引き継ぎ',
-    ref:'輸送記録 T-12',due:'期限未設定',note:'引き継ぎ先は国内の配送担当です。国際輸送、食品届出、輸入許可の記録をそれぞれ照合します。',check:'国内到着と輸入許可を別々に確認しました'},
+  {id:'handover',stage:8,owner:'運営',title:'第2便を国内配送に引き継ぐ',action:'第2便を引き継ぐ',done:'第2便を国内の配送担当に引き継ぎ',
+    ref:'輸送記録 T-12',due:'期限未設定',note:'国内の配送担当に渡すのは、D-02 の1箱です。国際輸送、食品届出、輸入許可の記録を照合します。',check:'第2便の国内到着と輸入許可を確認しました'},
   {id:'direct',stage:9,owner:'顧客',title:'直送分の受領を確認',action:'直送60個の検収を記録する',done:'直送分60個を検収',
     ref:'直送 D-01〜03',due:'期限未設定',note:'国内配送から届いた3便を検収します。倉庫に向かう別便は含めません。',check:'3便それぞれの受取数量を確認しました'},
   {id:'inbound',stage:9,owner:'日本ロジ',title:'予定と入庫数を照合',action:'入庫した数量を記録する',done:'倉庫に40個を入庫',
@@ -93,15 +93,23 @@ export const finalReview=(id:string)=>[
 ].includes(id)
 export function scopeOf(id:string){
   if(['depart','pickup','export'].includes(id))return {amount:20,what:'第2便',packing:'20個入り × 1箱',about:'第2便 D-02　／　中国側'}
+  if(id==='handover')return {amount:20,what:'今回の直送',packing:'20個入り × 1箱',about:'第2便 D-02　／　国内配送'}
   if(id==='direct')return {amount:60,what:'今回の直送',packing:'直送3便　20個入り × 3箱',about:'第1便から第3便まで'}
   if(id==='inbound')return {amount:40,what:'今回の入庫',packing:'入庫2便　20個入り × 2箱',about:'入庫予定 W-01・W-02'}
   if(['request','hold','release','holdProof'].includes(id))return {
     amount:10,what:'今回の対象',packing:'店舗向け　／　依頼 R-10',about:'箱数は未確認',
   }
   // Unrecognised scene names must never silently show the whole order.
-  if(point(id)>point('review')&&id!=='handover')throw Error('対象の便を確認してください')
-  return {amount:100,what:id==='handover'?'国内配送分':'合計数量',packing:'20個入り × 5箱',about:'仕様 S-03　／　図面 D1'}
+  if(point(id)>point('review'))throw Error('対象の便を確認してください')
+  return {amount:100,what:'合計数量',packing:'20個入り × 5箱',about:'仕様 S-03　／　図面 D1'}
 }
+// Read-only examples of the same purchase at three points. A reservation
+// does not add to stock. Neither simulated leg may advance the other.
+export const warehousePlan=[
+  {label:'入庫予定の登録前',booked:0,unallocated:40},
+  {label:'W-01 を登録後',booked:20,unallocated:20},
+  {label:'W-02 を登録後',booked:40,unallocated:0},
+] as const
 export const shipmentWork=(id:string)=>({
   inbound:'入庫',request:'出荷依頼',hold:'在庫確保',release:'出庫',
 } as Record<string,string>)[id]

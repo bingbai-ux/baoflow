@@ -91,6 +91,11 @@ body .five-root button.work-primary {white-space:normal;font-size:14px;min-heigh
 .five-root summary:after{content:'＋';color:var(--muted)}
 .five-root details[open]>summary:after{content:'−'}
 .five-spec p,.five-spec small{display:block;margin-bottom:9px}
+.five-bookings{width:100%;border-collapse:collapse;margin:4px 0 10px;font-size:13px}
+.five-bookings :is(th,td){padding:7px 1px;border-bottom:var(--rule);text-align:right;white-space:nowrap}
+.five-bookings th{font-weight:500;color:var(--muted)}
+.five-bookings th:first-child{text-align:left;white-space:normal}
+.five-bookings td{font-weight:600}
 .five-diff{display:grid;grid-template-columns:1fr auto 1fr;gap:15px;align-items:center;padding:13px 0}
 .five-diff>div{display:grid;justify-items:center}
 .five-diff>div:last-child strong,.five-diff>div:last-child span{color:var(--accent)}

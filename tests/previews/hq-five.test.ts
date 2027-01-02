@@ -43,7 +43,7 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
       if(['工場','輸出業者','日本ロジ'].includes(s.owner))assert.doesNotMatch(await job.innerText(),/青葉珈琲|2,787|1,394/)
       await assertFit()
       const doc=job.locator('.five-doc')
-      const quantity=s.id==='direct'?60:['depart','pickup','export'].includes(s.id)?20:s.id==='inbound'?40:index>=point('request')?10:100
+      const quantity=s.id==='direct'?60:['depart','pickup','export','handover'].includes(s.id)?20:s.id==='inbound'?40:index>=point('request')?10:100
       assert.equal((await doc.locator('strong').innerText()).replace(/\s+/g,''),quantity+'個')
       if(quantity!==100)assert.doesNotMatch(await doc.innerText(),/100\s*個|5箱/)
       if(quantity===10)assert.doesNotMatch(await doc.innerText(),/2箱|40\s*個/)
@@ -61,7 +61,11 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
         assert.equal(await job.locator('.five-numbers dd').first().textContent(),'1,394円')
       }
       if(s.id==='sign')assert.match(await job.innerText(),/1月31日までに届く数量は未定/)
-      if(s.id==='handover')assert.match(await job.innerText(),/国内の配送担当/)
+      if(s.id==='handover'){
+        assert.match(await job.innerText(),/国内の配送担当/)
+        assert.match(await doc.innerText(),/第2便 D-02/)
+        assert.doesNotMatch(await job.innerText(),/100個|40個/)
+      }
       if(width<=390){
         await page.waitForFunction(()=>window.scrollY===0)
         const box=await job.locator('.work-primary').boundingBox()
@@ -169,6 +173,18 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
         await waitCup()
         await snap(s.id.toLowerCase())
       }
+      if(s.id==='handover'){
+        const detail=job.locator('summary').filter({hasText:'注文全体と倉庫の入庫予定'})
+        await detail.click()
+        const table=job.getByRole('table',{name:'入庫予定を登録した時点ごとの数量'})
+        assert.deepEqual(await table.locator('td').allTextContents(),['0個','40個','20個','20個','40個','0個'])
+        assert.ok(await button(s.action).isDisabled())
+        await assertFit()
+        await table.scrollIntoViewIfNeeded()
+        if(width!==320)await snap('booked')
+        await detail.click()
+        assert.ok(await button(s.action).isDisabled())
+      }else assert.equal(await job.locator('table.five-bookings').count(),0)
       const needsModal=['quote','agree','invoice','contract','report','bank','purchase','proof','sign','release'].includes(s.id)
       if(s.check&&!needsModal){
         assert.ok(await button(s.action).isDisabled())
