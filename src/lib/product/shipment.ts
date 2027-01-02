@@ -625,7 +625,11 @@ function reconcile(orders:Orders,s:HandoffSummary){
   const arrival=arrivalMessage(s,Date.now())
   const short=orders.some(o=>o.warehouse.some(w=>w.received!==null && w.received<w.expected))
   const waiting=plans.find(p=>p.deliveredAt && !p.acceptedOn)
+  // A booking reserves units before the warehouse receives them. Check each
+  // PO independently, without offsetting one order against another.
   const next=focus?.action??s.next?.action??(short?'倉庫の入庫差異を確認':waiting?waiting.next:
+    orders.some(o=>o.unallocated>0)?'配送・入庫の未手配分を確認':
+    orders.some(o=>o.warehouse.some(w=>w.status==='in_transit'))?'倉庫の入庫予定と実績を照合':
     orders.some(o=>o.warehouse.length)?'倉庫から先の引渡記録を照合':
     s.actualOn?'全数検収の記録を確認':arrival.stale?'到着見込みを再確認':'配送の未手配分と次の引渡しを確認')
   const handoff=signal?{orderId:signal.orderId,planId:signal.planId,segment:signal.segment,dueOn:signal.dueOn}:

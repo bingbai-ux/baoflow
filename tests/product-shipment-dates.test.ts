@@ -38,6 +38,9 @@ test('担当発注の工場回答・合意版・ロットと直送便で再試�
         review:{submission_id:submission,order_id:order,decision:'approved',created_at:'2027-01-06T01:00:00Z'}}}],
   }
   const flights=[flight]
+  const production={id:order,deal_id:id,deal_status:'in_production',spec_revision:spec,unit:'個',
+    quantity:100,reserved:100,qc_current:true,lots:[{id:lot,quantity:100,remaining:0}],plans:flights}
+  const byOrder=new Map([[order,production]])
   const deadline='2027-01-10T12:00:00Z'
   const event=(n:number,kind:DateEvent['kind'],on:string):DateEvent=>({
     id:uid(n),kind,day:on,from:null,basis:kind==='accept'?'client':'schedule',reason:'private evidence',
@@ -65,8 +68,7 @@ test('担当発注の工場回答・合意版・ロットと直送便で再試�
       }
       if(name==='phase1_freight')return {error:true}
       assert.equal(name,'fulfillment_context_v1')
-      return {data:{actor:'staff',order:{id:order,deal_id:id,deal_status:'in_production',spec_revision:spec,unit:'個',
-        quantity:100,reserved:100,qc_current:true,lots:[{id:lot,quantity:100,remaining:0}],plans:structuredClone(flights)}}}
+      return {data:{actor:'staff',order:structuredClone(byOrder.get(String(args.p_order_id)))}}
     }} as unknown as SupabaseClient
   let arrives='2027-01-11',version=1
   const dates:ReadShipmentDates=async({key})=>({key,version,status:'approved',
@@ -243,4 +245,53 @@ test('担当発注の工場回答・合意版・ロットと直送便で再試�
   second.accepted=60;calendar.receivedCount=2;calendar.actualOn='2027-01-20';calendar.partial=false
   assert.equal((await current()).acceptedOn,'2027-01-20')
   assert.equal((await schedule()).acceptedOn,'2027-01-20')
+
+  await t.test('直送60個の検収後、残りの手配・入庫予定・実入庫を区別し、指示と差異を優先',async()=>{
+    const plans=Array.from({length:3},(_,i)=>({...structuredClone(flight),id:uid(100+i),quantity:20,accepted:20,
+      legs:flight.legs.map((leg,j)=>({...leg,id:uid(110+4*i+j)})),
+      inspections:[{received_on:'2027-01-20',accepted:20,defective:0,recheck:false,evidence:'test'}]}))
+    production.plans=plans
+    tables.shipment_plans=plans.map(p=>({...manifest,id:p.id,quantity:20}))
+    Object.assign(calendar,{planCount:3,receivedCount:3,actualOn:null,partial:true})
+    const booking=(n:number,received:number|null)=>({id:uid(n),deal_id:id,client_id:client,purchase_order_id:order,
+      status:received===null?'in_transit':'received',shipped_on:'2027-01-18',eta_date:'2027-01-20',
+      received_at:received===null?null:'2027-01-20T01:00:00Z',
+      lines:[{id:uid(n+2),shipment_id:uid(n),quantity_unit:'個',expected_quantity:20,received_quantity:received}]})
+    const check=async(next:string,party='us',handoff:unknown=null)=>{
+      const result=await readCaseShipment(db,{id})
+      assert.ok(result.state==='read')
+      assert.deepEqual([result.next,result.party,result.handoff,result.schedule.acceptedOn],[next,party,handoff,null])
+      return result.orders
+    }
+    production.reserved=60
+    await check('配送・入庫の未手配分を確認')
+    production.reserved=80
+    tables.inbound_shipments=[booking(130,null)]
+    await check('配送・入庫の未手配分を確認')
+    production.reserved=100
+    tables.inbound_shipments.push(booking(131,null))
+    await check('倉庫の入庫予定と実績を照合')
+    tables.inbound_shipments[0]=booking(130,20)
+    await check('倉庫の入庫予定と実績を照合')
+    Object.assign(plans[0],{accepted:0,inspections:[]})
+    calendar.receivedCount=2
+    await check('顧客が検収','client',{planId:plans[0].id})
+    tables.inbound_shipments[1]=booking(131,19)
+    await check('倉庫の入庫差異を確認')
+    calendar.openCount=1
+    calendar.next={id:uid(134),party:'warehouse',owner:null,action:'棚番を確認',dueAt:deadline,priority:0}
+    await check('棚番を確認','warehouse',{taskId:uid(134),dueAt:deadline})
+    calendar.openCount=0;calendar.next=null
+    plans[0].accepted=20;plans[0].inspections=structuredClone(plans[1].inspections)
+    calendar.receivedCount=3
+    tables.inbound_shipments[1]=booking(131,20)
+    await check('倉庫から先の引渡記録を照合')
+    const other=uid(140)
+    tables.factory_purchase_orders.push({...po,id:other,source_quote_id:uid(141),variant:uid(142),quantity:20,units:20})
+    byOrder.set(other,{...production,id:other,quantity:20,reserved:0,lots:[],plans:[]})
+    const rows=await check('配送・入庫の未手配分を確認')
+    assert.deepEqual(rows.map(o=>[o.orderId,o.unallocated,o.warehouse.length]),[[order,0,2],[other,20,0]])
+    tables.inbound_shipments[1]={...booking(131,20),purchase_order_id:other}
+    assert.equal((await readCaseShipment(db,{id})).state,'held')
+  })
 })
