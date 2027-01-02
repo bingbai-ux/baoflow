@@ -3,7 +3,8 @@ import test from 'node:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { segments, type DeliveryPlan } from '../src/lib/fulfillment/model'
 import type { DateEvent, HandoffSummary } from '../src/lib/handoffs/types'
-import { readCaseShipment, readPurchaseSchedule, type ReadShipmentDates, type ReadShipmentOriginals } from '../src/lib/product/shipment'
+import { readCaseShipment, readPurchaseAllocation, readPurchaseSchedule,
+  type ReadShipmentDates, type ReadShipmentOriginals } from '../src/lib/product/shipment'
 
 const uid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
 test('担当発注の工場回答・合意版・ロットと直送便で再試算。変更提案、合意、配達、検収を区別',async t=>{
@@ -39,7 +40,8 @@ test('担当発注の工場回答・合意版・ロットと直送便で再試�
   }
   const flights=[flight]
   const production={id:order,deal_id:id,deal_status:'in_production',spec_revision:spec,unit:'個',
-    quantity:100,reserved:100,qc_current:true,lots:[{id:lot,quantity:100,remaining:0}],plans:flights}
+    quantity:100,reserved:100,approved:100,submission_id:submission as string|null,qc_version:1 as number|null,
+    qc_current:true,lots:[{id:lot,quantity:100,remaining:0}],plans:flights}
   const byOrder=new Map([[order,production]])
   const deadline='2027-01-10T12:00:00Z'
   const event=(n:number,kind:DateEvent['kind'],on:string):DateEvent=>({
@@ -288,10 +290,47 @@ test('担当発注の工場回答・合意版・ロットと直送便で再試�
     await check('倉庫から先の引渡記録を照合')
     const other=uid(140)
     tables.factory_purchase_orders.push({...po,id:other,source_quote_id:uid(141),variant:uid(142),quantity:20,units:20})
-    byOrder.set(other,{...production,id:other,quantity:20,reserved:0,lots:[],plans:[]})
+    const secondOrder={...production,id:other,quantity:20,reserved:0,approved:12,submission_id:uid(143),lots:[],plans:[]}
+    byOrder.set(other,secondOrder)
     const rows=await check('配送・入庫の未手配分を確認')
     assert.deepEqual(rows.map(o=>[o.orderId,o.unallocated,o.warehouse.length]),[[order,0,2],[other,20,0]])
+    const inspect=(order:string)=>readPurchaseAllocation(db,{id,order})
+    const held={state:'held',dispatch:false}
+    const a={state:'read',orderId:order,specRevision:spec,unit:'個',quantity:100,unallocated:0,
+      approved:100,reserved:100,current:true,available:0,dispatch:false}
+    const b={...a,orderId:other,quantity:20,unallocated:20,approved:12,reserved:0,available:12}
+    assert.deepEqual(await inspect(order),a)
+    assert.deepEqual(await inspect(other),b)
+    assert.deepEqual(await inspect(uid(144)),held)
+    tables.deals=[{...assigned[0],sales_user_id:uid(145)}]
+    assert.deepEqual(await inspect(other),held)
+    tables.deals=assigned
+    byOrder.set(other,{...secondOrder,qc_current:false})
+    assert.deepEqual(await inspect(other),{...b,current:false,available:null})
+    const unapproved={...secondOrder,approved:0,qc_current:false,submission_id:null,qc_version:null}
+    byOrder.set(other,unapproved)
+    assert.deepEqual(await inspect(other),{...b,approved:0,current:false,available:null})
+    Reflect.deleteProperty(unapproved,'qc_version')
+    assert.deepEqual(await inspect(other),held)
+    assert.deepEqual(await inspect(order),a)
+    byOrder.set(other,{...secondOrder,approved:21})
+    assert.deepEqual(await inspect(other),held)
+    byOrder.set(order,{...production,approved:80})
+    assert.deepEqual(await inspect(order),held)
+    byOrder.set(order,production)
+
+    // The quantity is unchanged while the selected approval changes.
+    let versions=0,submissions=0
+    byOrder.set(other,{...secondOrder,get qc_version(){return ++versions}})
+    assert.deepEqual(await inspect(other),held)
+    assert.equal(versions,2)
+    byOrder.set(other,{...secondOrder,get submission_id(){return uid(150+submissions++)}})
+    assert.deepEqual(await inspect(other),held)
+    assert.equal(submissions,2)
+    byOrder.set(other,secondOrder)
+    assert.deepEqual(await check('配送・入庫の未手配分を確認'),rows)
     tables.inbound_shipments[1]={...booking(131,20),purchase_order_id:other}
     assert.equal((await readCaseShipment(db,{id})).state,'held')
+    assert.deepEqual(await inspect(order),held)
   })
 })

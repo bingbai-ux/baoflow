@@ -540,8 +540,23 @@ async function purchaseDates(db:SupabaseClient,owner:Owner,po:Purchase,order:Sta
   return {result,key,original}
 }
 
-async function snapshot(db:SupabaseClient,owner:Owner,selected?:string,read?:ReadShipmentOriginals|null,
-  dates?:ReadShipmentDates|null,history=false){
+type ReadMode='case'|'schedule'|'allocation'
+
+function allocation(order:StaffOrder){
+  const {approved,reserved,quantity,qc_current:current}=order
+  const submission:unknown=order.submission_id,version:unknown=order.qc_version
+  check(count(approved) && approved<=quantity && reserved<=approved && typeof current==='boolean')
+  // The staff RPC explicitly returns two nulls when it has no approval.
+  // Missing fields or a prior approval with a reset count need review.
+  if(approved===0)check(!current && submission===null && version===null)
+  else check(id(submission) && count(version) && version>0)
+  return {submission,version,result:{state:'read',orderId:order.id,specRevision:order.spec_revision,
+    unit:order.unit,quantity,unallocated:quantity-reserved,approved,reserved,current,
+    available:current?approved-reserved:null,dispatch:false} as const}
+}
+
+async function snapshot(db:SupabaseClient,owner:Owner,mode:ReadMode,selected?:string,read?:ReadShipmentOriginals|null,
+  dates?:ReadShipmentDates|null){
   const {dealId,company}=owner
   const [ordered,manifest,inbound,calendar,charges]=await Promise.all([
     rows(db.from('factory_purchase_orders').select(`
@@ -598,15 +613,17 @@ async function snapshot(db:SupabaseClient,owner:Owner,selected?:string,read?:Rea
     const view={orderId:po.id,specRevision:po.revision,unit:po.unit,quantity:po.quantity,
       unallocated:po.quantity-order.reserved,split:plans.length+storage.length>1,
       handover,plans,warehouse:storage,freightRecord:freightFor(po,plans,costs)}
-    const audit=selected===po.id?await reconcileOrder(owner,po,order.plans,incoming,costs,view,read):null
-    const timeline=audit && dates!==undefined?await purchaseDates(db,owner,po,order,audit,calendar.rows[dealId],dates,history):null
-    return {view,audit,timeline}
+    const balance=selected===po.id && mode==='allocation'?allocation(order):null
+    const audit=selected===po.id && mode!=='allocation'?await reconcileOrder(owner,po,order.plans,incoming,costs,view,read):null
+    const timeline=audit && dates!==undefined?await purchaseDates(db,owner,po,order,audit,calendar.rows[dealId],dates,mode==='schedule'):null
+    return {view,audit,timeline,balance}
   }
   const result:Awaited<ReturnType<typeof readOrder>>[]=[]
   for(const po of orders)result.push(await readOrder(po))
   check(!planById.size)
+  const target=result.find(row=>row.view.orderId===selected)
   return {orders:result.map(row=>row.view),summary:calendar.rows[dealId],source:orders,
-    audit:result.find(row=>row.audit)?.audit??null,timeline:result.find(row=>row.timeline)?.timeline??null}
+    audit:target?.audit??null,timeline:target?.timeline??null,balance:target?.balance??null}
 }
 
 type Orders=Awaited<ReturnType<typeof snapshot>>['orders']
@@ -646,25 +663,40 @@ function reconcile(orders:Orders,s:HandoffSummary){
 /** Server-only, one assigned deal. No charges, dispatch or customer promise are changed. */
 export function readCaseShipment(db:SupabaseClient,selection:Readonly<{id:string;order?:string}>,
   read?:ReadShipmentOriginals|null,dates?:ReadShipmentDates|null){
-  return shipment(db,selection,read,dates,false)
+  return shipment(db,selection,'case',read,dates)
 }
 
 /** Selected PO and the case's dated promises. No calendar is assumed when a source is missing. */
 export function readPurchaseSchedule(db:SupabaseClient,selection:Readonly<{id:string;order:string}>,
   read:ReadShipmentOriginals|null=null,dates:ReadShipmentDates|null=null){
-  return shipment(db,selection,read,dates,true)
+  return shipment(db,selection,'schedule',read,dates)
 }
 
-async function shipment(db:SupabaseClient,selection:Readonly<{id:string;order?:string}>,
-  read:ReadShipmentOriginals|null|undefined,dates:ReadShipmentDates|null|undefined,history:boolean){
-  if(typeof window!=='undefined' || !id(selection?.id))return held
+async function verifiedShipment(db:SupabaseClient,selection:Readonly<{id:string;order?:string}>,mode:ReadMode,
+  read?:ReadShipmentOriginals|null,dates?:ReadShipmentDates|null){
+  check(typeof window==='undefined' && id(selection?.id))
   const key=selection.order===undefined?{id:selection.id}:{id:selection.id,order:selection.order}
-  if(!same(key,selection) || (key.order!==undefined && !id(key.order)) || ((read||dates!==undefined) && !key.order))return held
+  check(same(key,selection) && (key.order===undefined?mode==='case' && !read && dates===undefined:id(key.order)))
+  const owner=await assigned(db,key.id)
+  const load=()=>snapshot(db,owner,mode,key.order,read,dates)
+  const before=structuredClone(await load())
+  check(same(before,await load()) && same(owner,await assigned(db,key.id)) && same(selection,key))
+  return {before,summary:reconcile(before.orders,before.summary)}
+}
+
+/** Assigned staff only. A current approved balance does not authorise dispatch. */
+export async function readPurchaseAllocation(db:SupabaseClient,selection:Readonly<{id:string;order:string}>){
   try{
-    const owner=await assigned(db,key.id)
-    const before=structuredClone(await snapshot(db,owner,key.order,read,dates,history))
-    if(!same(before,await snapshot(db,owner,key.order,read,dates,history)) || !same(owner,await assigned(db,key.id)) || !same(selection,key))return held
-    const summary=reconcile(before.orders,before.summary)
+    const {before}=await verifiedShipment(db,selection,'allocation')
+    check(before.balance)
+    return before.balance.result
+  }catch{return {state:'held',dispatch:false} as const}
+}
+
+async function shipment(db:SupabaseClient,selection:Readonly<{id:string;order?:string}>,mode:'case'|'schedule',
+  read?:ReadShipmentOriginals|null,dates?:ReadShipmentDates|null){
+  try{
+    const {before,summary}=await verifiedShipment(db,selection,mode,read,dates)
     const selected=before.audit?.result
     return {...summary,...(selected?{selected}:{}),...(before.timeline?{dates:before.timeline.result}:{}),
       originals:selected && before.orders.length===1?selected.originals:summary.originals}
