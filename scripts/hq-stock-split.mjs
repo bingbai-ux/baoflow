@@ -114,7 +114,7 @@ example+=`  await runFulfillmentFlow({orderId,admin,staff,client,factory,page})
       const {showUsage}=await import('../hq-usage-browser.mjs')
       await showUsage({context,page,expect,folder:process.cwd()})
     }:undefined
-    await verifyOrderStock({staff,colleague,client,foreign,orderId,company,dealId,agreementId:contract.id,today:date(),uuid,inspect,inspectUsage,
+    await verifyOrderStock({staff,quoteId:quote.id,colleague,client,foreign,orderId,company,dealId,agreementId:contract.id,today:date(),uuid,inspect,inspectUsage,
       order:orders[0].snapshot,other,readAtClose,inspectTrial})
   }finally{process.chdir(workdir)}
   verifyRender()
@@ -333,20 +333,50 @@ if(five){
   partial=change(partial,"    ()=>checked(factory.rpc('factory_qc_context',{p_order_id:orderId})))",
     "    ()=>checked(factory.rpc('factory_qc_context',{p_order_id:orderId})),'uploaded')")
 }
-// Resume at the login page opened by the contract. A second case exercises
-// the same amount and title family. Stop at the buyer's pending report.
-if(resume){
-  const menu="  await role('client')\n  await page.setViewportSize({width:360,height:800})\n  const {fivePortal}="
-  const first='  const poArgs=',last='  const report=await pay.report(1394)',tail='async function leadToProject('
-  let prefix=before(example,menu)
-  prefix=change(prefix,'紙カップ100個の直送と保管を分け、再検収、確保、出庫と残数を照合する',
-    '契約からログインし、同額の2案件から対象の見積を承認して前金を申告する')
-  prefix=change(prefix,'  await guest.close()','  // Keep the recipient on the original sign-in screen.')
+// Keep the real link and login tab for both the one-quote journey and
+// the equal-amount case. The signed-in sales page remains separate.
+const buyerMenu="  await role('client')\n  await page.setViewportSize({width:360,height:800})\n  const {fivePortal}="
+if(five){
+  example=change(example,'  await guest.close()','  // Keep the recipient on the original sign-in screen.')
   const enter="  await buyerPage.getByRole('link',{name:'顧客ポータルで支払条件を確認'}).press('Enter')"
-  prefix=change(prefix,enter,`  await expect(buyerPage.getByText('番号 '+contract.snapshot.invoice_number+' ・ 発行日',{exact:false})).toBeVisible()
+  example=change(example,enter,`  await expect(buyerPage.getByText('番号 '+contract.snapshot.invoice_number+' ・ 発行日',{exact:false})).toBeVisible()
   const {prepareContractReturn}=await import('../hq-five-login')
   const destination=await prepareContractReturn(buyerPage)
 ${enter}`)
+  example=change(example,'  const quoteList=await ok(shared(client))',`  destination.ready()
+  await expect(buyerPage.getByRole('heading',{name:'クライアント様ログイン'})).toBeVisible()
+  const quoteList=await ok(shared(client))`)
+}
+if(five&&!resume){
+  const start=before(example,buyerMenu).length
+  const transfer="  await role('staff')\n  await page.setViewportSize({width:1366,height:900})\n  await blocked(finance(staff,'advance_paid',inv)"
+  const end=before(example,transfer).length
+  if(end<=start)throw Error('Check the signed customer segment')
+  const original=example.slice(start,end)
+  let signed=change(original,buyerMenu,`  await buyerPage.setViewportSize({width:360,height:800})
+  expect(signed.snapshot.number===contract.snapshot.invoice_number+'-Q').toBe(true)
+  await access.continueBuyer(buyerPage,sessions.get('client')?.user.id,company,1)
+  await observeDesk(buyerPage)
+  const {fivePortal}=`)
+  signed=change(signed,'fivePortal(page,signed.id)','fivePortal(buyerPage,signed.id)')
+  signed=change(signed,'approveQuote(page,approved,','approveQuote(buyerPage,approved,')
+  signed=change(signed,'pay.report(1394)','pay.report(1394,buyerPage)')
+  // Only the original sales page can process the report that follows.
+  signed=signed.replace(/\bpage\./g,'buyerPage.')
+  if((signed.match(/\bpage\b/g)??[]).length!==1||!signed.includes('paymentFlow(page,role,dealId,invoice.id,'))
+    throw Error('Check the signing and settlement pages')
+  example=change(example,original,signed+`  destination.verify()
+  buyerCheck()
+  await guest.close()
+  console.log('PASS HQ buyer return / same tab from agreement through login, approval, invoice and pending report')
+`)
+}
+// A second quotation with the same amount. Stop at the first pending report.
+if(resume){
+  const first='  const poArgs=',last='  const report=await pay.report(1394)',tail='async function leadToProject('
+  let prefix=before(example,buyerMenu)
+  prefix=change(prefix,'紙カップ100個の直送と保管を分け、再検収、確保、出庫と残数を照合する',
+    '契約からログインし、同額の2案件から対象の見積を承認して前金を申告する')
   const start=before(example,first).length,end=before(example,last).length+last.length,footer=before(example,tail).length
   if(start<=prefix.length||end<=start||footer<=end)throw Error('Check the signed quote boundary')
   let answer=example.slice(start,end)
@@ -359,8 +389,6 @@ ${enter}`)
   answer=change(answer,'paymentFlow(page,role,dealId,invoice.id,','paymentFlow(buyerPage,role,dealId,invoice.id,')
   example=prefix+`  const {prepareOtherQuote}=await import('../hq-pair-agreement.mjs')
   const {watchOtherQuote}=await import('../hq-five-resume')
-  destination.ready()
-  await expect(buyerPage.getByRole('heading',{name:'クライアント様ログイン'})).toBeVisible()
   const otherQuote=await prepareOtherQuote({staff,client,external,supplier,company,dealId,cup,issuer,sellerId:issued.id,date,uuid})
   const actorId=sessions.get('client')?.user.id
   const check=await watchOtherQuote(buyerPage,staff,client,{company,actorId,dealId,signed,invoiceNumber:contract.snapshot.invoice_number,other:otherQuote})

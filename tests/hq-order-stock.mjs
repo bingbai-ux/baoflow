@@ -12,7 +12,7 @@ import {accountingReview,mockAccounting} from '../src/lib/finance/accounting.ts'
 import {storageInvoiceAmounts} from '../src/lib/utils/storage-invoice.ts'
 import {paperCup} from './fixtures/standard-cup.ts'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
-import {readOrderStock,readOrderStockByPurchase,readOrderSupplyByPurchase,readCurrentOrderSupply,readPurchaseDeliveryReview,readPurchaseInboundAllocation} from '../src/lib/finance/delivery-balance.ts'
+import {readOrderStock,readOrderStockByPurchase,readOrderSupplyByPurchase,readCurrentOrderSupply,readPurchaseDeliveryReview,readPurchaseInboundAllocation,preparePurchaseInboundInput} from '../src/lib/finance/delivery-balance.ts'
 import {readCompanyStorageBill,readCurrentStorageEstimateByPurchase,readStorageAccounting,
   readStorageBillByPurchase} from '../src/lib/finance/storage-bill.ts'
 import {stockVersion} from '../src/lib/warehouse/stock-ledger.ts'
@@ -69,7 +69,7 @@ async function isolatedStock({staff,colleague,client,foreign,company,dealId,agre
   return {ref,actors,plus,through,cutoff}
 }
 
-export async function verifyOrderStock({warehouse,staff,colleague,client,foreign,orderId,company,dealId,agreementId,today,uuid,inspect,
+export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client,foreign,orderId,company,dealId,agreementId,today,uuid,inspect,
   order,other,readAtClose,inspectUsage,inspectTrial}){
   const {ref,actors,plus,through,cutoff}=await isolatedStock({staff,colleague,client,foreign,company,dealId,agreementId,today})
   const verifySupply=verifyPurchaseSupply({staff,colleague,client,foreign,ref,orderId,order,other,
@@ -78,23 +78,38 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
     order.quantity_unit==='個' && order.quantity===100,'frozen name and unit on this order')
   const onFile=itemId=>({purchase_order_id:orderId,deal_id:dealId,client_id:company,
     line:{item_id:itemId??null,item_name:order.item_name,quantity_unit:order.quantity_unit}})
-  // The form for a versioned, split PO is still missing. Only the isolated
-  // fixture supplies a packing slip, quantity, dispatch date and request ID.
-  const inbound=({line,...target},quantity,cartons)=>staff.rpc('create_inbound_shipment_atomic',{
-    p_input:{...target,request_key:uuid(),...(line.item_id?{shipped_on:today}:{}),
-      lines:[{...line,expected_quantity:quantity,expected_cartons:cartons}]},
+  // Only the isolated fixture supplies the selected quantity, carton
+  // evidence, dispatch date and request ID. This is not a booking UI.
+  const selection=({line,...source},quantity)=>({...source,lines:[{...line,expected_quantity:quantity}]})
+  const inbound=({lines:[line],...source},cartons)=>staff.rpc('create_inbound_shipment_atomic',{
+    p_input:{...source,request_key:uuid(),...(line.item_id?{shipped_on:today}:{}),
+      lines:[{...line,expected_cartons:cartons}]},
     p_shipment_no:'TEST-'+uuid()})
+  let previous
   async function prepare(itemId){
     const view=await readPurchaseInboundAllocation(staff,dealId,orderId,'prepare')
     const booked=itemId?20:0
-    check(same(view,{state:'read',orderId,unit:'個',ordered:100,directPlanned:60,inboundBooked:booked,
+    check(/^[0-9a-f]{64}$/.test(view.reviewKey) && same(view,{reviewKey:view.reviewKey,state:'read',orderId,unit:'個',ordered:100,directPlanned:60,inboundBooked:booked,
       unallocated:40-booked,preparation:onFile(itemId)}) && view.unallocated>=20,
       'assigned sales must see the same frozen line and remaining units after '+booked)
-    const packing=await readPackingCheck(staff,{id:dealId,order:orderId})
-    check(packing.state==='match' && packing.unit===view.unit && packing.requested===20 &&
-      packing.reply===20 && packing.ordered===20 && !packing.manufacture && !packing.purchase,
-      'the cup request, factory reply and signed purchase must agree on 20 per carton')
-    return view.preparation
+    if(previous)held(await preparePurchaseInboundInput(staff,dealId,orderId,previous,20,readPackingCheck))
+    let matched=false
+    const proposed=await preparePurchaseInboundInput(staff,dealId,orderId,view,20,async(db,selection)=>{
+      check(same(selection,{dealId,companyId:company,orderId,agreementId,quoteId,specRevision:order.spec_revision}),
+        'same order, agreement, approved quotation and edition for packing')
+      const packing=await readPackingCheck(db,selection)
+      check(packing.state==='match' && packing.unit===view.unit && packing.requested===20 &&
+        packing.reply===20 && packing.ordered===20 && !packing.manufacture && !packing.purchase,
+        'the cup request, factory reply and signed purchase must agree on 20 per carton')
+      matched=true
+      return packing
+    })
+    check(matched,'cannot prepare inbound units without their original approved packing details')
+    check(same(proposed,{state:'prepared',input:selection(onFile(itemId),20)}),
+      'only the rechecked line and selected units, without guessed cartons or dates')
+    previous=view
+    console.log('PASS HQ prepared consignment / 20 of',view.unallocated,itemId?'same received item':'original line')
+    return proposed.input
   }
   async function assignment(booked){
     const result=await readPurchaseInboundAllocation(staff,dealId,orderId)
@@ -103,7 +118,7 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
   }
   // Direct plans already consume 60 approved units. A second allocation
   // to stock must fit the remaining 40, including concurrent receipts.
-  const rejected=await inbound(onFile(),41,2)
+  const rejected=await inbound(selection(onFile(),41),2)
   check(rejected.error?.message==='Allocation exceeds QC approved cumulative quantity' && !rejected.data,'direct and stored units counted twice')
   // Inspection timestamps belong to the Tokyo day. Keep the dated
   // movement window on the original posting date, including before 09:00.
@@ -186,8 +201,8 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
   async function receive(itemId){
     // No quantity or existing item selector on #9's versioned shipping desk.
     // This setup remains a synthetic booking, never a staff UI confirmation.
-    const prepared=warehouse?await prepare(itemId):onFile(itemId)
-    const {shipmentId}=await read(inbound(prepared,20,1),'book consignment')
+    const prepared=warehouse?await prepare(itemId):selection(onFile(itemId),20)
+    const {shipmentId}=await read(inbound(prepared,1),'book consignment')
     if(warehouse){
       const booking=await read(staff.from('inbound_shipments').select('updated_at,received_at,status')
         .eq('id',shipmentId).eq('purchase_order_id',orderId).eq('deal_id',dealId).eq('client_id',company)
@@ -197,6 +212,7 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
       await afterRecord(booking.updated_at)
       await assignment(itemId?40:20)
       const next=await readPurchaseInboundAllocation(staff,dealId,orderId,'prepare')
+      held(await preparePurchaseInboundInput(staff,dealId,orderId,previous,20,readPackingCheck))
       if(!itemId)held(next)
       else check(next.state==='read' && next.unallocated===0 && next.preparation===null,
         'no further booking after the second plan')

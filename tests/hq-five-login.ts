@@ -44,6 +44,18 @@ function isolated(){
 const returned=new WeakSet<Page>()
 const redirected='http://localhost:3200'
 export const deskOrigin=(page:Page)=>returned.has(page)?redirected:app
+// A redirect alone does not establish a buyer. Bind a single-quote tab
+// to the desk that checked its login and the company shown on its home.
+const singleBuyers=new WeakMap<Page,{desk:Page;customer:string}>()
+export function continuedCustomer(desk:Page,page:Page){
+  isolated()
+  const buyer=singleBuyers.get(page),context=page.context()
+  if(!buyer||buyer.desk!==desk||desk.isClosed()||context===desk.context()||!limited.has(context)||
+    !limited.has(desk.context())||context.pages().length!==1||context.pages()[0]!==page||
+    !returned.has(page)||new URL(page.url()).origin!==redirected||new URL(desk.url()).origin!==app)
+    throw Error('HQ expected the signed-in contract tab and its original sales desk')
+  return buyer.customer
+}
 export async function prepareContractReturn(page:Page){
   isolated()
   const context=page.context()
@@ -154,13 +166,13 @@ export function fiveLogin(defaultPage:Page){
 
   // Continue the contract recipient's existing tab. The synthetic contact
   // address on the agreement is distinct from the buyer's login account.
-  async function continueBuyer(page:Page,actorId:string|undefined,company:string){
+  async function continueBuyer(page:Page,actorId:string|undefined,company:string,expected:1|2=2){
     let stage='entry'
     try{
       isolated()
       const account=accounts.get('client'),context=page.context()
       const login=redirected+'/portal/login',home=redirected+'/portal',documents=home+'/documents'
-      if(!account||account.home!=='/portal'||!actorId||!generated.test(actorId)||!generated.test(company)||
+      if((expected!==1&&expected!==2)||!account||account.home!=='/portal'||!actorId||!generated.test(actorId)||!generated.test(company)||
         actorId===company||!returned.has(page)||context===defaultPage.context()||!limited.has(context)||page.url()!==login||
         (await context.cookies([app,auth,redirected])).length!==0||await page.evaluate(()=>document.referrer!==''))throw Error()
       stage='form'
@@ -176,14 +188,25 @@ export function fiveLogin(defaultPage:Page){
       stage='landing'
       await page.waitForURL(url=>url.href===home||url.href===documents,{timeout:20000})
       const destination=page.url(),main=page.locator('main#portal-content')
-      const title=destination===home?'合成カフェ '+company.slice(0,6)+' さま':'見積承認・請求'
+      if(expected===1&&destination!==home)throw Error()
+      const customer='合成カフェ '+company.slice(0,6)
+      const title=destination===home?customer+' さま':'見積承認・請求'
       await main.getByRole('heading',{name:title,exact:true}).waitFor({state:'visible'})
-      // Both matching offers must be visible to this signed-in buyer.
-      await main.getByRole('link',{name:/見積を確認して回答/}).nth(1).waitFor({state:'visible'})
-      if(await main.getByRole('link',{name:/見積を確認して回答/}).count()!==2)throw Error()
+      const replies=main.getByRole('link',{name:/見積を確認して回答/})
+      await replies.nth(expected-1).waitFor({state:'visible'})
       await page.waitForLoadState('networkidle',{timeout:15000})
-      if((destination!==home&&destination!==documents)||page.url()!==destination)throw Error()
-      console.log('PASS HQ contract recipient / same client login and two quotes',destination===home?'home':'documents')
+      if((destination!==home&&destination!==documents)||page.url()!==destination||await replies.count()!==expected)throw Error()
+      if(expected===1){
+        stage='case'
+        const row=main.getByRole('list',{name:'案件の進捗',exact:true}).getByRole('listitem')
+          .filter({has:page.getByRole('heading',{name:'コーヒースタンド 紙カップ',exact:true})})
+        const reply=row.getByRole('link',{name:/見積を確認して回答/})
+        await reply.waitFor({state:'visible'})
+        const href=await reply.getAttribute('href')
+        if(!href?.startsWith('/portal/documents/')||!generated.test(href.slice('/portal/documents/'.length)))throw Error()
+        singleBuyers.set(page,{desk:defaultPage,customer})
+      }
+      console.log('PASS HQ contract recipient / same client login and '+(expected===1?'one quote':'two quotes'),destination===home?'home':'documents')
     }catch{
       throw Error('HQ contract recipient login failed / '+stage)
     }

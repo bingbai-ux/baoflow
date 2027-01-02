@@ -1,13 +1,13 @@
 import {expect,type Page} from '@playwright/test'
 import {measureTask} from './hq-five-counts'
-import {limitDesk} from './hq-five-login'
+import {deskOrigin,limitDesk} from './hq-five-login'
 
-const home='http://127.0.0.1:3200/portal'
 const documents='/portal/documents'
 
 // The pending quotation already selects 案件の進捗 on the customer's home.
 // Open this edition just once. Keyboard exploration stays in the direct case.
 export async function fivePortal(page:Page,quoteId:string){
+  const home=deskOrigin(page)+'/portal'
   const detail=home+'/documents/'+quoteId
   const errors=page.getByText('Application error:',{exact:false})
   const cases=page.getByRole('list',{name:'案件の進捗',exact:true})

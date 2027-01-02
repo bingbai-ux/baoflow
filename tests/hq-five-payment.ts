@@ -5,7 +5,7 @@ import type {SupabaseClient} from '@supabase/supabase-js'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {measureTask} from './hq-five-counts'
 
-import {deskOrigin} from './hq-five-login'
+import {continuedCustomer,deskOrigin} from './hq-five-login'
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
 const yen=(value:number)=>'¥'+value.toLocaleString('ja-JP')
 type Report={id:string;amount_jpy:string;paid_on:string;reference:string;status:string}
@@ -46,44 +46,49 @@ export function paymentFlow(page:Page,role:(name:string)=>Promise<void>,dealId:s
     return context
   }
 
-  async function report(amount:1394|1393){
+  async function report(...args:[amount:1394|1393]|[amount:1394,buyer:Page]){
     try{
       stage='合成請求と申告前の未収額'
       local()
-      const balance=amount===1393,net=balance?1394:0
+      const [amount]=args,balance=amount===1393,net=balance?1394:0
+      const separate=args.length===2
+      if(separate&&amount!==1394)throw Error()
+      const target=separate?args[1]:page,targetOrigin=deskOrigin(target)
+      const customer=separate?continuedCustomer(page,target):undefined
       if(pending||balance!==!!prior||!balance&&amount!==1394)throw Error()
       if(balance)await role('client')
-      await expect(page).toHaveURL(origin+(balance?'/portal':list))
+      await expect(target).toHaveURL(targetOrigin+(balance?'/portal':list))
       const before=await invoice(net)
-      if(before.reports.length!==Number(balance))throw Error()
-      const finish=measureTask(page,balance?'client-report-balance':'client-report-upfront')
+      if(before.reports.length!==Number(balance)||separate&&customer!==before.snapshot.customer_name)throw Error()
+      const finish=measureTask(target,balance?'client-report-balance':'client-report-upfront')
       // Only the fully delivered fixture returns to the customer home.
       // The first payment already starts on the approved document list.
       if(balance){
         stage='顧客ホームから納品済みの請求へ'
-        const documents=page.getByRole('navigation',{name:'作業メニュー',exact:true})
+        const documents=target.getByRole('navigation',{name:'作業メニュー',exact:true})
           .getByRole('link',{name:/^見積・請求(?: \(\d+\))?$/})
         await expect(documents).toHaveAttribute('href',list)
         await documents.click()
-        await expect(page).toHaveURL(origin+list)
+        await expect(target).toHaveURL(targetOrigin+list)
       }
-      const card=page.locator('article').filter({has:page.locator(`a[href="${detail}"]`)})
+      const card=target.locator('article').filter({has:target.locator(`a[href="${detail}"]`)})
       await expect(card.getByRole('heading',{name:title,exact:true})).toBeVisible()
       await expect(card).toContainText('請求書 · '+before.snapshot.number)
       const claim=card.getByRole('link',{name:/請求と申告履歴を確認/})
       await expect(claim).toHaveAttribute('href',detail)
       await claim.click()
-      await expect(page).toHaveURL(origin+detail)
-      await expect(page.getByText(`差引着金確認済み ${yen(net)} / ご請求 ¥2,787 · 未収 ${yen(2787-net)}`,{exact:true})).toBeVisible()
+      await expect(target).toHaveURL(targetOrigin+detail)
+      await expect(target.getByText(`差引着金確認済み ${yen(net)} / ご請求 ¥2,787 · 未収 ${yen(2787-net)}`,{exact:true})).toBeVisible()
       stage='顧客の申告'
       const paid=new Date().toISOString().slice(0,10),reference='TEST-'+randomUUID()
-      await page.getByLabel('振込金額（円）',{exact:true}).fill(String(amount))
-      await page.getByLabel('振込日',{exact:true}).fill(paid)
-      await page.getByLabel('振込名義・確認用情報',{exact:true}).fill(reference)
+      await target.getByLabel('振込金額（円）',{exact:true}).fill(String(amount))
+      await target.getByLabel('振込日',{exact:true}).fill(paid)
+      await target.getByLabel('振込名義・確認用情報',{exact:true}).fill(reference)
       local()
-      await page.getByRole('button',{name:'入金を申告する',exact:true}).click()
+      if(target.url()!==targetOrigin+detail||separate&&continuedCustomer(page,target)!==customer)throw Error()
+      await target.getByRole('button',{name:'入金を申告する',exact:true}).click()
       stage='申告番号と確認待ちの照合'
-      await expect(page.getByText(`${paid} · ${yen(amount)} · BAO確認待ち`,{exact:true})).toBeVisible({timeout:20000})
+      await expect(target.getByText(`${paid} · ${yen(amount)} · BAO確認待ち`,{exact:true})).toBeVisible({timeout:20000})
       const saved=await invoice(net)
       const row=saved.reports.find(r=>r.reference===reference)
       if(!row||!uuid.test(row.id)||row.status!=='pending'||row.paid_on!==paid||row.amount_jpy!==String(amount)||
@@ -92,9 +97,10 @@ export function paymentFlow(page:Page,role:(name:string)=>Promise<void>,dealId:s
       await finish()
       // The original journey reloads the pending list and reopens this packet.
       if(!balance){
-        await page.getByRole('link',{name:'自社の帳票一覧へ戻る',exact:true}).click()
-        await expect(page).toHaveURL(origin+list)
+        await target.getByRole('link',{name:'自社の帳票一覧へ戻る',exact:true}).click()
+        await expect(target).toHaveURL(targetOrigin+list)
       }
+      if(separate&&continuedCustomer(page,target)!==customer)throw Error()
       return {report_id:row.id}
     }catch{throw Error('合成入金申告を確認できません。'+stage)}
   }
