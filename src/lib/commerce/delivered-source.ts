@@ -1,6 +1,7 @@
 import { handoffId } from '../handoffs/load'
 import { customerShipments } from '../portal/customer-shipping'
 import { customerWorkspace } from '../portal/customer-workspace'
+import { validDue } from '../portal/document-review'
 import { conditions, previewTerms, type ConditionKey } from '../process/contract-terms'
 import { isQuantityUnit, type QuantityUnit } from '../process/package-spec'
 import { shippingOrders } from '../shipping/queue'
@@ -110,11 +111,14 @@ function multiEdition(p:Packet){
 
 // Only this customer's two current documents. Use the public decision stages,
 // never the finance detail RPC (which also returns bank data and references).
+// A pending report is only relevant to the quantity-only inspection read.
+type DocumentRequest='settled'|'invoice'|{inspection:'invoice'|'pending'|'settled'}
 async function documents<T>(db:Database,company:string,deal:string,invoiceId:string,project:(packet:Packet)=>T,
-  invoiceStage:'settled'|'invoice'='settled'){
+  request:DocumentRequest='settled'){
   // #9 on_agreement cannot issue a shared pair over existing packets. Count
   // historical headers too for multi-line totals, but read only active lines.
   const multiple=project===multiEdition
+  const invoiceStage=typeof request==='string'?request:request.inspection
   const [summary,packets]=await Promise.all([
     db.rpc('phase1_customer_documents',{p_active_only:!multiple},{count:'exact'})
       .select('id,company_id,deal_id,document_type,status,stage,total,number')
@@ -122,7 +126,7 @@ async function documents<T>(db:Database,company:string,deal:string,invoiceId:str
     db.from('client_document_packets').select(
       'id,client_id,deal_id,document_type,status,approval_packet_id,agreement:snapshot->>agreement_id,'+
       'document_id,original:snapshot->>document_id,kind:snapshot->>type,number:snapshot->>number,'+
-      (invoiceStage==='invoice'?'due_on:snapshot->>due_date,':'')+
+      (request!=='settled'?'due_on:snapshot->>due_date,':'')+
       'revision:snapshot->>revision,issuer:snapshot->company->>id,lines:snapshot->lines,'+
       'subtotal:snapshot->>subtotal,tax:snapshot->>tax,total:snapshot->>total,terms:snapshot->payment_conditions,'+
       'origin:snapshot->payment_origin_packet_ids,replaces:snapshot->>replaces_packet_id,'+
@@ -139,16 +143,17 @@ async function documents<T>(db:Database,company:string,deal:string,invoiceId:str
       uuid(p.document_id) && p.original===p.document_id && p.kind===kind &&
       d.deal_id===deal && p.deal_id===deal && p.status==='active' && d.status==='active' &&
       d.stage===(kind==='invoice'?invoiceStage:'approved') && value(d.total)===value(p.total))
-    if(multiple||invoiceStage==='invoice')requireFact(p.number===d.number)
+    if(multiple||request!=='settled')requireFact(p.number===d.number)
     return {id:p.id,original:p.original,number:p.number,dueOn:p.due_on,approval:p.approval_packet_id,line:project(p)}
   }
   const quote=read('quotation'),invoice=read('invoice')
   requireFact(quote.id!==invoice.id && quote.original!==invoice.original && quote.approval===null && invoice.approval===quote.id &&
     invoice.id===invoiceId && stableStamp([invoice.line])===stableStamp([quote.line]))
   const pair={quoteId:quote.id,invoiceId,line:invoice.line,originals:[quote.original,invoice.original]}
-  if(invoiceStage==='invoice'){
+  if(request!=='settled'){
     // #9 share_packet copies the same agreement deadline to both packets.
     requireFact(invoice.dueOn===quote.dueOn)
+    if(typeof request!=='string')requireFact(invoice.number?.trim() && quote.number===invoice.number+'-Q')
     return {...pair,invoiceNumber:invoice.number,dueOn:invoice.dueOn}
   }
   if(!multiple)return pair
@@ -216,48 +221,76 @@ async function inspected(db:Database,sourceId:string,orderId:string){
   return order
 }
 
-// A client may have inspected every visible plan while the PO is still
-// incomplete. Neither the destination nor receipt of the balance is known.
-async function partialDelivery(db:Database,actor:string,sourceId:string,orderId:string,visible:VisibleCase){
+// The receipt count belongs to the inspected plans. It proves neither a
+// payment nor the destination of any remaining units.
+async function inspection(db:Database,actor:string,sourceId:string,orderId:string,visible:VisibleCase,
+  scope:'partial'|'full'){
   const {ws,company,deal:{document,simple_status},jobs}=visible
   const day=ws.dates.rows[sourceId]
-  requireFact(ws.dates.error===null &&
-    day?.partial===true && day.actualOn===null && day.receivedCount===day.planCount)
-  requireFact((simple_status==='in_production'||simple_status==='shipped') &&
-    document?.deal===sourceId && (document.stage==='invoice'||document.stage==='settled') &&
-    jobs.length===day.planCount &&
+  requireFact(ws.dates.error===null && day && day.receivedCount===day.planCount &&
+    document?.deal===sourceId && jobs.length===day.planCount &&
     jobs.every(job=>job.href.startsWith('/portal/shipments/'+orderId+'?plan=') &&
       job.stage===9 && job.priority==='information'))
+  let request:DocumentRequest
+  if(scope==='partial'){
+    requireFact(day.partial===true && day.actualOn===null &&
+      (simple_status==='in_production'||simple_status==='shipped') &&
+      (document.stage==='invoice'||document.stage==='settled'))
+    request=document.stage
+  }else{
+    requireFact(day.partial===false && validDue(day.actualOn) && day.proposedOn===null && day.risk===false &&
+      !day.awaitingPlan && day.openCount===0 && day.next===null && day.dateIssue===undefined &&
+      (simple_status==='shipped'||simple_status==='delivered') &&
+      (document.stage==='invoice'||document.stage==='pending'||document.stage==='settled'))
+    request={inspection:document.stage}
+  }
   const [bill,order]=await Promise.all([
-    documents(db,company,sourceId,document.id,edition,document.stage),inspectedPlans(db,sourceId,orderId),
+    documents(db,company,sourceId,document.id,edition,request),inspectedPlans(db,sourceId,orderId),
   ])
   const {quantity,unit}=bill.line
   const directAccepted=order.plans.reduce((sum,p)=>sum+p.quantity,0)
-  requireFact(order.unit===unit && order.quantity===quantity && directAccepted<quantity &&
+  requireFact(order.unit===unit && order.quantity===quantity &&
+    (scope==='partial'?directAccepted<quantity:directAccepted===quantity) &&
     new Set(order.plans.map(p=>p.shipping_ref)).size===order.plans.length &&
     stableStamp([customerShipments([sourceId],[order]).get(sourceId)])===stableStamp([jobs]))
   return {stamp:stableStamp([actor,company,sourceId,simple_status,document,day,bill,order]),
-    history:{state:'read',scope:'partial',quantity,unit,directAccepted,canReorder:false} as const}
+    history:{state:'read',quantity,unit,directAccepted,canReorder:false} as const}
 }
 
-async function checkedPartial(db:Database,actor:string,sourceId:string,visible:VisibleCase,expectedOrder?:string){
+async function checkedInspection<S extends 'partial'|'full'>(db:Database,actor:string,sourceId:string,
+  visible:VisibleCase,scope:S,expectedOrder?:string){
   const orderId=linkedOrder(visible.jobs[0])
   requireFact(uuid(orderId) && (expectedOrder===undefined || expectedOrder===orderId))
-  const first=await partialDelivery(db,actor,sourceId,orderId,visible)
-  const last=await partialDelivery(db,actor,sourceId,orderId,await visibleCase(db,actor,sourceId))
+  const first=await inspection(db,actor,sourceId,orderId,visible,scope)
+  const last=await inspection(db,actor,sourceId,orderId,await visibleCase(db,actor,sourceId),scope)
   const end=await db.auth.getUser()
   requireFact(!end.error && end.data.user?.id===actor && first.stamp===last.stamp)
-  return last
+  return {stamp:last.stamp,history:{...last.history,scope}}
+}
+
+async function inspectionCase(db:Database,sourceId:string,orderId:string){
+  requireFact(typeof window==='undefined' && uuid(sourceId) && uuid(orderId))
+  const start=await db.auth.getUser(),actor=start.data.user?.id
+  requireFact(!start.error && uuid(actor))
+  return {actor,visible:await visibleCase(db,actor,sourceId)}
+}
+
+// Server-only quantity read. Pick the scope once from the signed-in case.
+export async function readCustomerInspection(db:Database,sourceId:string,orderId:string){
+  try{
+    const {actor,visible}=await inspectionCase(db,sourceId,orderId)
+    const scope=visible.ws.dates.rows[sourceId]?.partial===true?'partial':'full'
+    const {history}=await checkedInspection(db,actor,sourceId,visible,scope,orderId)
+    const {state,quantity,unit,directAccepted,canReorder}=history
+    return {state,quantity,unit,directAccepted,canReorder}
+  }catch{return {state:'held'} as const}
 }
 
 // Separate display-only read. Never a fallback for a missing delivered source.
 export async function readPartialDelivery(db:Database,sourceId:string,orderId:string){
   try{
-    requireFact(typeof window==='undefined' && uuid(sourceId) && uuid(orderId))
-    const start=await db.auth.getUser(),actor=start.data.user?.id
-    requireFact(!start.error && uuid(actor))
-    const visible=await visibleCase(db,actor,sourceId)
-    return (await checkedPartial(db,actor,sourceId,visible,orderId)).history
+    const {actor,visible}=await inspectionCase(db,sourceId,orderId)
+    return (await checkedInspection(db,actor,sourceId,visible,'partial',orderId)).history
   }catch{return {state:'held'} as const}
 }
 
@@ -341,7 +374,7 @@ export async function customerHistorySource(db:Database,sourceId:string){
   const visible=await visibleCase(db,actor,sourceId)
   const owner={role:'client' as const,actorId:actor,clientId:visible.company}
   if(visible.ws.dates.rows[sourceId]?.partial===true)
-    return {owner,...await checkedPartial(db,actor,sourceId,visible)}
+    return {owner,...await checkedInspection(db,actor,sourceId,visible,'partial')}
   const ids=new Set(visible.jobs.map(linkedOrder))
   if(ids.size===1){
     const first=await delivered(db,actor,sourceId,visible)

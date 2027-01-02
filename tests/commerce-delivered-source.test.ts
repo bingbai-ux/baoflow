@@ -6,7 +6,8 @@ import { emptyBasket, finishHeldReview, heldReview, portalCart, readBasket, repe
 import { confirmCheckout, putLine, reviewCart, selectionKey, selectLine } from '../src/lib/commerce/checkout'
 import { bindIssuedCustomerReorder, readCustomerReorderReceipt,
   type CustomerReorderAdapter, type CustomerReorderTransact } from '../src/lib/commerce/customer-reorder'
-import { beginDelivery, readCustomerDocumentHistory, readCustomerDocumentTotals, readDeliveredSource, readPartialDelivery } from '../src/lib/commerce/delivered-source'
+import { beginDelivery, currentInvoice, readCustomerDocumentHistory, readCustomerDocumentTotals,
+  readCustomerInspection, readDeliveredSource, readPartialDelivery } from '../src/lib/commerce/delivered-source'
 import { reviewFingerprint, type CheckedDraft } from '../src/lib/commerce/draft'
 import type { HistoryTransaction, IssuedReceipt } from '../src/lib/commerce/history'
 import { buyerSessionSql, createBuyerTransactions } from '../src/lib/commerce/buyer-session'
@@ -327,6 +328,65 @@ function splitDelivery(){
     for(const plan of o.plans)Object.assign(plan,{quantity:20,accepted:20,document:false})
   return x
 }
+
+function inspectedCup(stage='invoice'){
+  const x=example()
+  x.case.payload.document.stage=x.documents[0].stage=stage
+  for(const o of [x.account.payload.orders[0],x.orders[0]])
+    o.plans.forEach((plan,i)=>{plan.quantity=plan.accepted=i===2?60:20})
+  return x
+}
+
+test('顧客の検収数 | 20・20・60個の全数検収と入金申告前・確認待ち・完済を区別する',async()=>{
+  const full={state:'read',quantity:100,unit:'個',directAccepted:100,canReorder:false}
+  for(const stage of ['invoice','pending','settled']){
+    const {db,calls,read}=local(inspectedCup(stage))
+    assert.deepEqual(await readCustomerInspection(db,deal,order),full)
+    for(const name of ['user',account,documents,packets,queue])assert.equal(calls.filter(k=>k===name).length,2,name)
+    assert.equal(calls.length,10)
+    assert.deepEqual(await read(),stage==='settled'?expected:{state:'held'})
+    assert.deepEqual(await readPartialDelivery(db,deal,order),{state:'held'})
+    if(stage!=='invoice')await assert.rejects(currentInvoice(db,deal))
+  }
+  // The customer may inspect the last plan before the final PDF is issued.
+  const x=inspectedCup()
+  x.case.payload.simple_status='shipped'
+  x.orders[0].plans[2].document=x.account.payload.orders[0].plans[2].document=false
+  assert.deepEqual(await readCustomerInspection(local(x).db,deal,order),full)
+  const split=splitDelivery()
+  assert.deepEqual(await readCustomerInspection(local(split).db,deal,order),{...full,directAccepted:60})
+  split.case.payload.document.stage=split.documents[0].stage='pending'
+  assert.deepEqual(await readCustomerInspection(local(split).db,deal,order),{state:'held'})
+})
+
+test('顧客の検収数 | 別発注・不一致・再照合中の変更は保留。旧版や別の履歴へ進まない',async()=>{
+  const other=local(inspectedCup())
+  assert.deepEqual(await readCustomerInspection(other.db,deal,id(87)),{state:'held'})
+  assert.ok(!other.calls.includes(queue)&&!other.calls.includes(packets))
+  const edits:Change[]=[
+    x=>x.login=id(85),x=>x.account.payload.role='staff',x=>x.packets[0].client_id=id(85),
+    x=>x.orders[0].case_id=id(85),x=>x.orders[0].plans[2].accepted=59,x=>x.orders[0].unit='巻',
+    x=>x.account.payload.dates[deal].actualOn='2027-02-30',x=>x.account.payload.dates[deal].receivedCount=2,
+    x=>x.packets[0].snapshot.revision=id(85),x=>x.packets[0].approval_packet_id=id(85),
+    x=>x.documents[0].stage='invoice',x=>x.documents[1].number='TEST-I2-Q',
+  ]
+  for(const edit of edits){
+    const x=inspectedCup('pending')
+    edit(x)
+    assert.deepEqual(await readCustomerInspection(local(x).db,deal,order),{state:'held'},String(edit))
+  }
+  for(const [table,edit] of [
+    ['user',x=>x.login=id(89)],
+    [account,x=>x.account.payload.dates[deal].actualOn='2027-01-04'],
+    [account,x=>x.case.payload.document.stage=x.documents[0].stage='settled'],
+    [packets,x=>x.packets.forEach(p=>p.snapshot.revision=id(89))],
+    [account,x=>numberPair(x,'TEST-I2')],
+    [queue,x=>x.orders[0].plans[2].updated='2027-01-04T10:00:00Z'],
+  ] as [string,Change][]){
+    const {db}=local(inspectedCup(),(x,name,n)=>{if(table===name&&n===2)edit(x)})
+    assert.deepEqual(await readCustomerInspection(db,deal,order),{state:'held'},table)
+  }
+})
 
 test('直送検収 | 100個のうち20個ずつ3便のみ。残りの受領・在庫・金額・再注文には使わない',async()=>{
   for(const stage of ['invoice','settled']){
