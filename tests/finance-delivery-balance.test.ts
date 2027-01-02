@@ -194,9 +194,15 @@ test('分納の準備 | 初回は発注原本、次便は実入庫と同じ品�
   Object.assign(data.inventory_items[0],{quantity_on_hand:20,updated_at:first.received_at})
   const source={...data,inbound_shipments:[] as typeof data.inbound_shipments,
     inbound_shipment_items:[{...line,inbound_shipments:first}]}
+  const qc={approved:100,current:true,evidence:'a'.repeat(64)}
+  const readQuality:Parameters<typeof preparePurchaseInboundInput>[6]=async(_db,selected)=>{
+    const reserved=60+source.inbound_shipments.reduce((sum,s)=>sum+s.inbound_shipment_items[0].expected_quantity,0)
+    return {state:'read',dispatch:false,orderId,specRevision:selected.specRevision,unit:'個',
+      quantity:100,unallocated:100-reserved,reserved,...qc,available:qc.current?qc.approved-reserved:null}
+  }
   const prepare=async(hook?:Hook)=>{
     const {db,requests}=local(structuredClone(source),hook,actor)
-    const result=await readPurchaseInboundAllocation(db,ref.dealId,orderId,'prepare')
+    const result=await readPurchaseInboundAllocation(db,ref.dealId,orderId,readQuality)
     assert.ok(requests.every(r=>r.method==='GET' && !/expected_delivery_date|pcs_per_carton|expected_cartons/.test(r.fields)))
     if(result.state==='read'){
       assert.equal(requests.filter(r=>r.table==='inbound_shipments').length,2)
@@ -205,7 +211,8 @@ test('分納の準備 | 初回は発注原本、次便は実入庫と同じ品�
     return result
   }
   const expected=(booked:number)=>({state:'read',orderId,unit:'個',ordered:100,directPlanned:60,
-    inboundBooked:booked,unallocated:40-booked,preparation:booked===40?null:{
+    inboundBooked:booked,unallocated:40-booked,quality:{current:true,approved:100,available:40-booked},
+    preparation:booked===40?null:{
       purchase_order_id:orderId,deal_id:ref.dealId,client_id:ref.clientId,
       line:{item_name:name,quantity_unit:'個',item_id:booked?itemId:null}}})
   type Reader=Parameters<typeof preparePurchaseInboundInput>[5]
@@ -219,7 +226,7 @@ test('分納の準備 | 初回は発注原本、次便は実入庫と同じ品�
     const result=await preparePurchaseInboundInput(db,ref.dealId,id,review,quantity,async (session,selection)=>{
       calls.push([session===db,selection,count('factory_purchase_orders'),count('inbound_shipments')])
       return reader(session,selection)
-    })
+    },readQuality)
     assert.deepEqual(calls,reads?[[true,key,1,1]]:[])
     assert.ok(requests.every(r=>r.method==='GET'))
     if(result.state==='prepared')assert.deepEqual([count('factory_purchase_orders'),count('inbound_shipments')],[2,2])
@@ -252,7 +259,7 @@ test('分納の準備 | 初回は発注原本、次便は実入庫と同じ品�
   const recipient=local(transferred,undefined,next)
   let consulted=false
   assert.deepEqual(await preparePurchaseInboundInput(recipient.db,ref.dealId,orderId,initial,20,
-    async()=>{consulted=true;return matched}),held)
+    async()=>{consulted=true;return matched},readQuality),held)
   assert.equal(consulted,false)
   snapshot.item_name=''
   assert.deepEqual(await prepare(),held)
@@ -268,6 +275,26 @@ test('分納の準備 | 初回は発注原本、次便は実入庫と同じ品�
   assert.deepEqual(second,{...expected(20),reviewKey:second.reviewKey})
   assert.deepEqual(await draft(initial),held)
   assert.deepEqual(await checkedDraft(second),prepared(itemId))
+  // 20 unallocated but only 12 covered by the current QC approval.
+  qc.approved=92
+  const partial=await prepare()
+  assert.ok('quality' in partial && partial.quality && partial.unallocated===20)
+  assert.deepEqual(partial.quality,{current:true,approved:92,available:12})
+  assert.deepEqual(await draft(partial,20),held)
+  assert.deepEqual(await draft(second),held)
+  const within=await draft(partial,12,orderId,undefined,undefined,1)
+  assert.ok(within.state==='prepared' && within.input.lines[0].expected_quantity===12)
+  qc.current=false
+  const stale=await prepare()
+  assert.ok('quality' in stale && stale.quality?.available===null && stale.preparation===null)
+  assert.deepEqual(await draft(partial,12),held)
+  qc.current=true
+  qc.approved=100
+  qc.evidence='b'.repeat(64)
+  assert.deepEqual(await draft(second),held)
+  qc.evidence='a'.repeat(64)
+  assert.deepEqual(await checkedDraft(second,async()=>{qc.evidence='c'.repeat(64);return matched}),held)
+  qc.evidence='a'.repeat(64)
   let packingRead=false
   assert.deepEqual(await checkedDraft(second,async()=>{packingRead=true;return matched},(table,_n,rows)=>{
     if(packingRead&&table==='deals')rows[0]={...data.deals[0],sales_user_id:uuid(91)}
