@@ -53,8 +53,12 @@ export async function openSettledCase(page:Page,dealId:string,companyId:string,p
     await expect(facts.locator('dt')).toHaveText(['運営担当','請求額（税込）'])
     await expect(facts.locator('dd')).toHaveText([staff,'¥2,787'])
     const next=page.getByRole('region',{name:'次の対応',exact:true})
+    stage='本人の次の対応と検収後の状態'
     await expect(next).toHaveAttribute('data-away','false')
-    await expect(page.getByRole('region',{name:'工程と納期',exact:true})).toContainText('受領済み')
+    const due=page.getByRole('region',{name:'工程と納期',exact:true})
+      .getByRole('group',{name:'希望日と到着日',exact:true})
+    await expect(due.getByText(paid?'完了':'受領済み',{exact:true})).toBeVisible()
+    await expect(due).not.toContainText('記録なし')
     if(!paid){
       stage='検収後の残額と担当営業の精算入口'
       await expect(next.getByRole('link',{name:'納品後の残額を確認する',exact:true})).toHaveAttribute('href',deal+'/settlement')

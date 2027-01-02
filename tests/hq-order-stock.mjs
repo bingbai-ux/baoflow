@@ -6,13 +6,14 @@ import {isDeepStrictEqual as same} from 'node:util'
 import {readPackingCheck} from '../src/lib/product/packing-check.ts'
 import {readCaseShipment} from '../src/lib/product/shipment.ts'
 import {bindPortalReorder} from '../src/lib/commerce/portal-reorder.ts'
-import {readPartialDelivery,readDeliveredSource} from '../src/lib/commerce/delivered-source.ts'
+import {readCustomerInspection,readPartialDelivery,readDeliveredSource} from '../src/lib/commerce/delivered-source.ts'
 import {assignedAgreement} from '../src/lib/finance/factory-receipts.ts'
 import {accountingReview,mockAccounting} from '../src/lib/finance/accounting.ts'
 import {storageInvoiceAmounts} from '../src/lib/utils/storage-invoice.ts'
 import {paperCup} from './fixtures/standard-cup.ts'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
-import {readOrderStock,readOrderStockByPurchase,readOrderSupplyByPurchase,readCurrentOrderSupply,readPurchaseDeliveryReview,readPurchaseInboundAllocation,preparePurchaseInboundInput} from '../src/lib/finance/delivery-balance.ts'
+import {readOrderStock,readOrderStockByPurchase,readOrderSupplyByPurchase,readCurrentOrderSupply,readPurchaseDeliveryReview,readPurchaseInboundAllocation,
+  readPurchaseInboundReceipt,preparePurchaseInboundInput} from '../src/lib/finance/delivery-balance.ts'
 import {readCompanyStorageBill,readCurrentStorageEstimateByPurchase,readStorageAccounting,
   readStorageBillByPurchase} from '../src/lib/finance/storage-bill.ts'
 import {stockVersion} from '../src/lib/warehouse/stock-ledger.ts'
@@ -81,8 +82,8 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
   // Only the isolated fixture supplies the selected quantity, carton
   // evidence, dispatch date and request ID. This is not a booking UI.
   const selection=({line,...source},quantity)=>({...source,lines:[{...line,expected_quantity:quantity}]})
-  const inbound=({lines:[line],...source},cartons)=>staff.rpc('create_inbound_shipment_atomic',{
-    p_input:{...source,request_key:uuid(),...(line.item_id?{shipped_on:today}:{}),
+  const inbound=({lines:[line],...source},cartons,requestKey=uuid())=>staff.rpc('create_inbound_shipment_atomic',{
+    p_input:{...source,request_key:requestKey,...(line.item_id?{shipped_on:today}:{}),
       lines:[{...line,expected_cartons:cartons}]},
     p_shipment_no:'TEST-'+uuid()})
   let previous
@@ -149,6 +150,9 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
   }
   async function partial(){
     const actual=await readPartialDelivery(client,dealId,orderId)
+    check(same(await readCustomerInspection(client,dealId,orderId),
+      {state:'read',quantity:100,unit:'個',directAccepted:60,canReorder:false}),
+      'the signed-in direct quantity cannot include any warehouse movement')
     check(same(actual,{state:'read',scope:'partial',quantity:100,unit:'個',directAccepted:60,canReorder:false}),
       'only the signed-in customer can inspect the three direct cartons')
     // The same server binding used by readPortalPurchase, on the customer
@@ -170,7 +174,19 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
   }
   // Compare the named bookings with the three direct cartons on this case.
   // Only a matching booking line supplies its expected number of cartons.
-  const arrivals=new Map()
+  const arrivals=new Map(),requests=new Map()
+  // Keep the fixture's response as an independent assertion only. The
+  // assigned reader knows neither the shipment ID nor the line ID.
+  async function checkBookings(){
+    check(requests.size===arrivals.size,'one request per consignment')
+    for(const [request,{shipmentId,lineId}] of requests){
+      const receivedQuantity=arrivals.get(shipmentId)
+      const result=await readPurchaseInboundReceipt(staff,dealId,orderId,request)
+      check(same(result,{state:'read',canResend:false,orderId,shipmentId,lineId,
+        status:receivedQuantity===null?'in_transit':'received',unit:'個',expectedQuantity:20,receivedQuantity}),
+        'same request, plan and line, separate planned and received quantities')
+    }
+  }
   async function shipmentProgress(){
     const review=await readCaseShipment(staff,{id:dealId,order:orderId})
     check(review.state==='read' && review.orders.length===1 && review.selected?.orderId===orderId &&
@@ -202,7 +218,8 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
     // No quantity or existing item selector on #9's versioned shipping desk.
     // This setup remains a synthetic booking, never a staff UI confirmation.
     const prepared=warehouse?await prepare(itemId):selection(onFile(itemId),20)
-    const {shipmentId}=await read(inbound(prepared,1),'book consignment')
+    const requestKey=uuid()
+    const {shipmentId}=await read(inbound(prepared,1,requestKey),'book consignment')
     if(warehouse){
       const booking=await read(staff.from('inbound_shipments').select('updated_at,received_at,status')
         .eq('id',shipmentId).eq('purchase_order_id',orderId).eq('deal_id',dealId).eq('client_id',company)
@@ -224,6 +241,17 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
     const receipt=()=>read(staff.from('inbound_shipment_items')
       .select('id,item_id,item_name,expected_quantity,quantity_unit,received_quantity,received_cartons').eq('shipment_id',shipmentId).single(),'receive line')
     const line=await receipt()
+    if(warehouse){
+      check(!requests.has(requestKey),'distinct inbound request')
+      requests.set(requestKey,{shipmentId,lineId:line.id})
+      await checkBookings()
+      if(!itemId){
+        const blocked={state:'held',canResend:false}
+        for(const db of [client,foreign,colleague])check(same(await readPurchaseInboundReceipt(db,dealId,orderId,requestKey),
+          blocked),'inbound receipt stays with its assigned salesperson')
+        check(same(await readPurchaseInboundReceipt(staff,dealId,orderId,uuid()),blocked),'unknown receipt is not an invitation to resend')
+      }
+    }
     check(line.expected_quantity===20 && line.quantity_unit==='個' && line.received_quantity===null &&
       line.item_id===(itemId??null) && line.item_name===order.item_name,'planned receipt')
     held(await selected())
@@ -246,15 +274,21 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
     }
     // The warehouse must have recorded this exact delivery before the
     // office replays it. A failed floor action never falls through.
-    if(warehouse)await warehouse.receive(shipmentId)
+    if(warehouse){
+      await warehouse.receive(shipmentId)
+      const observed=await read(staff.from('inbound_shipments').select('updated_at,status')
+        .eq('id',shipmentId).eq('purchase_order_id',orderId).single(),'receipt before idempotency checks')
+      check(observed.status==='received' && arrivals.get(shipmentId)===null,'warehouse recorded this plan once')
+      await afterRecord(observed.updated_at)
+      arrivals.set(shipmentId,20)
+      await checkBookings()
+    }
     const post=()=>read(staff.rpc('receive_inbound_shipment_atomic',{p_shipment_id:shipmentId,
       p_received:[{line_id:line.id,quantity_unit:'個',received_quantity:20,received_cartons:1}]}),'book inbound')
     check((await post()).success && (await post()).success,'idempotent inbound confirmation')
     const arrived=await receipt()
     check(arrived.item_id && arrived.received_quantity===20 && arrived.received_cartons===1,'posted receipt')
     if(warehouse){
-      check(arrivals.get(shipmentId)===null,'one receipt for this booking')
-      arrivals.set(shipmentId,20)
       await shipmentProgress()
     }
     return arrived.item_id
@@ -280,6 +314,8 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
   await consignment([])
   if(warehouse){
     await assignment(40)
+    check(requests.size===2,'two assigned inbound requests')
+    console.log('PASS HQ inbound lookup / two equal bookings, each before and after warehouse receipt, no resend. Wrong actor or request held.')
     console.log('PASS HQ allocation / sales owner PO 100, direct 60, booked 0 to 20 to 40. Remainder 40 to 20 to 0. Frozen line, second receipt same item, synthetic bookings.')
   }
   await reference(2)

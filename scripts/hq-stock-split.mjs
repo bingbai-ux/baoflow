@@ -445,13 +445,26 @@ ${start}`)
     '紙カップ100個の3便を全量直送し、検収、納品書、残額と前回の金額を照合する')+
     section('  const shippedDocs=await runFulfillmentFlow(', '  expect(evidence.current.all.decision)')+`
   const {openSettledCase}=await import('../hq-five-settled')
+  const {readCustomerInspection,readDeliveredSource}=await import('../../src/lib/commerce/delivered-source')
+  const acceptedDirect=async(stage:'before'|'pending'|'settled')=>{
+    const inspected=await readCustomerInspection(client,dealId,orderId)
+    expect(inspected,'signed inspection at '+stage).toEqual({state:'read',quantity:100,unit:'個',
+      directAccepted:100,canReorder:false})
+    expect(await readDeliveredSource(client,dealId)).toEqual(stage==='settled'?
+      {state:'read',quantity:100,unit:'個',receivedCount:3,previousTotalJpy:2787,canReorder:false}:{state:'held'})
+    console.log('PASS HQ customer inspection / 100 received before any reorder, balance '+stage)
+  }
+  await acceptedDirect('before')
+  for(const viewer of [staff,foreign])expect(await readCustomerInspection(viewer,dealId,orderId)).toEqual({state:'held'})
   await role('staff')
   await openSettledCase(page,dealId,company,false)
 `+section("  const agenda=page.getByRole('region',{name:'次の対応'})",'  await reconcileFreight(page,dealId)')+`
   const last=await pay.report(1393)
+  await acceptedDirect('pending')
   await blocked(close(),/残額/)
   const final=await pay.confirm(last.report_id)
   expect(final.paid_in_full).toBe(true)
+  await acceptedDirect('settled')
   await role('staff')
   await openSettledCase(page,dealId,company,true)
 `+section("  await expect(agenda).toContainText('納品書・再注文を確認')\n  const completed=",'  await ok(close())')+`
