@@ -11,7 +11,7 @@ type Version = ReturnType<typeof stockVersion>
 type Item = Version & {cartons_verified:boolean|null}
 type Movement = Omit<InventoryTxRow,'note'|'destination'> & {deal_id:string|null;created_by:string|null}
 type Request = Pick<ShipmentRequestRow,'id'|'client_id'|'status'|'shipped_at'> &
-  {updated_at:string;confirmed_by:string|null;shipped_by:string|null;desired_date?:string|null}
+  {updated_at:string;confirmed_by:string|null;shipped_by:string|null;desired_date?:string|null;request_no?:string}
 type Line = Pick<ShipmentRequestItemRow,'id'|'request_id'|'item_id'|'quantity'> & {request:Request|null}
 const mismatch='担当案件、在庫の版、入出庫と確保の明細を確認してください'
 const uuid=(v:unknown):v is string=>id(v) && stockId.test(v)
@@ -54,7 +54,7 @@ async function current(db:SupabaseClient,seen:Version){
   return {actor,cartons_verified}
 }
 
-async function records(db:SupabaseClient,item:string,withDates:boolean){
+async function records(db:SupabaseClient,item:string,withDates:boolean,requestNumbers=false){
   // A left join keeps lines with a missing/invisible header detectable.
   const [movements,lines]=await Promise.all([
     readPages<Movement>((from,to)=>db.from('inventory_transactions')
@@ -62,7 +62,7 @@ async function records(db:SupabaseClient,item:string,withDates:boolean){
       .eq('item_id',item).order('created_at').order('id').range(from,to).returns<Movement[]>()),
     readPages<Line>((from,to)=>db.from('shipment_request_items')
       .select('id,item_id,request_id,quantity,request:shipment_requests(id,client_id,status,updated_at,confirmed_by,shipped_at,shipped_by'+
-        (withDates?',desired_date':'')+')',{count:'exact'})
+        (withDates?',desired_date':'')+(requestNumbers?',request_no':'')+')',{count:'exact'})
       .eq('item_id',item).order('id').range(from,to).returns<Line[]>())
   ])
   check(!movements.error && !lines.error && movements.rows.length>0,mismatch)
@@ -152,7 +152,7 @@ function reconcile(item:Version,verified:boolean|null,{movements,lines}:Awaited<
 }
 
 type Allocation=Readonly<{actor:string;orderId:string;due:number;unit:string}>
-type Link=Allocation & {reviewOn?:string;observedAt?:string;trackRemainder?:boolean}
+type Link=Allocation & {reviewOn?:string;observedAt?:string;trackRemainder?:boolean;requestNumbers?:boolean}
 type Inbound={id:string;client_id:string;deal_id:string;purchase_order_id:string;status:string;
   received_by:string|null;received_at:string|null;updated_at?:string;eta_date?:string|null;shipped_on?:string|null;
   inbound_shipment_items:Array<{id:string;shipment_id:string;item_id:string|null;quantity_unit:string;
@@ -250,7 +250,8 @@ export async function closedReceiptPlans(db:SupabaseClient,item:Pick<Version,'de
 }
 
 async function snapshot(db:SupabaseClient,item:Version,link?:Link,initial?:Receipt){
-  const [data,allocationView]=await Promise.all([records(db,item.id,link?.reviewOn!==undefined),initial??(link?allocation(db,item,link):null)])
+  const [data,allocationView]=await Promise.all([records(db,item.id,link?.reviewOn!==undefined,link?.requestNumbers),
+    initial??(link?allocation(db,item,link):null)])
   if(allocationView){
     check(allocationView.itemId===item.id && data.movements[0].tx_type==='inbound',mismatch)
     const remaining=new Map(allocationView.postings)
@@ -406,9 +407,9 @@ export async function readAllocatedStock(db:SupabaseClient,selected:Version,expe
 // Resolve the item only from the unique receipt for the already verified PO.
 // Include this observation in the two-pass check, not a detached preliminary read.
 export async function preparePurchaseStock(db:SupabaseClient,deal:string,client:string,expected:Allocation,
-  period?:Period & {arrivals?:boolean},observe?:Initial['observe']){
+  period?:Period & {arrivals?:boolean;requestNumbers?:boolean},observe?:Initial['observe']){
   const link={...expected,reviewOn:period?.arrivals?period.asOf:undefined,observedAt:period?.observedAt,
-    trackRemainder:!!(period?.arrivals && observe)}
+    trackRemainder:!!(period?.arrivals && observe),requestNumbers:period?.requestNumbers}
   const scope=await readStockDeal(db,deal,client)
   check(scope.client===client && scope.actor===link.actor && uuid(link.orderId),mismatch)
   const receipt=await allocation(db,{deal,client},link)

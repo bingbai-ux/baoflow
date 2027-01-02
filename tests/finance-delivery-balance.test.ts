@@ -108,7 +108,8 @@ function splitOrder(){
   const selected={id:item,client:ref.clientId,deal:ref.dealId,unit:'個',quantity:30,cartons:null,updatedAt:shipped}
   const movement={item_id:item,quantity_unit:'個',cartons_delta:null,created_by:actor}
   const request=(n:number,quantity:number,sent=false)=>({item_id:item,id:uuid(n),request_id:uuid(100+n),quantity,
-    request:{id:uuid(100+n),client_id:ref.clientId,status:sent?'shipped':'confirmed',updated_at:shipped,desired_date:null as string|null,
+    request:{id:uuid(100+n),request_no:'SR-'+uuid(600+n).replaceAll('-',''),client_id:ref.clientId,
+      status:sent?'shipped':'confirmed',updated_at:shipped,desired_date:null as string|null,
       confirmed_by:actor as string|null,shipped_by:sent?actor:null,shipped_at:sent?shipped:null}})
   const inbound=(cancelled:boolean)=>{
     const id=cancelled?uuid(7):shipment
@@ -161,7 +162,8 @@ test('発注ごとの納品照合 | 直送検収60、倉庫40の確保・出庫�
     const view=await readCurrentOrderSupply(db,ref.dealId,uuid(4))
     assert.ok(view.state==='read' && expected.state==='read')
     assert.deepEqual(view.deliveryReview,{direct:expected.direct,stock:expected.stock,unverified:expected.unverified})
-    assert.doesNotMatch(JSON.stringify(view),/00000000-|actorId|shipmentId|itemId/)
+    assert.doesNotMatch(JSON.stringify(view),/00000000-|actorId|shipmentId|itemId|SR-|outboundRequests/)
+    assert.ok(requests.every(q=>!q.fields.includes('request_no')))
     for(const table of ['factory_purchase_orders','fulfillment_inspections','inbound_shipments',
       'inbound_shipment_items','inventory_transactions','shipment_request_items'])
       assert.equal(requests.filter(q=>q.table===table).length,2,table)
@@ -183,6 +185,7 @@ test('発注ごとの納品照合 | 直送検収60、倉庫40の確保・出庫�
   assert.deepEqual(reserved.stock,{received:40,onHand:40,reserved:10,available:30,outbound:0,
     shipped:0,deliveryRecorded:0,unmatchedOutbound:0,accepted:null,documented:null})
   assert.deepEqual(reserved.unverified,{customerInspection:0,deliveryNote:0})
+  assert.deepEqual(reserved.outboundRequests,[])
   await sameReview(reserved)
   data.inventory_transactions.push(outbound)
   data.inventory_items[0].quantity_on_hand=30
@@ -192,6 +195,8 @@ test('発注ごとの納品照合 | 直送検収60、倉庫40の確保・出庫�
   assert.deepEqual(shipped.stock,{received:40,onHand:30,reserved:0,available:30,outbound:10,
     shipped:10,deliveryRecorded:0,unmatchedOutbound:0,accepted:null,documented:null})
   assert.deepEqual(shipped.unverified,{customerInspection:10,deliveryNote:10})
+  const requestNo=sent.request_no
+  assert.deepEqual(shipped.outboundRequests,[{requestNo,quantity:10,status:'shipped'}])
   await sameReview(shipped)
   for(const plan of data.shipment_plans){
     plan.shipment_delivery_documents=[]
@@ -203,6 +208,7 @@ test('発注ごとの納品照合 | 直送検収60、倉庫40の確保・出庫�
   assert.deepEqual(arrived.direct,{planned:60,accepted:60,openDefects:0,documented:0})
   assert.deepEqual(arrived.stock,{...shipped.stock,shipped:0,deliveryRecorded:10})
   assert.deepEqual(arrived.unverified,{customerInspection:10,deliveryNote:70})
+  assert.deepEqual(arrived.outboundRequests,[{requestNo,quantity:10,status:'delivered'}])
   await sameReview(arrived)
   assert.deepEqual(await current(undefined,uuid(91)),{state:'held'})
   assert.deepEqual(await current((table,n,rows)=>{
@@ -218,6 +224,38 @@ test('発注ごとの納品照合 | 直送検収60、倉庫40の確保・出庫�
   indexed.inbound_shipment_items.push(extra)
   assert.deepEqual(await run(),{state:'held'})
   assert.deepEqual(await current(),{state:'held'})
+})
+
+test('出庫の手動照合 | 担当品目の依頼番号だけを明細から再読し、欠落・重複・変更は保留',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T10:00:00+09:00')})
+  const {actor,data,extra}=splitOrder()
+  const [arrival]=data.inbound_shipments
+  Object.assign(arrival,{updated_at:arrival.received_at})
+  const indexed={...data,inbound_shipment_items:arrival.inbound_shipment_items.map(
+    item=>({...item,inbound_shipments:arrival}))}
+  const lines=data.shipment_request_items
+  extra.request.status='cancelled'
+  lines.push(extra,{...lines[1],id:uuid(87),item_id:uuid(88),quantity:7})
+  const run=(hook?:Hook)=>readPurchaseDeliveryReview(local(indexed,hook,actor).db,ref.dealId,uuid(4))
+  const posted=lines[1],requestNo=posted.request.request_no
+  const {db,requests}=local(indexed,undefined,actor)
+  const result=await readPurchaseDeliveryReview(db,ref.dealId,uuid(4))
+  assert.equal(result.state,'read')
+  assert.deepEqual(result.outboundRequests,[{requestNo,quantity:10,status:'shipped'}])
+  assert.deepEqual([result.stock.reserved,result.stock.onHand,result.stock.outbound,
+    result.unverified.customerInspection,result.stock.accepted],[4,30,10,10,null])
+  assert.equal(requests.filter(q=>q.fields.includes('request_no')).length,2)
+  assert.ok(requests.every(q=>q.method==='GET'&&!/destination|note|email/.test(q.fields)))
+  const held={state:'held'}
+  assert.deepEqual(await run((table,n)=>{
+    if(table==='shipment_request_items' && n===2)posted.request.request_no='SR-'+uuid(301).replaceAll('-','')
+  }),held)
+  for(const value of ['',uuid(90),extra.request.request_no]){
+    posted.request.request_no=value
+    assert.deepEqual(await run(),held)
+  }
+  lines.splice(1,1)
+  assert.deepEqual(await run(),held)
 })
 
 test('通常の在庫照会 | 入庫中は予定だけを残し、未割当や入庫不足を検収数にしない',async t=>{

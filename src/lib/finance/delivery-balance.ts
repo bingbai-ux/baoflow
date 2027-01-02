@@ -427,6 +427,21 @@ export async function readItemInflows(db:SupabaseClient,itemId:string,register?:
   return lines.rows
 }
 
+// requestUnits has grouped only this item's lines by their actual request ID.
+// Use #9's printed reference for manual lookup, never as a movement or receipt ID.
+function outboundReferences(requests:PurchaseRegister['requests']){
+  const seen=new Set<string>()
+  const rows=[]
+  for(const {header:{request_no:requestNo,status},units} of requests.values()){
+    check(id(requestNo) && !seen.has(requestNo),reason)
+    seen.add(requestNo)
+    if(status!=='shipped' && status!=='delivered')continue
+    check(/^SR-[a-f0-9]{32}$/.test(requestNo),reason)
+    rows.push({requestNo,quantity:units,status} as const)
+  }
+  return rows
+}
+
 async function prepareLine(db:SupabaseClient,ref:OrderRef,row:StockLine,period:Period,
   reader?:SupplyReader|{source:'catalog';itemId:string},plans?:Plan[]){
   const {order,link}=row
@@ -434,10 +449,12 @@ async function prepareLine(db:SupabaseClient,ref:OrderRef,row:StockLine,period:P
   let prepared:Prepared|undefined
   let purchase:StockPurchase|undefined
   let delivery:ReturnType<typeof prepareDelivery>|undefined
+  let outboundRequests:ReturnType<typeof outboundReferences>|undefined
   const observe=reader||plans?async (register:PurchaseRegister)=>{
     check(period?.arrivals,reason)
     const {remaining,shortReceived,unplanned}=register.remainder
     if(plans && !remaining)delivery=prepareDelivery(row,plans,period.asOf,register)
+    if(delivery && period.requestNumbers)outboundRequests=outboundReferences(register.requests)
     if(!reader){
       // Attaching an observer enables remainder tracking. Preserve the
       // register-only rule: a named in-transit booking can remain open,
@@ -462,7 +479,7 @@ async function prepareLine(db:SupabaseClient,ref:OrderRef,row:StockLine,period:P
     return prepared.recheck
   }:undefined
   const finish=await preparePurchaseStock(db,ref.dealId,ref.clientId,link,period,observe)
-  return {row,finish,prepared,purchase,delivery}
+  return {row,finish,prepared,purchase,delivery,outboundRequests}
 }
 
 type StockChoice={selected:Parameters<typeof readAllocatedStock>[1]} |
@@ -554,16 +571,19 @@ async function assignedCase<T>(db:SupabaseClient,dealId:string,
 
 // Current sales handoff for a fully received, dedicated warehouse allocation.
 // A request status describes dispatch, never the customer's inspection. The
-// ledger has no movement-to-request FK, so publish only disjoint item totals.
+// ledger has no movement-to-request FK. Keep request references separate.
 export function readPurchaseDeliveryReview(db:SupabaseClient,dealId:string,orderId:string){
   return assignedCase(db,dealId,async(ref,rows,periodFor,recheck,_issuer,plans)=>{
     const matches=rows.filter(row=>row.order.id===orderId)
     check(matches.length===1,reason)
     const {line}=matches[0],period=periodFor(previousDay(todayInJapan()))
-    const {finish,delivery}=await prepareLine(db,ref,matches[0],period,undefined,plans)
-    check(delivery,reason)
+    const {finish,delivery,outboundRequests}=await prepareLine(db,ref,matches[0],
+      {...period,requestNumbers:true},undefined,plans)
+    check(delivery && outboundRequests,reason)
     await recheck()
-    return {state:'read',orderId,unit:line.unit,ordered:line.ordered,...delivery(await finish())} as const
+    const view=delivery(await finish())
+    check(view.stock.unmatchedOutbound===0,reason)
+    return {state:'read',orderId,unit:line.unit,ordered:line.ordered,...view,outboundRequests} as const
   })
 }
 
