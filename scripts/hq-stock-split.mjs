@@ -15,11 +15,13 @@ const clock='tests/local/hq-stock-close.mjs'
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
 const resume=process.argv.length===3 && process.argv[2]==='--resume'
 const direct=process.argv.length===3 && process.argv[2]==='--direct'
-const reload=process.argv.length===3 && process.argv[2]==='--partial-reload'
+const handback=process.argv.length===3 && process.argv[2]==='--partial-return'
+const reload=handback||process.argv.length===3 && process.argv[2]==='--partial-reload'
 const versioned=reload||process.argv.length===3 && process.argv[2]==='--partial'
 const five=direct||resume||versioned||process.argv.length===3 && process.argv[2]==='--five'
 const ceiling=process.argv.length===3 && process.argv[2]==='--partial-limit'
-const usage=ceiling||five||process.argv.length===3 && process.argv[2]==='--usage'
+const short=process.argv.length===3 && process.argv[2]==='--partial-short'
+const usage=ceiling||short||five||process.argv.length===3 && process.argv[2]==='--usage'
 const trial=process.argv.length===3 && process.argv[2]==='--trial'
 const business=usage||trial||process.argv.length===3 && process.argv[2]==='--business'
 const screens=[
@@ -163,18 +165,24 @@ if(ceiling){
     if(partial.split(call).length!==occurrences+1)throw Error('Review the approved lot balance')
     partial=partial.replaceAll(call,'release(20,'+(left-8)+')')
   }
+}
+// Test a short first receipt on a separate, fully approved lot. A hold
+// must not be explained by the lower QC ceiling from the other fixture.
+if(short||ceiling){
+  const verify=short?'verifyPartialShort':'verifyPartialLimit'
   example=before(example,"  const {verifyOrderStock}=await import('../hq-order-stock.mjs')")+`
-  const {verifyPartialLimit}=await import('../hq-order-stock.mjs')
+  const {${verify}}=await import('../hq-order-stock.mjs')
   const workdir=process.cwd()
   try{
     process.chdir(resolve(testInfo.file,'../../..'))
-    await verifyPartialLimit({staff,colleague,client,foreign,dealId,company,orderId,
+    await ${verify}({staff,colleague,client,foreign,dealId,company,orderId,
       agreementId:contract.id,quoteId:quote.id})
   }finally{process.chdir(workdir)}
   verifyRender()
 })
 `
   example=change(example,'紙カップ100個の直送と保管を分け、再検収、確保、出庫と残数を照合する',
+    short?'工場検品100個、最初の倉庫予定20個に対し実入庫19個で次便を保留する':
     '工場検品92個、直送60個の同じ発注で倉庫予定20個の二重割当と自動減数を拒否する')
 }
 
@@ -516,6 +524,27 @@ ${start}`)
   await past()
   verifyRender()
   console.log('PASS HQ direct / 20 + 20 + 60 accepted, 3 matching local PDFs, 1394 + 1393 matched. Prior total only, no reorder or warehouse.')
+})
+
+`+example.slice(footer)
+}
+if(handback){
+  // Stop before any further logistics entry, regardless of the buttons
+  // available on a newly signed-in desk. Retain intake and render checks.
+  const event="    await assigned('export','china_received')"
+  partial=change(partial,event,event+`
+    if(index===1){
+      const {observeDeliveryHold}=await import('../hq-five-return')
+      await observeDeliveryHold(page,role,initial,company.client_id,planned,current)
+      return 'observed-hold'
+    }`)
+  const prefix=before(example,'  await runFulfillmentFlow({orderId,admin,staff,client,factory,page})')
+  const footer=before(example,'async function leadToProject(').length
+  if(footer<=prefix.length)throw Error('Review return to the assigned shipment')
+  example=change(prefix,'紙カップ100個の直送と保管を分け、再検収、確保、出庫と残数を照合する',
+    '第2便の受領応答が消えた後で営業と輸出担当の通常入口を照合し、次の記録前に止める')+`
+  expect(await runFulfillmentFlow({orderId,admin,staff,client,factory,page})).toBe('observed-hold')
+  verifyRender()
 })
 
 `+example.slice(footer)

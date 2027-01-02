@@ -245,3 +245,78 @@ export async function partialCeiling({staff,actorId,dealId,company,orderId,agree
     'no extra booking or changed reservation')
   console.log('PASS HQ isolated QC 92 / direct 60, concurrent 20 + 20 accepted once, received 20, remaining 12 blocked 20 twice')
 }
+
+// Separate isolated fixture. A short receipt fixes the actual units, not the
+// box count or the quantity reserved on the purchase. Never submit W02 here.
+export async function partialShort({staff,actorId,dealId,company,orderId,agreementId,quoteId,afterRecord}){
+  check(new URL(staff.supabaseUrl).href==='http://127.0.0.1:56081/' && typeof afterRecord==='function',
+    'isolated short receipt fixture')
+  install()
+  const {readPurchaseInboundAllocation,readCartonSelection}=await import('../src/lib/finance/delivery-balance.ts')
+  const {readInboundQuality}=await import('../src/lib/product/shipment.ts')
+  const {readPackingCheck}=await import('../src/lib/product/packing-check.ts')
+  const plans=await staff.from('shipment_plans').select('quantity').eq('order_id',orderId)
+    .eq('deal_id',dealId).eq('client_id',company)
+  check(!plans.error && plans.data?.length===3 && plans.data.every(row=>row.quantity===20),'three direct plans of 20')
+  let qualityKey
+  const view=await readPurchaseInboundAllocation(staff,dealId,orderId,async(db,key)=>{
+    qualityKey=key
+    return readInboundQuality(db,key)
+  })
+  check(view.state==='read' && view.orderId===orderId && view.unit==='個' && view.ordered===100 &&
+    view.directPlanned===60 && view.inboundBooked===0 && view.unallocated===40 &&
+    same(view.quality,{approved:100,current:true,available:40}) && qualityKey?.salesId===actorId &&
+    qualityKey.quoteId===quoteId && view.preparation?.line.item_id===null,'first carton on the assigned approved purchase')
+  const requestKey=randomUUID()
+  const booking=await partialBooking({staff,actorId,dealId,company,orderId,agreementId,quoteId,requestKey,
+    quantity:20,view,first:null})
+  const {input}=booking
+  async function original(){
+    const {data,error}=await staff.from('inbound_shipments').select(
+      'id,shipment_no,source_request_key,deal_id,client_id,created_by,status,received_by,received_at,updated_at,'+
+      'inbound_shipment_items(id,item_id,item_name,quantity_unit,expected_quantity,expected_cartons,received_quantity,received_cartons)')
+      .eq('purchase_order_id',orderId).single()
+    check(!error && data?.shipment_no?.startsWith('IB-P1-') && data.source_request_key===requestKey &&
+      data.deal_id===dealId && data.client_id===company && data.created_by===actorId &&
+      data.inbound_shipment_items.length===1,'one dedicated W01 on this purchase')
+    await afterRecord(data.updated_at)
+    const [line]=data.inbound_shipment_items
+    check(line.quantity_unit==='個' && line.item_name===input.lines[0].item_name &&
+      line.expected_quantity===20 && line.expected_cartons===1,'planned units and carton')
+    return {header:data,line}
+  }
+  const receipt=await booking.submit()
+  const planned=await original()
+  check(receipt.state==='read' && receipt.original==='matched' && !receipt.canResend &&
+    receipt.shipmentId===planned.header.id && receipt.lineId===planned.line.id &&
+    receipt.status==='in_transit' && receipt.expectedQuantity===20 && receipt.receivedQuantity===null &&
+    planned.line.item_id===null && planned.line.received_cartons===null,'unposted W01')
+  const posted=await staff.rpc('receive_inbound_shipment_atomic',{p_shipment_id:receipt.shipmentId,
+    p_received:[{line_id:receipt.lineId,quantity_unit:'個',received_quantity:19,received_cartons:null}]})
+  check(!posted.error && posted.data?.success,'post 19 units without carton evidence')
+  async function recorded(){
+    const {header,line}=await original()
+    check(header.id===receipt.shipmentId && header.status==='received' && header.received_by===actorId &&
+      line.id===receipt.lineId && line.item_id && line.received_quantity===19 && line.received_cartons===null &&
+      same(await booking.lookup(),{...receipt,status:'received',receivedQuantity:19}),'original W01, short by one unit')
+    const stock=await staff.from('inventory_items').select('id,item_name,unit,quantity_on_hand,cartons_verified,updated_at')
+      .eq('id',line.item_id).eq('deal_id',dealId).eq('client_id',company).single()
+    const movement=await staff.from('inventory_transactions').select(
+      'id,tx_type,deal_id,created_by,created_at,quantity_unit,quantity_delta,cartons_delta').eq('item_id',line.item_id).single()
+    const item=stock.data,entry=movement.data
+    check(!stock.error && item?.item_name===line.item_name && item.unit==='個' && item.quantity_on_hand===19 &&
+      item.cartons_verified===false && !movement.error && entry?.tx_type==='inbound' && entry.deal_id===dealId &&
+      entry.created_by===header.received_by && entry.created_at===header.received_at && entry.quantity_unit==='個' &&
+      entry.quantity_delta===19 && entry.cartons_delta===null,'one 19-unit posting, actual cartons unknown')
+    const quantity=await readPurchaseInboundAllocation(staff,dealId,orderId)
+    const qc=await readInboundQuality(staff,qualityKey)
+    check(same(quantity,{state:'read',orderId,unit:'個',ordered:100,directPlanned:60,inboundBooked:20,unallocated:20}) &&
+      qc.state==='read' && qc.current && qc.approved===100 && qc.reserved===80 && qc.available===20 &&
+      qc.evidence===input.partial.quality,'unchanged QC edition and 20 units still unallocated')
+    return {header,item,entry,quantity,qc}
+  }
+  const before=await recorded()
+  const next=await readCartonSelection(staff,dealId,orderId,readPackingCheck,readInboundQuality)
+  check(same(next,{state:'held'}) && same(await recorded(),before),'W02 held without changing W01 or inventory')
+  console.log('PASS HQ isolated short receipt / QC 100, direct 60, W01 planned 20, posted 19, cartons unknown, W02 held')
+}

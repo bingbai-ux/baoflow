@@ -7,6 +7,51 @@ const origin='http://127.0.0.1:3200'
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const title='コーヒースタンド 紙カップ'
 
+// Open the existing order from the assigned staff member's own queue.
+// Reuse the same route when checking a report during a split delivery.
+export async function visitStaffShipment(page:Page,first:StaffOrder,company:string,index:number,mode:'ship'|'note'|'review'){
+  const {deal_id:deal,id:orderId,number,item_name:item}=first
+  const ship=mode!=='note',target=first.plans[index],pid=target.id
+  if(page.url()!==origin+'/'||![deal,orderId,company,pid].every(id=>uuid.test(id)))throw Error('営業入口')
+  const account=page.locator('header.work-top summary[aria-label="アカウント"]')
+  await expect(account).toHaveAttribute('title','合成 staff')
+  const row=page.getByRole('table',{name:'案件一覧',exact:true}).locator('a#case-'+deal)
+  const entry='/deals/'+deal+'?step='+(ship?11:12)+'&from=%2F'
+  await expect(row).toHaveAccessibleName(title)
+  await expect(row).toHaveAttribute('href',entry)
+  if(!(await row.getAttribute('title'))?.startsWith(title+' ・ 合成カフェ '+company.slice(0,6)+' ・ '))throw Error()
+  const finish=measureTask(page,mode==='review'?'staff-check-d02':ship?'staff-ship-three':'staff-delivery-entry-'+(index+1))
+  await row.click()
+  await expect(page).toHaveURL(origin+entry)
+  const path='/deals/'+deal+'/shipping?order='+orderId
+  const work=page.getByRole('group',{name:ship?'発注ごとに検品・出荷を確認':'便ごとの検収・納品書',exact:true})
+  const card=work.getByRole('article').filter({has:page.locator('a[href="'+path+'"]')})
+  await expect(card.getByText(number+' · '+item,{exact:true})).toBeVisible()
+  await expect(card.getByText('100個 · 合成製造所 0',{exact:true})).toBeVisible()
+  const link=card.getByRole('link',{name:'出荷条件・便・検収を開く',exact:true})
+  await expect(link).toHaveAttribute('href',path)
+  await link.click()
+  await expect(page).toHaveURL(origin+path)
+  await expect(account).toHaveAttribute('title','合成 staff')
+  const selected=page.getByRole('navigation',{name:'発注を選択',exact:true}).locator('a[aria-current="page"]')
+  await expect(selected).toHaveAttribute('href',path)
+  await expect(selected).toHaveText(number+'・'+item)
+
+  const panel=page.getByRole('region',{name:'製造ロット・出荷・検収',exact:true})
+  const tab=panel.getByRole('button',{name:'配送・検収 3便',exact:true})
+  await expect(tab).toBeVisible()
+  if(await tab.getAttribute('aria-pressed')!=='true')await tab.click()
+  const choice=panel.getByRole('combobox',{name:'便を選択',exact:true})
+  await expect(choice.locator('option')).toHaveCount(3)
+  for(const p of first.plans)await expect(choice.locator('option[value="'+p.id+'"]')).toContainText(
+    p.shipping_ref+' ／ '+p.quantity+'個 ／')
+  const defaultPlan=await choice.inputValue()
+  if(defaultPlan!==pid)await choice.selectOption(pid)
+  await expect(choice).toHaveValue(pid)
+  await expect(panel.getByRole('heading',{name:target.shipping_ref+'・'+target.quantity+'個・'+target.cartons+'箱 ／ 船便',exact:true})).toBeVisible()
+  return {panel,finish,defaultPlan}
+}
+
 // Start each visit at the signed-in sales home. The caller retains the
 // original document issue, local mailbox, PDF and final receipt checks.
 export function directDelivery(page:Page,initial:StaffOrder,company:string,planned:readonly DeliveryPlan[],
@@ -38,43 +83,8 @@ export function directDelivery(page:Page,initial:StaffOrder,company:string,plann
       const target=first.plans[index]
       if(!ship&&!target.reports.some(r=>r.kind==='carrier_delivered'))throw Error()
 
-      stage='営業ホームから発注の配送・検収へ'
-      const account=page.locator('header.work-top summary[aria-label="アカウント"]')
-      await expect(account).toHaveAttribute('title','合成 staff')
-      const row=page.getByRole('table',{name:'案件一覧',exact:true}).locator('a#case-'+deal)
-      const entry='/deals/'+deal+'?step='+(ship?11:12)+'&from=%2F'
-      await expect(row).toHaveAccessibleName(title)
-      await expect(row).toHaveAttribute('href',entry)
-      if(!(await row.getAttribute('title'))?.startsWith(title+' ・ 合成カフェ '+company.slice(0,6)+' ・ '))throw Error()
-      const finish=measureTask(page,ship?'staff-ship-three':'staff-delivery-entry-'+(index+1))
-      await row.click()
-      await expect(page).toHaveURL(origin+entry)
-      const path='/deals/'+deal+'/shipping?order='+orderId
-      const work=page.getByRole('group',{name:ship?'発注ごとに検品・出荷を確認':'便ごとの検収・納品書',exact:true})
-      const card=work.getByRole('article').filter({has:page.locator('a[href="'+path+'"]')})
-      await expect(card.getByText(number+' · '+item,{exact:true})).toBeVisible()
-      await expect(card.getByText('100個 · 合成製造所 0',{exact:true})).toBeVisible()
-      const link=card.getByRole('link',{name:'出荷条件・便・検収を開く',exact:true})
-      await expect(link).toHaveAttribute('href',path)
-      await link.click()
-      await expect(page).toHaveURL(origin+path)
-      await expect(account).toHaveAttribute('title','合成 staff')
-      const selected=page.getByRole('navigation',{name:'発注を選択',exact:true}).locator('a[aria-current="page"]')
-      await expect(selected).toHaveAttribute('href',path)
-      await expect(selected).toHaveText(number+'・'+item)
-
-      stage='発注・便番号・数量・箱数の照合'
-      const panel=page.getByRole('region',{name:'製造ロット・出荷・検収',exact:true})
-      const tab=panel.getByRole('button',{name:'配送・検収 3便',exact:true})
-      await expect(tab).toBeVisible()
-      if(await tab.getAttribute('aria-pressed')!=='true')await tab.click()
-      const choice=panel.getByRole('combobox',{name:'便を選択',exact:true})
-      await expect(choice.locator('option')).toHaveCount(3)
-      for(const p of first.plans)await expect(choice.locator('option[value="'+p.id+'"]')).toContainText(
-        p.shipping_ref+' ／ '+p.quantity+'個 ／')
-      if(await choice.inputValue()!==pid)await choice.selectOption(pid)
-      await expect(choice).toHaveValue(pid)
-      await expect(panel.getByRole('heading',{name:target.shipping_ref+'・'+target.quantity+'個・'+target.cartons+'箱 ／ 船便',exact:true})).toBeVisible()
+      stage='営業ホームから対象発注の便番号・数量・箱数を照合'
+      const {panel,finish}=await visitStaffShipment(page,first,company,index,mode)
       if(ship){
         stage='全便の実出荷と案件への反映'
         const button=panel.getByRole('button',{name:'全便の出荷を案件に反映',exact:true})
