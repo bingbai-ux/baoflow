@@ -82,19 +82,41 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
     await click('旧版を開く')
     assert.equal(await button('見積を顧客に渡す').count(),0)
     assert.equal(await button('次の画面').isDisabled(),true)
+    assert.match(await job.innerText(),/100個 × 1箱/)
+    assert.match(await job.innerText(),/20個 × 5箱/)
     await click('最新の見積 Q-02 に戻る')
     await click('見積を顧客に渡す')
     await page.keyboard.press('ArrowRight')
     assert.equal(await page.getByRole('dialog').count(),1)
     await page.keyboard.press('Escape')
     assert.equal(await page.getByRole('dialog').count(),0)
-    await choose('case')
+    await choose('customerSpec')
+    await click('修正を依頼')
+    await click('戻る')
+    await inspect(point('customerSpec'))
+    await click('修正を依頼')
+    const change=button('修正をまとめて依頼')
+    assert.equal(await change.isDisabled(),true)
+    assert.equal(await button('次の画面').isDisabled(),true)
+    await page.getByLabel(/口径を90/).check()
+    await page.getByLabel(/ロゴの印刷位置/).check()
+    await change.click()
+    await page.getByRole('heading',{name:'修正依頼を受け取りました'}).waitFor()
+    assert.equal(await page.locator('.five-header .five-person').innerText(),'運営')
+    assert.equal(await page.locator('.five-problem li').count(),2)
+    await page.keyboard.press('ArrowRight')
+    assert.equal(await button('次の画面').isDisabled(),true)
+    assert.equal(await button('第一工場に見積を依頼する').count(),0)
+    await assertFit()
+    if(width===390)await snap('changes')
+    await click('別の例を最初から試す')
+    let actions=0
     const run=async (index:number)=>{
       const s=stepAt(index)
       await inspect(index)
       if(s.id==='quote'){
-        assert.match(await job.innerText(),/100個 × 1箱/)
-        assert.match(await job.innerText(),/20個 × 5箱/)
+        assert.doesNotMatch(await job.innerText(),/100個 × 1箱/)
+        assert.match(await job.innerText(),/20個入り × 5箱/)
       }
       if(s.id==='export'){
         await click('再開を試す')
@@ -112,14 +134,22 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
       }
       await click(s.action)
       const dialog=page.getByRole('dialog')
-      if(s.check||['spec','quote','request','hold','rfq','firstProof'].includes(s.id)){
+      actions++
+      if(index<=point('rfq')){
+        await page.getByRole('heading',{level:1,name:stepAt(index+1).title,exact:true}).waitFor()
+        assert.equal(await dialog.count(),0)
+        if(index===point('rfq'))assert.equal(actions,5)
+      }
+      if(s.check||['quote','request','hold'].includes(s.id)){
         await dialog.waitFor()
         const save=dialog.getByRole('button',{name:'見本で確定する'})
         if(s.check){
           assert.ok(await save.isDisabled())
           await dialog.getByLabel(s.check).check()
+          actions++
         }
         await save.click()
+        actions++
       }
       if(s.id==='release'){
         await page.getByRole('heading',{name:'出庫結果を確認する'}).waitFor()
@@ -135,11 +165,23 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
     if(width===1280||width===390){
       for(let i=0;i<terminal;i++)await run(i)
     }else{
-      for(const id of ['case','spec','customerSpec','rfq','quote','export','release']){
+      for(const id of ['case','spec','customerSpec','invite','rfq','quote','export','release']){
         if(id!=='case')await choose(id)
         await run(point(id))
       }
     }
+    await inspect(terminal)
+    if(width!==320)console.log('Five desks',width,'steps to factory 5, whole case primary + confirmations',actions)
+    await click('前の画面')
+    assert.equal(await button('出庫を記録する').count(),0)
+    await click('次の作業を見る')
+    await inspect(terminal)
+    await choose('customerSpec')
+    assert.equal(await button('この仕様で依頼する').count(),0)
+    assert.equal(await button('修正を依頼').count(),0)
+    assert.equal(await page.getByText('同じ内容をもう一度送る必要はありません。').count(),1)
+    await click('次の作業を見る')
+    await choose('holdProof')
     await inspect(terminal)
     assert.deepEqual(await page.locator('.five-numbers dd').allTextContents(),['30個','0個','30個'])
     await click('確認方法を見る')

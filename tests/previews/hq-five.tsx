@@ -45,15 +45,36 @@ function Packing({stale=false}){
   </div>
 }
 
+const requests=['口径を90 mmから92 mmに変更','ロゴの印刷位置を5 mm上に変更']
+
+// Only a reviewer can change scenes. A request for changes never advances
+// this edition, approves a different one, or unlocks the factory action.
+function Changes({deliver,cancel}:{deliver:(rows:string[])=>void;cancel:()=>void}){
+  const [selected,pick]=useState<string[]>([])
+  return <fieldset className="five-changes">
+    <legend>修正したい点を選んでください</legend>
+    {requests.map(name=><label key={name} className="five-attest">
+      <input type="checkbox" checked={selected.includes(name)} onChange={event=>{
+        const checked=event.target.checked
+        pick(before=>checked?[...before,name]:before.filter(row=>row!==name))
+      }}/>{name}
+    </label>)}
+    <p className="five-note">変更例を選ぶと運営にまとめて伝える流れを試せます。工場への依頼は保留になります。</p>
+    <div className="five-actions"><button type="button" className="five-secondary" onClick={cancel}>戻る</button>
+      <button type="button" className="work-primary" disabled={!selected.length} onClick={()=>deliver(selected)}>修正をまとめて依頼</button>
+    </div>
+  </fieldset>
+}
+
 function Detail({state,cup}:{state:Exercise;cup:Cup}){
   const {step,showPrice,operator,buyer,stock,showPo}=display(state)
   const {id}=step,customerOrOffice=operator||buyer
   const shipment=['export','pickup','depart'].includes(id)
   const warehouse=state.viewer==='日本ロジ'
-  const packing=['rfq','quote','agree'].includes(id)
+  const showPacking=['spec','customerSpec','invite','rfq'].includes(id)
   const activeStock=stock&&!state.unknown
   const quoteRef=state.stale?alternate:step.ref
-  const order=state.index<point('invite')?'温かい飲み物用・単色印刷':id==='invite'||state.stale?'100個入り × 1箱':'20個入り × 5箱'
+  const order=state.index<point('invite')?'温かい飲み物用・単色印刷':state.stale?'100個入り × 1箱':'20個入り × 5箱'
   const ownFullOrder=customerOrOffice||state.viewer==='工場'
   return <section className="five-source" aria-label="対象の明細">
     <div className="five-doc">
@@ -68,13 +89,14 @@ function Detail({state,cup}:{state:Exercise;cup:Cup}){
     </div>
     {id==='case'&&<section className="five-message">
       <div><Mail size={16} aria-hidden/>青葉珈琲からの相談</div>
-      <p>新しいお店で使う紙カップを100個お願いしたいです。ホット用で、正面にロゴを1色で入れられますか？</p>
+      <p>1月31日までに、ホット用の350 mLの紙カップを100個お願いします。正面にロゴを1色で入れられますか？</p>
     </section>}
-    {['spec','customerSpec','invite'].includes(id)&&<div className="five-evidence">
+    {showPacking&&<div className="five-evidence">
       <b>素材</b><span>紙・片面PE</span><b>サイズ</b><span>口径90 / 底径55 / 高さ110 mm</span>
-      <b>印刷</b><span>正面中央・単色</span><b>図面</b><span>紙カップ D1（参考図）</span>
+      <b>印刷</b><span>正面中央・単色</span><b>梱包</b><span>20個入り × 5箱</span>
+      <b>図面</b><span>紙カップ D1（参考図）</span>
     </div>}
-    {packing&&<Packing stale={state.stale}/>}
+    {state.stale&&<Packing stale/>}
     {showPrice&&!state.stale&&<div className="five-price">
       <div><span>商品計（税込）</span><strong>2,787 円</strong></div>
       <span>指定先までの送料込み</span>
@@ -108,7 +130,7 @@ function Detail({state,cup}:{state:Exercise;cup:Cup}){
     {id==='inbound'&&<Numbers data={[['入庫予定','40','個'],['入庫数','40','個'],['実箱数','2','箱']]}/>}
     {activeStock&&<><Numbers data={[['帳簿在庫',String(stock[0]),'個'],['確保済み',String(stock[1]),'個'],['追加依頼可',String(stock[2]),'個']]}/>
       {state.index===terminal&&<p className="five-note">出庫記録 1件　−10個　／　出庫後の実箱数は未確認</p>}</>}
-    {ownFullOrder&&!shipment&&!['spec','customerSpec','invite'].includes(id)&&<details className="five-spec"><summary>寸法と印刷仕様</summary>
+    {ownFullOrder&&!shipment&&!showPacking&&id!=='case'&&<details className="five-spec"><summary>寸法と印刷仕様</summary>
       <p>口径90 mm・底径55 mm・高さ110 mm。紙、片面PE、単色印刷。</p>
       <small>見本の寸法です。実際の製造には正式図面と用途の確認が必要です。</small>
     </details>}
@@ -245,13 +267,19 @@ export default function Five({cup}:{cup:Cup}){
   const [lost,interrupt]=useState(false)
   const [help,explain]=useState(false)
   const [handed,setHanded]=useState(false)
+  const [completed,record]=useState<string[]>([])
+  const [editing,edit]=useState(false)
+  const [returned,requestChanges]=useState<string[]>([])
   const title=useRef<HTMLHeadingElement>(null)
-  const {viewer,unknown,unselected,stale}=state
+  const returning=returned.length>0
+  const {unknown,unselected,stale}=state
+  const viewer=returning?'運営':state.viewer
   const index=linkStage(state)
   const {step,next,canStart}=display(state)
   const current=stepAt(index)
   const end=index===terminal
-  const issue=unknown||unselected||stale
+  const issue=unknown||unselected||stale||editing||returning
+  const already=completed.includes(current.id)&&!issue&&!end
   const close=()=>open(null)
   function update(s:Exercise,byAction=false){
     set(s)
@@ -259,34 +287,45 @@ export default function Five({cup}:{cup:Cup}){
     setHanded(byAction)
     interrupt(false)
     explain(false)
+    edit(false)
     requestAnimationFrame(()=>{
       title.current?.focus({preventScroll:true})
       window.scrollTo({top:0,behavior:'instant'})
     })
+  }
+  function restart(){
+    record([])
+    requestChanges([])
+    update(openScene('case'))
   }
   function jump(i:number){
     if(issue)return
     update(openScene(stepAt(i).id))
   }
   function submit(id:string,ok:boolean){
-    if(!canStart)throw Error('現在の担当と作業を確認してください')
+    if(!canStart||already||issue)throw Error('現在の担当と作業を確認してください')
     const result=move(state,id,ok,lost)
+    if(!result.unknown)record(rows=>[...rows,id])
     update({...result,viewer:result.unknown?viewer:stepAt(result.index).owner},!result.unknown)
   }
-  const heading=unknown?'出庫結果を確認する':unselected?'担当する便を選び直す':stale?'旧版を開いています':step.title
+  function completeLost(){
+    record(rows=>[...rows,'release'])
+    update(openScene('holdProof'),true)
+  }
+  const heading=returning?'修正依頼を受け取りました':editing?'修正点をまとめる':already?step.done:unknown?'出庫結果を確認する':unselected?'担当する便を選び直す':stale?'旧版を開いています':step.title
   const stage=stageNames[current.stage-1]
   return <div className="five-root">
-    <Guide state={{...state,index}} jump={jump} open={()=>open('menu')}/>
+    <Guide state={{...state,index,unselected:unselected||editing||returning}} jump={jump} open={()=>open('menu')}/>
     <div className="five-shell">
       <aside className="five-side">
         <div className="five-side-case"><span>案件 BA-0350</span><strong>紙カップ 350 mL</strong></div>
         <Route index={index} jump={jump} disabled={issue}/>
-        <button className="five-restart" disabled={issue} onClick={()=>jump(0)}><RotateCcw/>最初から見る</button>
+        <button className="five-restart" disabled={issue} onClick={restart}><RotateCcw/>最初から見る</button>
       </aside>
       <main>
         <header className="five-header">
           <div><Badge actor={viewer}/><ChevronRight size={14} aria-hidden/><span>{desks[viewer]}</span></div>
-          <button className="five-archive" onClick={()=>open('history')}><History/>確認の履歴</button>
+          <button className="five-archive" disabled={returning} onClick={()=>open('history')}><History/>確認の履歴</button>
         </header>
         <div className="five-body" key={current.id+(issue?'hold':'active')}>
           <div className="five-stage">
@@ -295,21 +334,29 @@ export default function Five({cup}:{cup:Cup}){
           </div>
           <div className="five-incoming" role="status">
             {issue?<AlertCircle/>:handed?<Check/>:<FileText/>}
-            {unknown?'出庫直後に通信が切れました':stale?'見積 Q-01 は更新されています':unselected?'再開した発注に便の指定がありません':incoming[current.id]}
+            {returning?'顧客からの修正依頼　／　仕様 S-03':already?'この操作は完了しています':unknown?'出庫直後に通信が切れました':stale?'見積 Q-01 は更新されています':unselected?'再開した発注に便の指定がありません':incoming[current.id]}
           </div>
           <h1 ref={title} tabIndex={-1}>{heading}</h1>
-          {unknown?<section className="five-problem">
+          {returning?<section className="five-problem">
+            <b>紙カップ 350 mL　／　修正 {returned.length}件</b>
+            <ul>{returned.map(row=><li key={row}>{row}</li>)}</ul>
+            <p>工場には依頼していません。運営で修正版を作り、変更点だけを顧客にまとめて確認します。</p>
+            <button className="work-primary" onClick={restart}>別の例を最初から試す</button>
+          </section>:editing?<Changes cancel={()=>update(state)} deliver={rows=>{
+            requestChanges(rows)
+            update(state)
+          }}/>:unknown?<section className="five-problem">
             <b>依頼 R-10　出庫結果は未確認</b>
             <p>もう一度出庫せず、この依頼の記録を確認してください。追加依頼できる数は出庫の前後とも30個です。</p>
-            <button className="work-primary" onClick={()=>update(openScene('holdProof'),true)}>同じ依頼の記録を照会する</button>
+            <button className="work-primary" onClick={completeLost}>同じ依頼の記録を照会する</button>
           </section>:unselected?<section className="five-problem">
             <p>どちらも20個入り1箱です。許可書と同じ便を開いてください。</p>
             <small>第1便 D-01　20個　記録済み</small>
             <button className="work-primary" onClick={()=>update({...state,unselected:false})}>第2便 D-02　20個を開く</button>
           </section>:<section className="five-work" aria-label={roleName(viewer)+'の作業'}>
-            <p className="five-note">{stale?'旧版では回答できません。変更後の箱数を確認してください。':step.note}</p>
+            <p className="five-note">{already?'同じ内容をもう一度送る必要はありません。':stale?'旧版では回答できません。変更後の箱数を確認してください。':step.note}</p>
             <Detail state={state} cup={cup}/>
-            {step.id==='release'&&<label className="five-attest"><input type="checkbox" checked={lost}
+            {step.id==='release'&&!already&&<label className="five-attest"><input type="checkbox" checked={lost}
               onChange={e=>interrupt(e.target.checked)}/>出庫直後の通信切れを試す</label>}
             {end&&<div role="status" className="five-stop">
               <b><AlertCircle size={17}/> 顧客の検収待ち</b>
@@ -317,14 +364,17 @@ export default function Five({cup}:{cup:Cup}){
               {help&&<p>依頼 R-10、出庫10個の記録、納品先と便の番号を確認します。直送した60個の受領記録は使えません。</p>}
             </div>}
             <div className="five-actions">
-              {['quote','agree'].includes(step.id)&&!stale&&<button type="button" className="five-secondary"
+              {step.id==='customerSpec'&&!already&&<button type="button" className="five-secondary"
+                onClick={()=>{edit(true);title.current?.focus()}}>修正を依頼</button>}
+              {['quote','agree'].includes(step.id)&&!stale&&!already&&<button type="button" className="five-secondary"
                 onClick={()=>update({...state,stale:true})}>旧版を開く</button>}
-              {step.id==='export'&&<button className="five-secondary" onClick={()=>update({...state,unselected:true})}>再開を試す</button>}
+              {step.id==='export'&&!already&&<button className="five-secondary" onClick={()=>update({...state,unselected:true})}>再開を試す</button>}
               {end&&<button className="five-secondary" onClick={()=>explain(!help)}>{help?'閉じる':step.action}</button>}
               {stale?<button className="work-primary" onClick={()=>update({...state,stale:false})}>最新の見積 Q-02 に戻る</button>
-                :end?<button className="work-primary" onClick={()=>jump(0)}>相談の受付に戻る</button>
+                :end?<button className="work-primary" onClick={restart}>相談の受付に戻る</button>
+                :already?<button className="work-primary" onClick={()=>jump(index+1)}>次の作業を見る<ArrowRight aria-hidden/></button>
                 :<button type="button" className="work-primary" disabled={!canStart}
-                  onClick={()=>step.check||['quote','request','hold','rfq','firstProof'].includes(step.id)||step.id==='spec'
+                  onClick={()=>step.check||['quote','request','hold'].includes(step.id)
                     ?open('confirm'):submit(step.id,false)}>{step.action}<ArrowRight aria-hidden/></button>}
             </div>
           </section>}

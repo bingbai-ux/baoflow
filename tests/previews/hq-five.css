@@ -114,6 +114,11 @@ body .five-root button.work-primary {white-space:normal;font-size:14px;min-heigh
 .five-review p{border-top:var(--rule);padding-top:8px;margin-top:5px;font-size:14px}
 .five-attest{display:flex;align-items:center;gap:10px;min-height:44px;margin:9px 0;cursor:pointer;font-weight:500}
 .five-attest input{margin:0;width:18px;height:18px;flex:none;accent-color:var(--active)}
+.five-changes{min-width:0;margin:22px 0;border:var(--rule);border-radius:10px;padding:14px 18px}
+.five-changes legend{font-weight:600;padding:0 8px}
+.five-changes .five-attest{margin:0 0 4px}
+.five-changes .five-note{margin:10px 0 0;font-size:13px}
+.five-problem ul{list-style:disc;padding-left:18px}
 .five-stop,.five-problem{display:grid;gap:7px;background:var(--alert);padding:18px;border-radius:9px}
 .five-stop b,.five-problem b{color:var(--amber)}
 .five-problem{margin-top:20px;gap:16px}
