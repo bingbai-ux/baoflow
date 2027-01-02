@@ -437,16 +437,20 @@ ${cupStudio?`
     if(!issuedMaterial)throw Error('missing V2 material issuer')
     const {withQualityScreen}=await loadPrint(resolve(testInfo.file,'../../hq-screen-records.mjs'),testInfo.file)
     const scope={actorId:printer.purchase.actorId,dealId,orderId}
-    await withQualityScreen({scope,spec:printer.purchase,material:await issuedMaterial(),stage:'print-only'},async()=>{
-      await view(detail+'/production?order='+orderId)
-      const proof=page.locator('details').filter({has:page.getByText('紙カップの梱包・校正を確認',{exact:true})})
-      await proof.locator('summary').click()
-      await expect(proof).toContainText('1箱 20個　規格・工場回答・発注が一致')
-      await expect(proof).toContainText('営業担当　校正の最新版を確認してください。')
-      await expect(proof).not.toContainText('製造を開始しています')
-      await proof.screenshot({path:resolve(testInfo.file,'../../../purchase-before.png')})
-      console.log('PASS HQ print before production / logged-in reviewer held the missing print terms after both V2 reviews. Order, packing and proof intact.')
-    })
+    const priorRoot=process.cwd()
+    try{
+      process.chdir(resolve(testInfo.file,'../../..'))
+      await withQualityScreen({scope,spec:printer.purchase,material:await issuedMaterial(),stage:'print-only'},async()=>{
+        await view(detail+'/production?order='+orderId)
+        const proof=page.locator('details').filter({has:page.getByText('紙カップの梱包・校正を確認',{exact:true})})
+        await proof.locator('summary').click()
+        await expect(proof).toContainText('1箱 20個　規格・工場回答・発注が一致')
+        await expect(proof).toContainText('営業担当　校正の最新版を確認してください。')
+        await expect(proof).not.toContainText('製造を開始しています')
+        await proof.screenshot({path:resolve(testInfo.file,'../../../purchase-before.png')})
+        console.log('PASS HQ print before production / logged-in reviewer held the missing print terms after both V2 reviews. Order, packing and proof intact.')
+      })
+    }finally{process.chdir(priorRoot)}
     await checkProduction('before start after print review',{state:'approved'})
   }`)
   }
