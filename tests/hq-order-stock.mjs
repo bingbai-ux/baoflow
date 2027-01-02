@@ -4,7 +4,7 @@
 import {randomUUID} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
 import {readPackingCheck} from '../src/lib/product/packing-check.ts'
-import {readCaseShipment,readPurchaseAllocation} from '../src/lib/product/shipment.ts'
+import {readCaseShipment,readPurchaseAllocation,readInboundQuality} from '../src/lib/product/shipment.ts'
 import {bindPortalReorder} from '../src/lib/commerce/portal-reorder.ts'
 import {readCustomerInspection,readPartialDelivery,readDeliveredSource} from '../src/lib/commerce/delivered-source.ts'
 import {assignedAgreement} from '../src/lib/finance/factory-receipts.ts'
@@ -103,12 +103,12 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
     p_shipment_no:'TEST-'+uuid()})
   let previous
   async function prepare(itemId){
-    const view=await readPurchaseInboundAllocation(staff,dealId,orderId,'prepare')
+    const view=await readPurchaseInboundAllocation(staff,dealId,orderId,readInboundQuality)
     const booked=itemId?20:0
     check(/^[0-9a-f]{64}$/.test(view.reviewKey) && same(view,{reviewKey:view.reviewKey,state:'read',orderId,unit:'個',ordered:100,directPlanned:60,inboundBooked:booked,
-      unallocated:40-booked,preparation:onFile(itemId)}) && view.unallocated>=20,
+      unallocated:40-booked,quality:{approved:100,current:true,available:40-booked},preparation:onFile(itemId)}) && view.unallocated>=20,
       'assigned sales must see the same frozen line and remaining units after '+booked)
-    if(previous)held(await preparePurchaseInboundInput(staff,dealId,orderId,previous,20,readPackingCheck))
+    if(previous)held(await preparePurchaseInboundInput(staff,dealId,orderId,previous,20,readPackingCheck,readInboundQuality))
     let matched=false
     const proposed=await preparePurchaseInboundInput(staff,dealId,orderId,view,20,async(db,selection)=>{
       check(same(selection,{dealId,companyId:company,orderId,agreementId,quoteId,specRevision:order.spec_revision}),
@@ -119,12 +119,12 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
         'the cup request, factory reply and signed purchase must agree on 20 per carton')
       matched=true
       return packing
-    })
+    },readInboundQuality)
     check(matched,'cannot prepare inbound units without their original approved packing details')
     check(same(proposed,{state:'prepared',input:selection(onFile(itemId),20)}),
       'only the rechecked line and selected units, without guessed cartons or dates')
     previous=view
-    console.log('PASS HQ prepared consignment / 20 of',view.unallocated,itemId?'same received item':'original line')
+    console.log('PASS HQ prepared consignment / 20 of',view.unallocated,'QC available',view.quality.available,itemId?'same received item':'original line')
     return proposed.input
   }
   async function assignment(booked){
@@ -183,7 +183,7 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
     await assignment(0)
     for(const db of [client,colleague,foreign])held(await readPurchaseInboundAllocation(db,dealId,orderId))
     held(await readPurchaseInboundAllocation(staff,dealId,uuid()))
-    for(const db of [client,colleague,foreign])held(await readPurchaseInboundAllocation(db,dealId,orderId,'prepare'))
+    for(const db of [client,colleague,foreign])held(await readPurchaseInboundAllocation(db,dealId,orderId,readInboundQuality))
   }
   // Compare the named bookings with the three direct cartons on this case.
   // Only a matching booking line supplies its expected number of cartons.
@@ -217,9 +217,10 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
       plan.received===observed.receivedQuantity && plan.shippedOn===null && plan.etaOn===null,
       'the first PO booking has no recorded transport dates')
     await assignment(20)
-    const next=await readPurchaseInboundAllocation(staff,dealId,orderId,'prepare')
+    const next=await readPurchaseInboundAllocation(staff,dealId,orderId,readInboundQuality)
     if(itemId){
-      check(next.state==='read' && next.unallocated===20 && same(next.preparation,onFile(itemId)),
+      check(next.state==='read' && next.unallocated===20 && next.quality?.available===20 &&
+        same(next.preparation,onFile(itemId)),
         'only the first posted receipt identifies the item for the remaining carton')
     }else held(next)
     check(same(observed,await readPurchaseInboundReceipt(staff,dealId,orderId,key)),
@@ -268,10 +269,10 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
       const ahead=Date.parse(booking.updated_at)-Date.now()
       await afterRecord(booking.updated_at)
       await assignment(itemId?40:20)
-      const next=await readPurchaseInboundAllocation(staff,dealId,orderId,'prepare')
-      held(await preparePurchaseInboundInput(staff,dealId,orderId,previous,20,readPackingCheck))
+      const next=await readPurchaseInboundAllocation(staff,dealId,orderId,readInboundQuality)
+      held(await preparePurchaseInboundInput(staff,dealId,orderId,previous,20,readPackingCheck,readInboundQuality))
       if(!itemId)held(next)
-      else check(next.state==='read' && next.unallocated===0 && next.preparation===null,
+      else check(next.state==='read' && next.unallocated===0 && next.quality?.available===0 && next.preparation===null,
         'no further booking after the second plan')
       check(!arrivals.has(shipmentId),'new consignment ID')
       arrivals.set(shipmentId,null)
