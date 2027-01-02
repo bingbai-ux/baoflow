@@ -21,6 +21,7 @@ type Receipt={id:string;report_id:string;packet_id:string;amount_jpy:number;rece
 export function paymentFlow(page:Page,role:(name:string)=>Promise<void>,dealId:string,packetId:string,
   read:()=>Promise<Invoice>,receipt:(reportId:string)=>Promise<Receipt|null>,staff:SupabaseClient){
   const list='/portal/documents',detail=list+'/'+packetId,settlement='/deals/'+dealId+'/settlement'
+  const title='コーヒースタンド 紙カップ'
   let stage='',agreement='',prior='',pending:Report|undefined
   let upfront:{context:Invoice;row:Receipt}|undefined
   function local(){
@@ -28,6 +29,7 @@ export function paymentFlow(page:Page,role:(name:string)=>Promise<void>,dealId:s
     if(checkedTarget(env).url!=='http://127.0.0.1:56081'||env.BAO_TEST_STACK!=='isolated'||
       env.BAO_TEST_BUILT!=='1'||env.BAO_TEST_REVIEW!=='fixture'||env.NEXT_PUBLIC_APP_URL!==origin||
       !/^bao-check-[a-f0-9]{12}$/.test(env.BAO_TEST_PROJECT||'')||!env.NODE_OPTIONS?.includes('local-mailpit-fetch.cjs')||
+      (staff as unknown as {supabaseUrl:string}).supabaseUrl.replace(/\/$/,'')!=='http://127.0.0.1:56081'||
       new URL(page.url()).origin!==origin||![dealId,packetId].every(id=>uuid.test(id)))throw Error()
   }
   async function invoice(net:number){
@@ -49,17 +51,27 @@ export function paymentFlow(page:Page,role:(name:string)=>Promise<void>,dealId:s
       local()
       const balance=amount===1393,net=balance?1394:0
       if(pending||balance!==!!prior||!balance&&amount!==1394)throw Error()
-      if(balance){
-        await role('client')
-        await page.goto(origin+list)
-      }
-      await expect(page).toHaveURL(origin+list)
+      if(balance)await role('client')
+      await expect(page).toHaveURL(origin+(balance?'/portal':list))
       const before=await invoice(net)
       if(before.reports.length!==Number(balance))throw Error()
       const finish=measureTask(page,balance?'client-report-balance':'client-report-upfront')
+      // Only the fully delivered fixture returns to the customer home.
+      // The first payment already starts on the approved document list.
+      if(balance){
+        stage='顧客ホームから納品済みの請求へ'
+        const documents=page.getByRole('navigation',{name:'作業メニュー',exact:true})
+          .getByRole('link',{name:/^見積・請求(?: \(\d+\))?$/})
+        await expect(documents).toHaveAttribute('href',list)
+        await documents.click()
+        await expect(page).toHaveURL(origin+list)
+      }
       const card=page.locator('article').filter({has:page.locator(`a[href="${detail}"]`)})
+      await expect(card.getByRole('heading',{name:title,exact:true})).toBeVisible()
       await expect(card).toContainText('請求書 · '+before.snapshot.number)
-      await card.getByRole('link',{name:/請求と申告履歴を確認/}).click()
+      const claim=card.getByRole('link',{name:/請求と申告履歴を確認/})
+      await expect(claim).toHaveAttribute('href',detail)
+      await claim.click()
       await expect(page).toHaveURL(origin+detail)
       await expect(page.getByText(`差引着金確認済み ${yen(net)} / ご請求 ¥2,787 · 未収 ${yen(2787-net)}`,{exact:true})).toBeVisible()
       stage='顧客の申告'
@@ -95,13 +107,29 @@ export function paymentFlow(page:Page,role:(name:string)=>Promise<void>,dealId:s
       const amount=Number(amount_jpy),balance=amount===1393,net=balance?1394:0
       if(balance)await role('staff')
       await expect(page).toHaveURL(origin+'/')
-      await page.goto(origin+settlement)
-      await expect(page).toHaveURL(origin+settlement)
       const before=await invoice(net)
+      const {data:{user},error}=await staff.auth.getUser()
+      if(error||!user?.email?.endsWith('@example.test'))throw Error()
+      const assigned=await staff.from('deals').select('deal_name,simple_status').eq('id',dealId).eq('sales_user_id',user.id).single()
+      if(assigned.error||assigned.data?.deal_name!==title||assigned.data.simple_status!==(balance?'delivered':'quote_confirmed'))throw Error()
+      stage='営業ホームから同じ案件の着金確認へ'
+      const cases=page.getByRole('table',{name:'案件一覧',exact:true})
+      const link=cases.locator('a#case-'+dealId)
+      const entry='/deals/'+dealId+'?step='+(balance?'13':'7')+'&from=%2F'
+      await expect(link).toHaveAccessibleName(title)
+      await expect(link).toHaveAttribute('href',entry)
+      const finish=measureTask(page,balance?'staff-confirm-balance':'staff-confirm-upfront')
+      await link.click()
+      await expect(page).toHaveURL(origin+entry)
+      const next=page.getByRole('region',{name:'次の対応',exact:true})
+        .getByRole('link',{name:balance?'納品後の残額を確認する':'必要前払額の実着金を確認する',exact:true})
+      await expect(next).toHaveAttribute('href',settlement)
+      await next.click()
+      await expect(page).toHaveURL(origin+settlement)
+      stage='申告番号と未収額の照合'
       await expect(page.getByRole('heading',{name:'入金申告 1件・BAO確認待ち',exact:true})).toBeVisible()
       const article=page.locator('article').filter({hasText:before.snapshot.number+' · 有効 · ¥2,787'})
       await expect(article).toContainText(`差引着金 ${yen(net)} / 未収 ${yen(2787-net)}`)
-      const finish=measureTask(page,balance?'staff-confirm-balance':'staff-confirm-upfront')
       const select=page.getByRole('combobox',{name:'確認する申告',exact:true})
       await expect(select.locator(`option[value="${reportId}"]`)).toHaveText(`${day} · ${yen(amount)} · ${reference}`)
       await select.selectOption(reportId)
@@ -119,7 +147,7 @@ export function paymentFlow(page:Page,role:(name:string)=>Promise<void>,dealId:s
       await expect(article).toContainText(`差引着金 ${yen(net+amount)} / 未収 ${yen(2787-net-amount)}`)
       const after=await invoice(net+amount),row=await receipt(reportId)
       if(!row||!uuid.test(row.id)||row.packet_id!==packetId||row.report_id!==reportId||
-        row.amount_jpy!==amount||row.received_on!==day||after.reports.length!==before.reports.length||
+        row.confirmed_by!==user.id||row.amount_jpy!==amount||row.received_on!==day||after.reports.length!==before.reports.length||
         !after.reports.some(r=>r.id===reportId&&r.status==='confirmed'&&r.reference===reference&&
           r.amount_jpy===amount_jpy&&r.paid_on===day))throw Error()
       if(!balance){
@@ -138,8 +166,7 @@ export function paymentFlow(page:Page,role:(name:string)=>Promise<void>,dealId:s
     try{
       stage='前払着金確認直後の担当と請求版'
       local()
-      if(!upfront||pending||!prior||!upfront.context.snapshot.revision||
-        (staff as unknown as {supabaseUrl:string}).supabaseUrl.replace(/\/$/,'')!=='http://127.0.0.1:56081')throw Error()
+      if(!upfront||pending||!prior||!upfront.context.snapshot.revision)throw Error()
       await expect(page).toHaveURL(origin+settlement)
       const {context,row}=upfront
       const {data:{user},error}=await staff.auth.getUser()

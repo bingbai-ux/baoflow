@@ -32,7 +32,7 @@ function issueForms(input){
 import {requestFiveSpec} from '../hq-five-spec'
 import {saveFirstPrice} from '../hq-five-price'
 import {issueSalesOffer} from '../hq-five-offer'
-import {issueAgreement} from '../hq-five-agreement'
+import {issueAgreement,resumeAgreement} from '../hq-five-agreement'
 `+source
 }
 
@@ -138,7 +138,8 @@ function connectReplyPages(input){
   source=replace(source,"  await guest.close()",
     `  await guest.close()
   const fromAgreement=await receipts.afterReply('invoice')
-  await expect(fromAgreement.next.getByRole('region',{name:'入稿と前払い',exact:true})).toBeVisible()
+  expect(contract.snapshot.settlement).toBe('portal')
+  await resumeAgreement(fromAgreement.next,dealId,contract.snapshot.invoice_number)
   fromAgreement.check()
   await fromAgreement.next.close()
   console.log('PASS HQ original inbox / 3 issued, 3 customer answers, 3 staff returns through captured links')`)

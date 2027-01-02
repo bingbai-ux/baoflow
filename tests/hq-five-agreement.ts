@@ -11,6 +11,35 @@ const freight='指定納品先までの送料を含む'
 const schedule='校正承認後に製造、納期を双方で合意'
 type Contract={p_deal_id:string;p_issue_date:string;p_due_date:string;p_issuer_id:string}
 
+/** Portal orders still require the customer's signed-in approval. The older
+ * staff notification alone cannot unlock intake, an order or payment. */
+export async function resumeAgreement(page:Page,dealId:string,number:string){
+  let stage='契約通知の案件'
+  try{
+    if(!uuid.test(dealId)||!number||page.url()!==origin+'/deals/'+dealId+'?step=9'||
+      checkedTarget(process.env).url!=='http://127.0.0.1:56081')throw Error()
+    const work=page.getByRole('group',{name:'工場発注と校正の承認',exact:true})
+    const next=page.getByRole('region',{name:'次の対応',exact:true})
+    stage='本人承認待ちと発注の保留'
+    await expect(work).toContainText('顧客の新価格承認待ち')
+    await expect(work.getByRole('button',{name:'この内容で工場に発注する',exact:true})).toHaveCount(0)
+    const link=next.getByRole('link',{name:'顧客の現行見積承認を確認する',exact:true})
+    const path='/deals/'+dealId+'/settlement'
+    await expect(link).toHaveAttribute('href',path)
+    await expect(work.getByRole('link',{name:/支払条件・実着金を確認/})).toHaveAttribute('href',path)
+    stage='営業の精算画面'
+    const finish=measureTask(page,'staff-resume-settlement')
+    await link.click({timeout:8000})
+    await expect(page).toHaveURL(origin+path)
+    await expect(page.getByRole('heading',{name:'顧客承認・請求・実着金確認',exact:true})).toBeVisible()
+    stage='契約に対応する同一の提示版と未申告'
+    const packet=page.locator('article').filter({hasText:number+'-Q · 有効 · ¥2,787'})
+    await expect(packet).toContainText('半金前払い · 発注前 ¥1,394 · 発送前累計 ¥1,394')
+    await expect(page.getByRole('heading',{name:'入金申告 0件・BAO確認待ち',exact:true})).toBeVisible()
+    await finish()
+  }catch{throw Error('合成契約からの再開を確認できません。'+stage)}
+}
+
 // The runner preloads this same local capture adapter in the app and the test.
 // An inactive adapter or an unrecognised recipient must stop before issue.
 function local(page:Page,address:string){

@@ -167,6 +167,31 @@ export function readAtClose(asOf){
 const helpers=[]
 if(five){
   example=cupForms(example,true)
+  // The signed-in home already lists the same pending quote. Open it once
+  // for the decision. The direct trial retains the separate keyboard tour.
+  example=change(example,"  await view('/portal')\n  const caseMenu=",`  const {fivePortal}=await import('../hq-five-portal')
+  const portal=await fivePortal(page,signed.id)
+  const caseMenu=`)
+  const tour=example.slice(example.indexOf("  await answerQuote.press('Enter')"),example.indexOf("  const progress=page.getByRole('list',{name:'案件の進捗'})"))
+  if(!tour.includes("  await view('/portal?tab=deals')"))throw Error('Check the original quote tour')
+  example=change(example,tour,'')
+  const tabs=example.slice(example.indexOf("  await caseMenu.getByRole('button',{name:'在庫 ・ 出荷'}).press('Enter')"),
+    example.indexOf('  const poArgs='))
+  if(!tabs.includes("  await expect(answerQuote).toBeInViewport()"))throw Error('Check the original home tabs')
+  example=change(example,tabs,'')
+  example=change(example,"  await view('/portal/documents')",'  await portal.billing()')
+
+  // First assessment, without staging the other test case's five historical
+  // category, suspension and appeal events. Negative access checks stay in place.
+  const assess=example.slice(example.indexOf("  const key=uuid()\n  const wrong="),
+    example.indexOf("  await expect(page.getByText(/紙カップの設備・品質を承認済み/))"))
+  if(!assess.includes("  await image('factory-review')")||!assess.includes('第5版'))throw Error('Check the original assessment version')
+  example=change(example,assess,`  const {recordFiveReview}=await import('../hq-five-review')
+  await recordFiveReview(page,staff,dealId,supplier,quote.id,image)
+  await blocked(audit(staff,0,evaluation),/更新されました/)
+`)
+  example=change(example,"  await ok(audit(staff,5,{...site,reviewed_on:date()}))",'')
+  example=change(example,"=>r.revision===5).orders).toBe(1)","=>r.revision===1).orders).toBe(1)")
   example=change(example,"  const issued=await ok(staff.rpc('save_issuer_company',{p_payload:issuer}))",'')
   example=change(example,'  await openFiveIntake(page,staff)',`  const {prepareIssuer}=await import('../hq-five-issuer')
   const issued=await prepareIssuer(page,staff,issuer)
