@@ -27,6 +27,9 @@ export type CheckoutCase=DraftContext & Readonly<{
 export interface CustomerCheckoutReader {
   current(owner:ClientScope,dealId:string,visibleDeal?:CheckoutCase['deal']):Promise<CheckoutCase|null>
   now():number
+  // Private lifetime of the displayed approval. A portal estimate has no
+  // purchase confirmation to pin.
+  comparisonReview?():Readonly<{invalidated:AbortSignal;untilMs:number}>|undefined
 }
 export type CheckoutTransaction=Omit<DraftTransaction,'current'|'save'> & {
   current():Promise<CheckoutCase|null>
@@ -248,6 +251,7 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
   const checkout={
     // The owner must not issue a request number while a recheck is in flight.
     preparedFor,
+    retireComparison(){closeComparison?.()},
     async compare(input:PurchaseComparison){
       if(!stamp||busy||lookupOnly)return blocked
       busy=true
@@ -403,15 +407,17 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
           const result=await guardComparison(()=>checkout.compare({...input,item}))
           if(request!==turn||result.state!=='comparison')return held
           if(grant){
-            const remaining=grant.remaining()
-            if(remaining<=0||grant.invalidated.aborted)return held
+            const review=reader?.comparisonReview?.()
+            const signal=review?AbortSignal.any([grant.invalidated,review.invalidated]):grant.invalidated
+            const remaining=Math.min(grant.remaining(),review?review.untilMs-time(reader!.now()):Infinity)
+            if(remaining<=0||signal.aborted)return held
             const invalidate=()=>{if(turn===request)clear()}
             const expiry=setTimeout(invalidate,Math.min(remaining,2_147_483_647))
             expiry.unref?.()
-            grant.invalidated.addEventListener('abort',invalidate,{once:true})
+            signal.addEventListener('abort',invalidate,{once:true})
             release=()=>{
               clearTimeout(expiry)
-              grant.invalidated.removeEventListener('abort',invalidate)
+              signal.removeEventListener('abort',invalidate)
             }
           }
           show(result)

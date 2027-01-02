@@ -89,7 +89,9 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
   const custody=host?.custody,recovery=host?.recovery
   let attempted:InitialReceiptTicket|undefined
   let bound:CheckoutCase['scope']|undefined,basis:Custody['basis']|undefined
-  let displayed:{version:string;fingerprint:string;basis:Custody['basis'];active:()=>void}|undefined
+  type Publication=Readonly<{invalidated:AbortSignal;untilMs:number}>
+  let publication:Publication|undefined
+  let displayed:{version:string;fingerprint:string;basis:Custody['basis'];active:()=>void;publication?:Publication}|undefined
   // A request number alone does not identify the displayed terms. Retain
   // the original issuer and both proofs even if the write reply is lost.
   function remember(ticket:InitialReceiptTicket){
@@ -225,7 +227,7 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
         return value
       },()=>{check(done&&!validated);active();validated=true})
       check(validated)
-      return {result,active}
+      return {result,active,publication:demand?.originals?{invalidated:AbortSignal.any(signals),untilMs:until}:undefined}
   }
   const issuer:CheckoutIssuer|null=custody?{
     source:'record',issueWithDraft:true,
@@ -239,8 +241,13 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
   }:null
   const checkout=bindCustomerCheckout(()=>db,dealId,host?{
     now,
+    comparisonReview(){
+      const prior=displayed?.publication
+      return prior&&publication?{invalidated:AbortSignal.any([prior.invalidated,publication.invalidated]),
+        untilMs:Math.min(prior.untilMs,publication.untilMs)}:publication
+    },
     async current(owner,id,deal){
-      const {result,active}=await within(owner,id,deal,async(ctx,slot)=>{
+      const {result,active,publication:latest}=await within(owner,id,deal,async(ctx,slot)=>{
         check(!attempted&&!slot?.existing)
         basis=slot?.basis
         return ctx
@@ -248,6 +255,7 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
       // Later estimates must not replace the revocation signals attached to
       // the displayed purchase, even when a publisher reissues the same terms.
       const retained=displayed?.active
+      publication=latest
       live=retained?()=>{retained();active()}:active
       return result
     },
@@ -255,6 +263,7 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
   // A lost reply pins this session's attempt. A new session requires
   // the owner's retained ticket. Never use the current purchase to find it.
   async function receipt(){
+    checkout.retireComparison()
     try{
       check(host&&recovery&&host.recovery===recovery)
       const {owner}=await checkoutBuyer(db,dealId)
@@ -329,11 +338,12 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
           remember({...displayed.basis,requestId,proof:fingerprint})
           const result=await checkout.accept(requestId,fingerprint)
           return result.state==='review'?{state:'review',requestId:result.requestId} as const:result
-        }catch{return lookup}
+        }catch{checkout.retireComparison();return lookup}
       },
       async cancel(requestId:string){
         if(!requestNumber(requestId))return held
         pending=true
+        checkout.retireComparison()
         return cancel(requestId)
       },
     }:{}),
@@ -352,16 +362,21 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
         const result=await checkout.compare(...args)
         previous()
         live()
+        if(result.state==='blocked')checkout.retireComparison()
         return result
-      }catch{return quote}
+      }catch{checkout.retireComparison();return quote}
     },
     ...(statement?{statement:(...args:Parameters<typeof statement>)=>
       withUsage(()=>statement(...args),args[1]?.kind!=='read')}:{}),
-    ...(!statement&&readStatement?{readStatement:(...args:Parameters<typeof readStatement>)=>
-      withUsage(()=>readStatement(...args))}:{}),
+    ...(!statement&&readStatement?{async readStatement(...args:Parameters<typeof readStatement>){
+      const result=await withUsage(()=>readStatement(...args))
+      if(result.state!=='read')checkout.retireComparison()
+      return result
+    }}:{}),
     async prepare(...args:Parameters<typeof checkout.prepare>){
       if(!inspected||!live)return quote
       const inspectedVersion=live
+      const previous=displayed?.version
       inspected=false
       displayed=undefined
       try{
@@ -372,13 +387,14 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
           check(basis)
           const original=basis
           const version=await reviewFingerprint({stamp:stableStamp([original.approval,result.fingerprint])})
-          displayed={version,fingerprint:result.fingerprint,basis:original,active:live}
+          displayed={version,fingerprint:result.fingerprint,basis:original,active:live,publication}
         }
         inspectedVersion()
         live()
         inspected=true
         return displayed?{...result,fingerprint:displayed.version}:result
-      }catch{return quote}
+      }catch{displayed=undefined;return quote}
+      finally{if(!inspected||previous&&previous!==displayed?.version)checkout.retireComparison()}
     },
   }
 }

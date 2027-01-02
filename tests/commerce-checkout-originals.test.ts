@@ -319,6 +319,58 @@ test('本人が選んだ保存版だけで保管を比較し、旧版・撤回�
     assert.deepEqual(confirmation.saved.rows.map(r=>r.draft.lines[0].quantity),[100])
     assert.deepEqual([confirmation.saved.saves,confirmation.saved.cancels],[1,0])
   })
+  await t.test('購入確認の表示版・発行元・本人に限り推奨を維持し、照会保留でも選択や受付を変えない',async t=>{
+    t.mock.timers.enable({apis:['Date','setTimeout'],now:state.now})
+    const originals:UsageOriginals={nowMs:()=>state.now,
+      permission:async()=>({record:permission,invalidated:active.signal}),
+      declaration:async()=>({record:row,invalidated:active.signal})}
+    const savedChoice={planId:input.planId,payment:input.payment,months:input.months,usage:choice.usage}
+    async function start(){
+      const ctx=custody(reviewedProof(initial(storageExample())))
+      const price=new AbortController()
+      ctx.pages.pricing.invalidated=price.signal
+      ctx.pages.pricing.validUntil=new Date(state.now+500).toISOString()
+      const owner=bindOwnerCheckout(ctx.db,dealId,createCheckoutPublications(ctx.sources),{originals})
+      assert.equal((await owner.inspect()).state,'approved')
+      const selected=await owner.prepare(picks,'transfer')
+      assert.ok(selected.state==='prepared'&&selected.canAccept)
+      const shown:(typeof manual|null)[]=[]
+      const display=owner.openComparison!(0,value=>shown.push(value))
+      assert.deepEqual(await display.readStatement(),prior)
+      assert.equal((await display.compare(savedChoice)).state,'shown')
+      assert.deepEqual(shown.at(-1),manual)
+      return {ctx,price,owner,selected,shown,display}
+    }
+    const a=await start(),b=await start()
+    assert.equal((await a.owner.receipt!()).state,'lookup')
+    assert.equal(a.shown.at(-1),null)
+    assert.equal((await a.display.compare(savedChoice)).state,'held')
+    assert.deepEqual(b.shown.at(-1),manual)
+    a.ctx.saved.loseReply=true
+    assert.equal((await a.owner.accept!(a.selected.fingerprint)).state,'lookup')
+    const ticket=await a.owner.receipt!()
+    assert.equal(ticket.state,'review')
+    assert.deepEqual(await a.ctx.open().receipt!(),ticket)
+    assert.deepEqual(a.ctx.saved.rows.map(r=>r.draft.lines[0].quantity),[100])
+    assert.deepEqual([a.ctx.saved.saves,a.ctx.saved.cancels],[1,0])
+    b.price.abort()
+    assert.equal(b.shown.at(-1),null)
+    assert.equal((await b.owner.accept!(b.selected.fingerprint)).state,'lookup')
+    assert.equal(b.ctx.saved.saves,0)
+    const c=await start()
+    c.ctx.state.login=clientId
+    assert.equal((await c.owner.readStatement!(0)).state,'held')
+    assert.equal(c.shown.at(-1),null)
+    const d=await start()
+    const replacement=await d.owner.prepare(picks,'card')
+    assert.ok(replacement.state==='prepared'&&replacement.fingerprint!==d.selected.fingerprint)
+    assert.equal(d.shown.at(-1),null)
+    assert.equal((await d.owner.accept!(d.selected.fingerprint)).state,'held')
+    assert.equal((await d.owner.accept!(replacement.fingerprint)).state,'review')
+    const e=await start()
+    t.mock.timers.tick(500)
+    assert.equal(e.shown.at(-1),null)
+  })
   await t.test('読取専用の同意を再照合し、同じ量の再同意でも旧版だけを無効にする',async t=>{
     t.mock.timers.enable({apis:['Date'],now:state.now})
     const purchase=rows.purchase[0],offer=purchase.review?.offers[0]
