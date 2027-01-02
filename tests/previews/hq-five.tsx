@@ -81,7 +81,7 @@ function WarehouseReview(){
     <div className="five-balance" aria-live="polite" aria-atomic="true">
       <b>{received?'営業が次の20個の予定を確認':'初回20個の入庫記録待ち'}</b>
       <p>未割当 {selected.unallocated}個　検品承認残 {remaining}個</p>
-      <span>{received?'同じ品目に W-02 を追加する準備ができます。':'輸送日は未確認です。次の便はまだ手配しません。'}</span>
+      <span>{received?'同じ品目で W-02 の明細を準備します。':'輸送日は未確認。次の手配は保留です。'}</span>
     </div>
     <table className="five-bookings" aria-label="入庫予定を登録した時点ごとの数量">
       <thead><tr><th scope="col">発注 PO-35</th><th scope="col">予定累計</th><th scope="col">入庫済み</th><th scope="col">未割当</th></tr></thead>
@@ -89,8 +89,18 @@ function WarehouseReview(){
         <th scope="row">{row.label}</th><td>{row.booked}個</td><td>{row.received}個</td><td>{row.unallocated}個</td>
       </tr>)}</tbody>
     </table>
-    <small>検品承認は{approved}個。入庫予定だけでは在庫は増えません。</small>
+    <small>承認済み{approved}個。入庫予定は在庫に含みません。</small>
   </>
+}
+
+// Keep the open explanation readable above the sticky action on a phone.
+function revealDetail(details:HTMLDetailsElement){
+  if(!details.open)return
+  const controls=details.closest('.five-work')?.querySelector('.five-command')
+  if(!controls)return
+  const {top,bottom}=details.getBoundingClientRect()
+  const missing=bottom+controls.getBoundingClientRect().height+20-window.innerHeight
+  if(missing>0&&top>0)window.scrollBy({top:Math.min(missing,top),behavior:'instant'})
 }
 
 function Detail({state,cup}:{state:Exercise;cup:Cup}){
@@ -136,7 +146,7 @@ function Detail({state,cup}:{state:Exercise;cup:Cup}){
           <div><dt>発注前の前受分</dt><dd>1,394 円</dd></div><div><dt>納品後の残額</dt><dd>1,393 円</dd></div></dl>
       </details>
     </div>}
-    {id==='contract'&&<details className="five-spec"><summary>ログイン後の戻り先</summary>
+    {id==='contract'&&<details className="five-spec" onToggle={e=>revealDetail(e.currentTarget)}><summary>ログイン後の戻り先</summary>
       <ol className="five-return">
         <li><b>同じ画面からログイン</b><span>発注後に「顧客ポータルで支払条件を確認」を開きます。</span></li>
         <li><b>マイページで紙カップを選択</b><span>「見積を確認して回答」から、見積 I-07-Q の金額と支払条件を確認し、本人が承認します。</span></li>
@@ -176,18 +186,11 @@ function Detail({state,cup}:{state:Exercise;cup:Cup}){
     {activeStock&&<><Numbers data={[['帳簿在庫',String(stock[0]),'個'],['確保済み',String(stock[1]),'個'],['追加依頼可',String(stock[2]),'個']]}/>
       {state.index===terminal&&<p className="five-note">出庫記録 1件　−10個　／　出庫後の実箱数は未確認</p>}</>}
     {partial&&customerOrOffice&&<details className="five-spec"
-      onToggle={e=>{
-        if(id!=='handover'||!e.currentTarget.open)return
-        // Reveal the end of the breakdown above the sticky approval control.
-        const details=e.currentTarget
-        const controls=details.closest('.five-work')?.querySelector('.five-command')
-        if(!controls)return
-        const {top,bottom}=details.getBoundingClientRect()
-        const missing=bottom+controls.getBoundingClientRect().height+28-window.innerHeight
-        if(missing>0&&top>0)window.scrollBy({top:Math.min(missing,top),behavior:'instant'})
-      }}><summary>{id==='handover'?'注文全体と倉庫の入庫予定':'注文全体の内訳'}</summary>
-      <p>合計100個　20個入り × 5箱</p>
-      <p>直送60個（3箱）と倉庫分40個（入庫時2箱）です。</p>
+      onToggle={e=>{if(id==='handover')revealDetail(e.currentTarget)}}><summary>{id==='handover'?'注文全体と倉庫の入庫予定':'注文全体の内訳'}</summary>
+      {id==='handover'?<p>全100個　直送60個・倉庫40個</p>:<>
+        <p>合計100個　20個入り × 5箱</p>
+        <p>直送60個（3箱）と倉庫分40個（入庫時2箱）です。</p>
+      </>}
       {id==='handover'&&operator&&<WarehouseReview/>}
       {scope.amount===10&&<p>今回の10個は倉庫分の一部です。注文数には加算しません。</p>}
     </details>}

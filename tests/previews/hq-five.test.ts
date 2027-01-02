@@ -199,6 +199,13 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
         assert.match(await stages.nth(2).innerText(),/請求 I-07/)
         assert.equal(await job.locator('input[type=password],form').count(),0)
         await assertFit()
+        await page.waitForFunction(()=>{
+          const list=document.querySelector('.five-return')?.closest('details')
+          const controls=document.querySelector('.five-command')
+          if(!list||!controls)return false
+          const {top,bottom}=list.getBoundingClientRect(),bar=controls.getBoundingClientRect()
+          return top>=0 && bottom<=bar.top && bar.bottom<=innerHeight+1
+        },undefined,{timeout:3000})
         await snap('return')
         await route.click()
       }
@@ -213,7 +220,7 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
         assert.ok(await button(s.action).isDisabled())
         await assertFit()
         await page.waitForFunction(()=>{
-          const t=document.querySelector('.five-bookings'),c=document.querySelector('.five-command')
+          const t=document.querySelector('.five-bookings')?.closest('details'),c=document.querySelector('.five-command')
           if(!t||!c)return false
           const {top,bottom}=t.getBoundingClientRect(),control=c.getBoundingClientRect()
           return top>=0&&bottom<control.top&&control.bottom<=innerHeight+1
@@ -229,7 +236,7 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
         await after.click()
         assert.equal(await after.getAttribute('aria-pressed'),'true')
         assert.equal(await current.innerText(),'W-01 入庫')
-        assert.match(await balance.innerText(),/同じ品目に W-02/)
+        assert.match(await balance.innerText(),/同じ品目で W-02/)
         assert.match(await balance.innerText(),/未割当 20個.*検品承認残 20個/)
         assert.match(await job.locator('.five-doc').innerText(),/第2便 D-02/)
         await assertFit()
