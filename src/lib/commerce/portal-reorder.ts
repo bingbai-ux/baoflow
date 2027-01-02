@@ -26,8 +26,8 @@ function detail({shop,line}:Extract<ReorderSnapshot,{shop:unknown}>){
 // Server dependency only. No action accepts an adapter, a target, a saved
 // cart, a price or a private line. Each request starts from the signed-in
 // customer's selected delivered case, including receipt and cancellation.
-export function bindPortalReorder(db:Session,dealId:string,displayedActor:string,adapter?:CustomerReorderAdapter|null){
-  return sessionFor(db,dealId,displayedActor,adapter).port
+export function bindPortalReorder(db:Session,dealId:string,displayedActor:string,adapter?:CustomerReorderAdapter|null,displayedCompany?:string){
+  return sessionFor(db,dealId,displayedActor,adapter,displayedCompany).port
 }
 
 function sessionFor(db:Session,dealId:string,displayedActor:string,adapter?:CustomerReorderAdapter|null,displayedCompany?:string){
@@ -35,7 +35,7 @@ function sessionFor(db:Session,dealId:string,displayedActor:string,adapter?:Cust
   const connected=()=>!!adapter && typeof transact==='function' && adapter.transact===transact
   let lookupOnly=false
   async function open(){
-    if(typeof window!=='undefined' || ![dealId,displayedActor].every(id=>typeof id==='string' && handoffId.test(id)))return null
+    if(typeof window!=='undefined' || ![dealId,displayedActor,displayedCompany].every(id=>typeof id==='string' && handoffId.test(id)))return null
     const {data,error}=await db.auth.getUser()
     if(error || data.user?.id!==displayedActor)return null
     const port=bindIssuedCustomerReorder(()=>db,dealId,connected()?adapter:null)
@@ -85,7 +85,12 @@ function sessionFor(db:Session,dealId:string,displayedActor:string,adapter?:Cust
   }
   const port={
     async history(){
-      try{return (await open())?.history??held}catch{return held}
+      try{
+        const result=await open()
+        if(!result)return held
+        const {history,port}=result
+        return port&&!('scope' in history)?{...history,confirmationConnected:true as const}:history
+      }catch{return held}
     },
     async prepare(quantity?:number){
       try{
@@ -126,7 +131,9 @@ function sessionFor(db:Session,dealId:string,displayedActor:string,adapter?:Cust
     if(!connected())return held
     try{
       if(command.action==='receipt'){
-        const result=await port.receipt()
+        const selected=(await open())?.port
+        if(!selected)return held
+        const result=await selected.receipt()
         return result.state==='review'?{state:'review',requestId:result.requestId} as const:lookup
       }
       const result=await review('quantity' in command?command.quantity:undefined)

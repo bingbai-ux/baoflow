@@ -520,7 +520,7 @@ async function actionCase(){
   let sessions=0
   const session=async()=>{sessions++;return local(x).db}
   const action=createPortalReorderAction(session,adapter)
-  return {...d,session,action,get sessions(){return sessions}}
+  return {...d,session,action,adapter,get sessions(){return sessions}}
 }
 
 test('C04 操作。毎回ログインを再確認し、数量と全額の確認後だけ控え1件。旧注文・別カートは不変',async t=>{
@@ -541,19 +541,19 @@ test('C04 操作。毎回ログインを再確認し、数量と全額の確認�
   assert.deepEqual([first.cart.quantities,first.cart.summary.goodsTax,first.cart.totals.cartons],[[100,5000],254,5])
   assert.doesNotMatch(JSON.stringify(first),/10000000-|internal|factory|staff|proof|private/)
   const request={quantity:5000,version:first.version}
-  assert.deepEqual(await action(deal,actor,{action:'accept',...request}),{state:'held'})
-  const second=await action(deal,actor,{action:'prepare',...request})
+  assert.deepEqual(await action(deal,actor,{action:'accept',...request},company),{state:'held'})
+  const second=await action(deal,actor,{action:'prepare',...request},company)
   assert.equal(second.state,'ready')
   assert.deepEqual([second.item.quantity,second.quantity,second.totalJpy],[100,5000,132000])
   const accept={action:'accept',quantity:5000,version:second.version} as const
-  assert.deepEqual(await action(deal,actor,{...accept,quantity:100}),{state:'held'})
+  assert.deepEqual(await action(deal,actor,{...accept,quantity:100},company),{state:'held'})
   assert.equal(state.saves,0)
-  const saved=await action(deal,actor,accept)
+  const saved=await action(deal,actor,accept,company)
   assert.equal(saved.state,'review')
   assert.deepEqual(saved,{state:'review',requestId:rows[0].requestId})
   assert.equal(rows[0].lines[0].quantity,5000)
-  assert.deepEqual(await action(deal,actor,{action:'inspect'}),saved)
-  assert.deepEqual(await action(deal,actor,accept),{state:'held'})
+  assert.deepEqual(await action(deal,actor,{action:'inspect'},company),saved)
+  assert.deepEqual(await action(deal,actor,accept,company),{state:'held'})
   assert.deepEqual([d.sessions,state.saves,state.issued,cart.writes],[7,1,1,1])
   assert.deepEqual(await readBasket(sampleShop,sampleChoices),previous)
   assert.deepEqual([x,records,shop],prior)
@@ -561,86 +561,97 @@ test('C04 操作。毎回ログインを再確認し、数量と全額の確認�
 
 test('C04 操作。応答消失後に照会のみ。発行元不明・別本人・番号指定・旧版は復元も新規受付も不可',async()=>{
   const {action,x,state,rows}=await actionCase()
-  const first=await action(deal,actor,{action:'inspect'})
+  const first=await action(deal,actor,{action:'inspect'},company)
   assert.equal(first.state,'ready')
   const prepare={action:'prepare',quantity:100,version:first.version} as const
-  const next=await action(deal,actor,prepare)
+  const next=await action(deal,actor,prepare,company)
   assert.equal(next.state,'ready')
   const accept={action:'accept',quantity:100,version:next.version} as const
   const request={...accept,requestId:id(90)}
-  assert.deepEqual(await action(deal,actor,request),{state:'held'})
+  assert.deepEqual(await action(deal,actor,request,company),{state:'held'})
   assert.deepEqual(await action(deal,actor,accept,id(91)),{state:'held'})
-  assert.deepEqual(await action(id(91),actor,accept),{state:'held'})
+  assert.deepEqual(await action(id(91),actor,accept,company),{state:'held'})
   assert.equal(state.saves,0)
   state.loseReply=true
-  assert.deepEqual(await action(deal,actor,accept),{state:'lookup'})
+  assert.deepEqual(await action(deal,actor,accept,company),{state:'lookup'})
   const read=state.readIssued
   state.readIssued=async()=>null
   const lookup={action:'receipt'} as const
-  assert.deepEqual(await action(deal,actor,lookup),{state:'lookup'})
-  assert.deepEqual(await action(deal,actor,accept),{state:'held'})
+  assert.deepEqual(await action(deal,actor,lookup,company),{state:'lookup'})
+  assert.deepEqual(await action(deal,actor,accept,company),{state:'held'})
   state.readIssued=read
   const expected={state:'review',requestId:rows[0].requestId}
   const claimed={...lookup,requestId:rows[0].requestId}
-  assert.deepEqual(await action(deal,actor,claimed),{state:'held'})
+  assert.deepEqual(await action(deal,actor,claimed,company),{state:'held'})
   x.login=id(91)
-  assert.notEqual((await action(deal,actor,lookup)).state,'review')
+  assert.notEqual((await action(deal,actor,lookup,company)).state,'review')
   x.login=actor
-  assert.deepEqual(await action(deal,actor,lookup),expected)
+  assert.deepEqual(await action(deal,actor,lookup,company),expected)
   x.packets[0].document_id=x.packets[0].snapshot.document_id=id(94)
-  assert.notEqual((await action(deal,actor,lookup)).state,'review')
+  assert.notEqual((await action(deal,actor,lookup,company)).state,'review')
   assert.deepEqual([state.saves,state.issued,rows.length],[1,1,1])
 })
 
 test('C04 操作。確認後に同額の合意版・現在の価格帯・利用権が変わったら受付を止める',async()=>{
   const {action,shop,basis,signed,records,state}=await actionCase()
-  const first=await action(deal,actor,{action:'inspect'})
+  const first=await action(deal,actor,{action:'inspect'},company)
   assert.equal(first.state,'ready')
   const prepare={action:'prepare',quantity:5000,version:first.version} as const
-  const before=await action(deal,actor,prepare)
+  const before=await action(deal,actor,prepare,company)
   assert.equal(before.state,'ready')
   const accept={action:'accept',quantity:5000,version:before.version} as const
   records.agreement.seq=basis.ref.seq=signed.ref.seq=2
-  assert.deepEqual(await action(deal,actor,accept),{state:'held'})
-  assert.deepEqual(await action(deal,actor,prepare),{state:'held'})
-  const next=await action(deal,actor,{action:'inspect'})
+  assert.deepEqual(await action(deal,actor,accept,company),{state:'held'})
+  assert.deepEqual(await action(deal,actor,prepare,company),{state:'held'})
+  const next=await action(deal,actor,{action:'inspect'},company)
   assert.equal(next.state,'ready')
   assert.notEqual(first.version,next.version)
   assert.equal(next.totalJpy,first.totalJpy)
-  const fresh=await action(deal,actor,{...prepare,version:next.version})
+  const fresh=await action(deal,actor,{...prepare,version:next.version},company)
   assert.equal(fresh.state,'ready')
   for(const book of [shop.offer.price!,signed.price])
     Object.assign(book.tiers[1],{unitJpy:25,netJpy:125000,grossJpy:137500})
-  assert.deepEqual(await action(deal,actor,{...accept,version:fresh.version}),{state:'held'})
-  const revised=await action(deal,actor,{action:'inspect'})
+  assert.deepEqual(await action(deal,actor,{...accept,version:fresh.version},company),{state:'held'})
+  const revised=await action(deal,actor,{action:'inspect'},company)
   assert.equal(revised.state,'ready')
-  const final=await action(deal,actor,{...prepare,version:revised.version})
+  const final=await action(deal,actor,{...prepare,version:revised.version},company)
   assert.equal(final.state,'ready')
   assert.equal(final.totalJpy,137500)
   Object.assign(shop.design!,{rights:'pending'})
-  assert.deepEqual(await action(deal,actor,{...accept,version:final.version}),{state:'held'})
+  assert.deepEqual(await action(deal,actor,{...accept,version:final.version},company),{state:'held'})
   assert.deepEqual([state.saves,state.issued],[0,0])
 })
 
 test('C04 操作。失効時は再読後も価格なしの未送信見積案だけ。未接続・複数明細の履歴は読取限定',async()=>{
-  const {action,session,x,shop,state,rows}=await actionCase()
-  assert.equal((await bindPortalReorder(await session(),deal,actor).history()).state,'read')
-  assert.deepEqual(await createPortalReorderAction(session)(deal,actor,{action:'inspect'}),{state:'held'})
-  const first=await action(deal,actor,{action:'inspect'})
+  const {action,adapter,session,x,shop,state,rows}=await actionCase()
+  const db=await session()
+  const history=await bindPortalReorder(db,deal,actor,null,company).history()
+  assert.ok(history.state==='read'&&!('scope' in history)&&!history.canReorder&&!('confirmationConnected' in history))
+  const connected=await bindPortalReorder(db,deal,actor,adapter,company).history()
+  assert.deepEqual(connected,{...history,confirmationConnected:true})
+  for(const issuer of [null,adapter]){
+    assert.deepEqual(await bindPortalReorder(db,deal,actor,issuer).history(),{state:'held'})
+    assert.deepEqual(await bindPortalReorder(db,deal,actor,issuer,id(91)).history(),{state:'held'})
+    assert.deepEqual(await bindPortalReorder(db,deal,id(91),issuer,company).history(),{state:'held'})
+  }
+  assert.deepEqual(await createPortalReorderAction(session)(deal,actor,{action:'inspect'},company),{state:'held'})
+  assert.deepEqual(await action(deal,actor,{action:'inspect'}),{state:'held'})
+  assert.deepEqual(await action(deal,actor,{action:'receipt'},id(91)),{state:'held'})
+  const first=await action(deal,actor,{action:'inspect'},company)
   assert.equal(first.state,'ready')
-  const current=await action(deal,actor,{action:'prepare',quantity:100,version:first.version})
+  const current=await action(deal,actor,{action:'prepare',quantity:100,version:first.version},company)
   assert.equal(current.state,'ready')
   state.now=Date.parse(shop.offer.price!.expiresAt)
-  const late=await action(deal,actor,{action:'accept',quantity:100,version:current.version})
+  const late=await action(deal,actor,{action:'accept',quantity:100,version:current.version},company)
   assert.equal(late.state,'quote')
   assert.deepEqual(Object.keys(late).sort(),['item','quantity','state','version'])
-  assert.deepEqual(await action(deal,actor,{action:'inspect'}),late)
+  assert.deepEqual(await action(deal,actor,{action:'inspect'},company),late)
   const quote={action:'quote',quantity:900,version:late.version} as const
-  assert.deepEqual(await action(deal,actor,quote),{...late,quantity:900})
-  assert.deepEqual(await action(deal,actor,{...quote,action:'accept'}),{state:'held'})
+  assert.deepEqual(await action(deal,actor,quote,company),{...late,quantity:900})
+  assert.deepEqual(await action(deal,actor,{...quote,action:'accept'},company),{state:'held'})
   Object.assign(x,multiCase())
   const reads=state.privateReads
-  assert.deepEqual(await action(deal,actor,quote),{state:'held'})
+  assert.deepEqual(await action(deal,actor,quote,company),{state:'held'})
   assert.deepEqual([state.privateReads,state.saves,state.issued,rows.length],[reads,0,0,0])
 })
 
@@ -711,7 +722,7 @@ async function portalIssuer(){
     },
     now:()=>state.now,
   }
-  const open=async()=>bindPortalReorder(await session(),deal,actor,createPortalIssuer(source))
+  const open=async()=>bindPortalReorder(await session(),deal,actor,createPortalIssuer(source),company)
   const send=(command:Parameters<typeof d.action>[2])=>createPortalReorderAction(session,
     createPortalIssuer(source))(deal,actor,command,company)
   const first=await send({action:'inspect'})
@@ -931,8 +942,8 @@ test('C04 原本価格 | 価格切れは未送信見積案、複数明細は閲�
   assert.deepEqual(await d.send({action:'quote',quantity:900,version:previous.version}),{...previous,quantity:900})
   Object.assign(d.x,multiCase())
   const reads=d.reads
-  const history=await bindPortalReorder(await d.session(),deal,actor,d.issuer).history()
-  assert.ok(history.state==='read' && 'scope' in history)
+  const history=await bindPortalReorder(await d.session(),deal,actor,d.issuer,company).history()
+  assert.ok(history.state==='read' && 'scope' in history && !('confirmationConnected' in history))
   assert.deepEqual(await d.send({action:'inspect'}),{state:'held'})
   assert.deepEqual([d.reads,d.control.saves],[reads,0])
 })
