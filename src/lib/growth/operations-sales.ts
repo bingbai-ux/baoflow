@@ -337,7 +337,9 @@ async function salesTask(resolve:CaseSource,session:Session,deal:Deal,
     }else{
       const saved=await desk?.record(login,{leadVersion:target.lead.version+1,evidenceVersion:target.evidenceVersion,
         handoffId:original.requestId,dueOn:candidate.next?.dueOn??null})
-      return saved?.leadId===target.lead.leadId?candidate:operationsHold('changed')
+      if(saved?.state!=='recorded'||saved.leadId!==target.lead.leadId)return operationsHold('changed')
+      // Only the verified stop notice takes priority over the saved follow.
+      return saved.action?review(saved.leadId,saved.action,'相談記録',saved.dueOn):candidate
     }
     if(live.aborted||!await login())return operationsHold('changed')
     if(contact&&(!contact.current()||!await contact.reread()||!await login()||!contact.current()))

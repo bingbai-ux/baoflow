@@ -689,6 +689,10 @@ test('営業受付 | 予定と同じ顧客メールだけで受付・到達・�
   assert.ok(saved.state==='recorded'&&saved.schedule.requestId===scheduleId&&saved.handoff.requestId===key.draftId)
   assert.equal(saved.history,null)
   assert.ok(!('action' in saved))
+  const page=()=>createCaseNext(null,identify,{includeOrigin:true,assignment:()=>resolve})(dealId)
+  const summary=await page()
+  assert.equal(summary.next?.action,'相談に記録した次の対応を確認')
+  assert.equal(summary.next?.dueOn,saved.dueOn)
   source.scheduledContact=async ids=>{
     assert.deepEqual(ids,{actorId,dealId,handoffId:key.draftId,scheduleId})
     return {key,revision:1,scheduleId,rightsUntil:date(3600000),invalidated:linked.signal,clientMail}
@@ -706,6 +710,7 @@ test('営業受付 | 予定と同じ顧客メールだけで受付・到達・�
   clientMail=matched
   s.newer={revision:attempt.revision+1,state:'accepted',at:date(50)}
   assert.deepEqual(await record(),{...saved,history:{...empty,submission:'accepted'},action:noResend})
+  assert.deepEqual(await page(),{...summary,next:{...summary.next,action:noResend,reason:'相談記録'}})
   const issued={key,attributionVersion:1,revision:2,attempt,invalidated:sent.signal}
   s.evidence={...s.evidence,reply}
   source.communication={
@@ -717,6 +722,7 @@ test('営業受付 | 予定と同じ顧客メールだけで受付・到達・�
   }
   const found={...saved,history:{...empty,submission:'accepted',arrival:'delivered',reply:'matched'}}
   assert.deepEqual(await record(),found)
+  assert.deepEqual(await page(),summary)
   const last=s.reads+2
   s.change=()=>{if(s.reads===last)s.customer.person.client_id=id(979)}
   assert.deepEqual(await record(),saved)
@@ -725,6 +731,7 @@ test('営業受付 | 予定と同じ顧客メールだけで受付・到達・�
   assert.deepEqual(await record(),found)
   linked.abort()
   assert.deepEqual(await record(),saved)
+  assert.deepEqual(await page(),summary)
 })
 
 test('営業受付 | 予定保存後も元の引取と発注だけで受付・到達・返信を再読。担当、許諾、対応版の変化で保留',async()=>{
