@@ -128,7 +128,7 @@ export async function trialUsage(scope,master,fromMs,untilMs,live=false,comparis
   const {bindUsagePublication}=await import('../src/lib/commerce/usage-owner.ts')
   const access=bindUsagePublication(issuer)
   check(access&&bindUsagePublication(null)===null,'one enabled publication for the two server operations')
-  return {...access,grant,consent,get state(){return state},get writes(){return writes},get consulted(){return consulted}}
+  return {...access,originals:Object.freeze(customer),grant,consent,get state(){return state},get writes(){return writes},get consulted(){return consulted}}
 }
 
 // Independent sample publications for the same reviewed catalog edition.
@@ -224,19 +224,32 @@ export async function trialComparison(scope,master,issued,open,reenter){
     const ten=await checkout.statement(0,{kind:'share',version:end.version,usage:{period:'day',text:'10'},agreed:true})
     const unchanged=(view,required,days)=>view.state==='comparison'&&view.demand.required===required&&
       view.rows.length===1&&view.rows[0].coverage?.days===days&&same({...view.rows[0],coverage:null},estimate)
-    check(ten.state==='read'&&unchanged(await compare({savedVersion:ten.version}),600,10),'ten per day at the original rate')
-    const terms=await prepare(checkout)
+    // The initial purchase can consult the same version without a handle
+    // to the declaration writer. It keeps its own delivery and price choice.
+    const initial=open({originals:trial.originals})
+    const selected=version=>initial.compare({...selection,usage:{savedVersion:version}})
+    check(!('statement' in initial)&&(await initial.inspect()).state==='approved'&&
+      ten.state==='read'&&same(await initial.readStatement(0),ten)&&unchanged(await selected(ten.version),600,10),
+      'read-only comparison for the original rate and approved purchase')
+    const terms=await prepare(initial)
     const seen=await next.statement(0,{kind:'read'})
     check(same(seen,ten),'the other login reads the same declaration before correcting it')
     const twenty=await next.statement(0,{kind:'share',version:seen.version,usage:{period:'day',text:'20'},agreed:true})
-    check(twenty.state==='read'&&twenty.version!==ten.version&&held(await compare({savedVersion:ten.version})),
+    check(twenty.state==='read'&&twenty.version!==ten.version&&held(await selected(ten.version)),
       'a separate login invalidates the selected rate only')
-    const latest=await checkout.statement(0,{kind:'read'})
+    const latest=await initial.readStatement(0)
     const usage=await publication()
-    check(same(latest,twenty)&&unchanged(await compare({savedVersion:latest.version}),1200,5)&&trial.writes===5&&
+    check(same(latest,twenty)&&unchanged(await selected(latest.version),1200,5)&&trial.writes===5&&
       usage?.statement.period==='day'&&usage.statement.quantity===20*usage.statement.scale,
       'same approved quantity, packing, storage and price after the correction')
-    return {initial:checkout,terms,usage}
+    return {initial,terms,usage,async verifyWithdrawal(){
+      const observer=open({originals:trial.originals})
+      check(!('statement' in observer)&&(await observer.inspect()).state==='approved'&&
+        held(await observer.compare({...selection,usage:{savedVersion:latest.version}}))&&
+        same(first,await observer.compare({...selection,usage:null}))&&trial.writes===6,
+        'withdrawal retires the recommended revision without changing the independent price')
+      console.log('PASS HQ read-only comparison / Two buyer logins. 600 then 1200 units, then withdrawn. One accepted carton, original quantity 100, bulk 2787, optional storage 4877. No write capability on the purchase.')
+    }}
   })
 }
 

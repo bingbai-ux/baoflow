@@ -816,7 +816,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
       async(demand,exercise)=>{
         const otherLogin=await loginAgain()
         try{
-          const {initial,terms,usage}=await exercise(bind(otherLogin,true,undefined,demand),prepareInitial)
+          const {initial,terms,usage,verifyWithdrawal}=await exercise(bind(otherLogin,true,undefined,demand),prepareInitial)
           requireFact((await countStored()).count===0,'comparisons never generate a purchase receipt')
           // Explicitly accept the original 100-unit selection exactly once.
           const beforeSave=priceReads
@@ -834,6 +834,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
           requireFact(current.state==='read'&&same(current.current,usage.statement)&&!usage.invalidated.aborted,
             'same declaration before withdrawal')
           const withdrawn=await declarations.change(current.expected,{kind:'withdraw'})
+          await verifyWithdrawal()
           requireFact(withdrawn.state==='read'&&withdrawn.current===null&&usage.invalidated.aborted&&
             same(await initial.receipt(),receipt)&&same(await countStored(),stored)&&same(confirmed,['save']),
             'withdrawal keeps the exact original purchase proof and one 100-unit receipt')
