@@ -219,6 +219,7 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
   const header=await requestUnits(null,4,6)
   check(header.status==='requested' && same(await paired(),expected(0)),'request is not a hold')
   await reserve(header)
+  if(inspect)await inspect('reserved',40,'250円')
   if(warehouse)await handoff(10,0)
   check(same(opened,await snapshot()) && same(await paired(),expected(10)),'reserve exactly once')
   await reference(2)

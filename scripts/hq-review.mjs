@@ -225,7 +225,7 @@ try{
       assert.equal(git(['rev-parse',tree+':src/lib/growth/case-publications.ts']),'e3ec61ce240510c4b99d282a51b6e00a1ee2dd85')
       assert.equal(git(['rev-parse',tree+':src/lib/growth/case-publication-panels.tsx']),'7258b42511b941b2b113a4f910322093e49565b9')
       assert.equal(git(['rev-parse',tree+':src/lib/product/quality.ts']),'631149e28b086b138d2735319d2a367f7d69eebe')
-      assert.equal(git(['rev-parse',tree+':src/lib/finance/purchase-stock.tsx']),'d2c7ee71ba69ac2835de22f1db4d2508c456dcb6')
+      assert.equal(git(['rev-parse',tree+':src/lib/finance/purchase-stock.tsx']),'073b6e0ee94c96376ab4490b4607aed6da291e3b')
       // The normal pages resolve the staff appointment and invoice provider
       // themselves. Only an isolated selection can supply a test publication.
       assert.equal(git(['rev-parse',tree+':src/lib/growth/case-operations.ts']),'ba66da694ed3bb7af70a5b4bda039ee4deea3502')
@@ -271,7 +271,7 @@ try{
       // Disposable authenticated browser exercise only. No data provider
       // is installed on the production, business or purchase paths.
       checks.push(['purchase-supply','src/lib/finance/purchase-stock.tsx',
-      'd2c7ee71ba69ac2835de22f1db4d2508c456dcb6','5a30e67d810ca9525ced3d585133a9dc54ebccd4'])
+      '073b6e0ee94c96376ab4490b4607aed6da291e3b','891442061eb8d4882cb3e9e22258033d701aa156'])
     }
     if(studio)checks.push(['studio-issuer','src/lib/product/print-studio.ts',
       '04d245e649853d6ef2e032afbc7b9e2ad140373c','d333328200c108018008b5ab95f317c425651c76'])

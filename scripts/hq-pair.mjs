@@ -23,7 +23,7 @@ const clock='tests/local/hq-pair-close.mjs'
 const journal='tests/local/hq-pair-journal.cjs'
 const integrated=business||supply
 const screens=[
-  ['src/lib/finance/purchase-stock.tsx',supplyScreen?'5a30e67d810ca9525ced3d585133a9dc54ebccd4':'d2c7ee71ba69ac2835de22f1db4d2508c456dcb6'],
+  ['src/lib/finance/purchase-stock.tsx',supplyScreen?'891442061eb8d4882cb3e9e22258033d701aa156':'073b6e0ee94c96376ab4490b4607aed6da291e3b'],
   ['src/lib/growth/case-operations.ts',operationsScreen?'b755ab9b54da4399713131969ceb42eda2c258a1':'ba66da694ed3bb7af70a5b4bda039ee4deea3502'],
   ['src/lib/finance/settlement-check.tsx',collectionsScreen?'81f38c842b787264549c5e8df3edc36b3dffe4ce':
     supplierScreen?'1cfb12385b872d8e247d2c885dd06f969d5ab37c':'431b01d2c2ee8fd009c07f309ea27211fc3d7699'],

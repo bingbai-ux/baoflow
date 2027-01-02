@@ -35,7 +35,7 @@ if((process.argv.length!==2 && !business) || process.env.BAO_TEST_STACK!=='isola
   git('hash-object',flow)!=='5268fb4d5a8a478cba828f70a8860e075037c0b4' ||
   (business?screens.some(([path,hash])=>git('hash-object',path)!==hash):
     git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be') ||
-  [file,delivery,clock,'.next',...(business?['stock-inbound.png','stock-received.png','stock-outbound.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
+  [file,delivery,clock,'.next',...(business?['stock-inbound.png','stock-received.png','stock-reserved.png','stock-outbound.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Expected the pinned isolated review workspace')
 for(const path of ['src/lib/finance/delivery-balance.ts','src/lib/finance/stock-source.ts','src/lib/finance/storage-bill.ts',
   'src/lib/commerce/usage.ts','src/lib/finance/supply-records.ts','src/lib/finance/replenishment.ts','tests/hq-order-stock.mjs','tests/hq-supply.mjs']){
@@ -78,7 +78,15 @@ example+=`  await runFulfillmentFlow({orderId,admin,staff,client,factory,page})
     await view(detail+'/production?order='+orderId)
     await page.getByRole('link',{name:'在庫・保管料を確認'}).click()
     const panel=page.getByRole('region',{name:'在庫・保管料'})
-    await expect(panel).toContainText('帳簿 '+units+'個')
+    const reserved=stage==='reserved'?10:0
+    await expect(panel).toContainText('帳簿 '+units+'個　確保済み '+reserved+'個　利用可能 '+(units-reserved)+'個')
+    if(stage==='inbound'){
+      await expect(panel).not.toContainText('直送検収')
+      await expect(panel).not.toContainText('倉庫出庫')
+    }else{
+      const dispatch=stage==='outbound'?'10個（顧客の検収は未確認）':'0個'
+      await expect(panel.getByText('直送検収 60個／60個　入庫 40個　倉庫出庫 '+dispatch,{exact:true})).toBeVisible()
+    }
     await expect(panel).toContainText('実棚と消費は未確認')
     await expect(panel).toContainText('法人の保管料目安　'+fee)
     if(eta)await expect(panel).toContainText('未入庫 20個　到着予定 '+eta)
