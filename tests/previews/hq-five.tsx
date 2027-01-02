@@ -1,16 +1,17 @@
-import {useEffect, useLayoutEffect, useRef, useState} from 'react'
-import {display,jumps,move,openScene,people,point,stageNames,stepAt,terminal,type Who,type Exercise} from './hq-five-example'
+import {useEffect, useRef, useState} from 'react'
+import {ArrowLeft,ArrowRight,ChevronRight,Clock3,FileText,History,Mail,
+  ListOrdered,RotateCcw,Store,Factory,Ship,Warehouse,BriefcaseBusiness,Check,AlertCircle} from 'lucide-react'
+import {WorkDialog} from '../../src/components/ui/work-dialog'
+import {display,jumps,move,openScene,point,stageNames,stepAt,terminal,type Who,type Exercise} from './hq-five-example'
 import './hq-five.css'
 
 type Cup={mark:Promise<HTMLImageElement|null>;paint:(canvas:HTMLCanvasElement,mark:HTMLImageElement)=>void}
-const tabs=['担当の作業','進行状況','確認の履歴'] as const
-type Tab=(typeof tabs)[number]
-const whoLabel:Record<Who,string>={'運営':'営業担当','顧客':'発注担当','工場':'製造担当','輸出業者':'中国側の担当','日本ロジ':'倉庫担当'}
-const whoInitial:Record<Who,string>={'運営':'営','顧客':'客','工場':'工','輸出業者':'輸','日本ロジ':'倉'}
+const jobs:Record<Who,typeof Store>={'運営':BriefcaseBusiness,'顧客':Store,'工場':Factory,'輸出業者':Ship,'日本ロジ':Warehouse}
+const desks:Record<Who,string>={'運営':'営業・案件管理','顧客':'マイページ','工場':'工場ポータル','輸出業者':'担当便','日本ロジ':'入出庫'}
 const roleName=(owner:Who)=>owner==='日本ロジ'?'日本ロジセンター':owner
 const alternate='見積 Q-01'
-const primary=tabs[0]
 const isMoney=(id:string)=>['report','bank'].includes(id)
+const pad=(n:number)=>String(n).padStart(2,'0')
 
 function ProductImage({cup}:{cup:Cup}){
   const ref=useRef<HTMLCanvasElement>(null)
@@ -29,9 +30,9 @@ function ProductImage({cup}:{cup:Cup}){
     <figcaption>参考図</figcaption></figure>
 }
 function Badge({actor}:{actor:Who}){
-  return <span className="five-person"><b aria-hidden="true">{whoInitial[actor]}</b>{roleName(actor)}</span>
+  const Icon=jobs[actor]
+  return <span className="five-person"><Icon size={17} aria-hidden/>{roleName(actor)}</span>
 }
-
 function Numbers({data}:{data:[string,string,string][]}){
   return <dl className="five-numbers">{data.map(([label,value,unit])=>
     <div key={label}><dt>{label}</dt><dd>{value}<span>{unit}</span></dd></div>)}</dl>
@@ -47,12 +48,12 @@ function Packing({stale=false}){
 function Detail({state,cup}:{state:Exercise;cup:Cup}){
   const {step,showPrice,operator,buyer,stock,showPo}=display(state)
   const {id}=step,customerOrOffice=operator||buyer
-  const shipment=id==='export'
+  const shipment=['export','pickup','depart'].includes(id)
   const warehouse=state.viewer==='日本ロジ'
   const packing=['rfq','quote','agree'].includes(id)
   const activeStock=stock&&!state.unknown
   const quoteRef=state.stale?alternate:step.ref
-  const order=state.index<point('rfq')?'入数は工場に確認':state.stale?'100個入り × 1箱':'20個入り × 5箱'
+  const order=state.index<point('invite')?'温かい飲み物用・単色印刷':id==='invite'||state.stale?'100個入り × 1箱':'20個入り × 5箱'
   const ownFullOrder=customerOrOffice||state.viewer==='工場'
   return <section className="five-source" aria-label="対象の明細">
     <div className="five-doc">
@@ -60,11 +61,19 @@ function Detail({state,cup}:{state:Exercise;cup:Cup}){
       <div className="five-title">
         <span className="five-caption">{quoteRef}</span>
         <h2>紙カップ 350 mL</h2>
-        <p>{shipment?'第2便　20個入り × 1箱':warehouse?'倉庫分　20個入り × 2箱':order}</p>
-        <small>{showPo?'発注 PO-35　／　仕様 S-03':shipment?'集荷予定 1月18日　中国側':warehouse?'倉庫 W-01　／　W-02':'仕様 S-03　／　図面 D1'}</small>
+        <p>{shipment?'第2便　20個入り × 1箱':warehouse?'倉庫分　20個入り × 2箱':state.index>0&&state.index<=point('customerSpec')?'温かい飲み物用':order}</p>
+        <small>{id==='case'?'納品希望日　1月31日':state.index<=point('customerSpec')?'紙製・容量 350 mL':showPo?'発注 PO-35　／　仕様 S-03':shipment?'集荷予定 1月18日　中国側':warehouse?'倉庫 W-01　／　W-02':'仕様 S-03　／　図面 D1'}</small>
       </div>
       {ownFullOrder&&!shipment&&<div className="five-qty"><small>合計数量</small><strong>100<span> 個</span></strong></div>}
     </div>
+    {id==='case'&&<section className="five-message">
+      <div><Mail size={16} aria-hidden/>青葉珈琲からの相談</div>
+      <p>新しいお店で使う紙カップを100個お願いしたいです。ホット用で、正面にロゴを1色で入れられますか？</p>
+    </section>}
+    {['spec','customerSpec','invite'].includes(id)&&<div className="five-evidence">
+      <b>素材</b><span>紙・片面PE</span><b>サイズ</b><span>口径90 / 底径55 / 高さ110 mm</span>
+      <b>印刷</b><span>正面中央・単色</span><b>図面</b><span>紙カップ D1（参考図）</span>
+    </div>}
     {packing&&<Packing stale={state.stale}/>}
     {showPrice&&!state.stale&&<div className="five-price">
       <div><span>商品計（税込）</span><strong>2,787 円</strong></div>
@@ -75,32 +84,41 @@ function Detail({state,cup}:{state:Exercise;cup:Cup}){
       </details>
     </div>}
     {isMoney(id)&&<Numbers data={[[id==='bank'?'顧客の申告額':'前受金','1,394','円'],['着金確認済み','0','円'],['未収','2,787','円']]}/>}
-    {['proof','sign'].includes(id)&&<div className="five-evidence">
+    {id==='firstProof'&&<div className="five-evidence"><b>対象</b><span>校正 V1</span>
+      <b>修正依頼</b><span>ロゴを正面中央に移してください。</span></div>}
+    {['revise','proof','sign'].includes(id)&&<div className="five-evidence">
       <b>V1　差し戻し</b><span>ロゴ位置の修正</span>
       <b>V2　今回の版</b><span>正面中央・単色</span>
       <small>参考図は正式な印刷原稿ではありません。見本内で回答の流れだけを試せます。</small>
     </div>}
     {shipment&&<div className="five-evidence">
       <b>第2便　D-02</b><span>20個・1箱</span>
-      <b>記録の対象</b><span>中国側の輸出許可</span>
-      <b>照合する資料</b><span>許可書 EX-02（例）</span>
+      <b>記録の対象</b><span>{id==='export'?'中国側の輸出許可':id==='depart'?'工場から出荷':'輸出業者が受領'}</span>
+      <b>照合する資料</b><span>{id==='export'?'許可書 EX-02（例）':'荷札 D-02（例）'}</span>
+    </div>}
+    {['start','make','review'].includes(id)&&<div className="five-evidence">
+      <b>製造ロット</b><span>L-12</span><b>校正 V2</b><span>顧客・工場ともに承認済み</span>
+      {id!=='start'&&<><b>検品資料</b><span>製品写真・梱包写真・動画（見本）</span></>}
+    </div>}
+    {id==='direct'&&<div className="five-evidence">
+      <b>第1便</b><span>良品19個・再検収で1個を確認</span>
+      <b>第2・3便</b><span>各20個を受領</span>
     </div>}
     {id==='handover'&&<div className="five-evidence"><b>直送</b><span>20個ずつ3便</span><b>日本ロジ</b><span>20個ずつ2便</span></div>}
     {id==='inbound'&&<Numbers data={[['入庫予定','40','個'],['入庫数','40','個'],['実箱数','2','箱']]}/>}
     {activeStock&&<><Numbers data={[['帳簿在庫',String(stock[0]),'個'],['確保済み',String(stock[1]),'個'],['追加依頼可',String(stock[2]),'個']]}/>
       {state.index===terminal&&<p className="five-note">出庫記録 1件　−10個　／　出庫後の実箱数は未確認</p>}</>}
-    {ownFullOrder&&!shipment&&<details className="five-spec"><summary>寸法と印刷仕様</summary>
+    {ownFullOrder&&!shipment&&!['spec','customerSpec','invite'].includes(id)&&<details className="five-spec"><summary>寸法と印刷仕様</summary>
       <p>口径90 mm・底径55 mm・高さ110 mm。紙、片面PE、単色印刷。</p>
       <small>見本の寸法です。実際の製造には正式図面と用途の確認が必要です。</small>
     </details>}
   </section>
 }
 
-function History({state}:{state:Exercise}){
+function HistoryPane({state}:{state:Exercise}){
   const {receipts}=display(state)
   return <section className="five-box five-history">
-    <h2>確認の履歴</h2>
-    <p>この担当が確認できる記録だけを表示します。</p>
+    <p>この画面までの記録例を、現在の担当に限って表示します。</p>
     {receipts.length===0?<p>対象の記録はまだありません。</p>:
     <ol>{receipts.map(row=><li key={row.id}>
       <div><b>{row.done}</b><span>{row.ref}</span></div>
@@ -109,190 +127,216 @@ function History({state}:{state:Exercise}){
   </section>
 }
 
-function Timeline({state,back}:{state:Exercise;back:()=>void}){
-  const {step,selected}=display(state)
-  const current=state.unknown?'出庫結果の確認待ち':selected?step.title:'担当者の作業中'
-  return <section className="five-box five-progress"><h2>案件の進行状況</h2>
-    <p>工程の番号は共通です。便ごとの受領と倉庫の残りは別に確認します。</p>
-    <ol>{stageNames.map(s=>{
-      const now=s.n===step.stage
-      return <li key={s.n} aria-current={now?'step':undefined}>
-        <span className="five-step">0{s.n}</span><b>{s.label}</b>
-        <span>{now?current:s.n<step.stage?'引き継ぎ済み':'これから'}</span>
-        {now&&<button className="five-secondary" onClick={back}>{selected?'作業に戻る':'状況を見る'}</button>}
-      </li>
-    })}</ol>
-  </section>
-}
-
 function Confirm({state,submit,cancel}:{state:Exercise;submit:(id:string,checked:boolean)=>void;cancel:()=>void}){
   const {step,next,showPo}=display(state)
   const [checked,check]=useState(false)
-  const ref=useRef<HTMLDialogElement>(null)
-  useLayoutEffect(()=>{
-    const dialog=ref.current!
-    dialog.showModal()
-    return ()=>dialog.close()
-  },[])
-  const count=step.id==='export'?'第2便 D-02　20個・1箱':step.id==='inbound'?'入庫 40個・2箱':
+  const count=['export','depart','pickup'].includes(step.id)?'第2便 D-02　20個・1箱':step.id==='inbound'?'入庫 40個・2箱':
     step.id==='direct'?'直送 60個・3便':state.index>=point('request')?'4個 ＋ 6個　合計10個':
     state.index<point('rfq')?'100個・入数は確認前':'20個入り × 5箱　合計100個'
-  return <dialog ref={ref} aria-labelledby="signoff" onCancel={event=>{event.preventDefault();cancel()}}>
+  return <WorkDialog title={step.action} close={cancel}><div className="five-confirm">
     <span className="five-caption">操作見本　／　{roleName(step.owner)}</span>
-    <h2 id="signoff">{step.action}</h2>
     <div className="five-review">
       <strong>{step.ref}　{showPo?'PO-35':''}</strong>
       <span>紙カップ 350 mL</span><b>{count}</b>
-      {['quote','agree'].includes(step.id)&&<span>税込2,787円　送料込み<br/>前受1,394円　／　納品後1,393円</span>}
+      {['quote','agree','invoice','contract','purchase'].includes(step.id)&&<span>税込2,787円　送料込み<br/>前受1,394円　／　納品後1,393円</span>}
       {isMoney(step.id)&&<b>今回 1,394円　／　請求額 2,787円</b>}
       {next&&<p>次の担当　{roleName(next.owner)}</p>}
     </div>
     {step.check&&<label className="five-attest"><input type="checkbox" checked={checked} onChange={e=>check(e.target.checked)}/>{step.check}</label>}
     <p className="five-note">合成データで流れを試します。実際の送信・取引・在庫変更はありません。</p>
     <div className="five-actions"><button className="five-secondary" onClick={cancel}>戻る</button>
-      <button type="button" className="five-primary" disabled={!!step.check&&!checked} onClick={()=>submit(step.id,checked)}>見本で確定する</button>
+      <button type="button" className="work-primary" disabled={!!step.check&&!checked} onClick={()=>submit(step.id,checked)}>見本で確定する</button>
     </div>
-  </dialog>
+  </div></WorkDialog>
 }
 
-function Tabs({tab,go}:{tab:Tab;go:(next:Tab)=>void}){
-  return <nav aria-label="案件メニュー">{tabs.map(t=><button key={t} type="button" aria-current={tab===t?'page':undefined}
-    onClick={()=>go(t)}>{t}</button>)}</nav>
+function Route({index,jump,disabled}:{index:number;jump:(n:number)=>void;disabled:boolean}){
+  const current=stepAt(index).stage
+  return <nav aria-label="案件の流れ" className="five-route">
+    <h2>案件の流れ</h2>
+    <ol>{stageNames.map(({n,label})=>{
+      const target=jumps.findIndex(s=>s.stage===n)
+      return <li key={n}>
+        <button aria-current={current===n?'step':undefined} type="button" disabled={disabled}
+          onClick={()=>jump(target)}><span>{n}</span>{label}</button>
+      </li>
+    })}</ol>
+  </nav>
 }
 
+function List({index,jump}:{index:number;jump:(n:number)=>void}){
+  return <div className="five-index">
+    <p>場面を選ぶと、その画面の見本を開きます。実際の処理や保存は行いません。</p>
+    {stageNames.map(({n,label})=><section key={n}>
+      <h3>{n}　{label}</h3>
+      {jumps.map((scene,i)=>scene.stage===n&&<button key={scene.id} aria-current={index===i?'step':undefined}
+        onClick={()=>jump(i)}>
+        <Badge actor={scene.owner}/><span>{scene.title}</span><ChevronRight size={16} aria-hidden/>
+      </button>)}
+    </section>)}
+  </div>
+}
+const incoming:Record<string,string>={
+  case:'青葉珈琲からの新しい相談',
+  spec:'相談 C-07 を案件 BA-0350 に登録',
+  customerSpec:'運営から仕様 S-03 と図面 D1 が届きました',
+  invite:'顧客が仕様 S-03 を確認しました',
+  rfq:'運営から見積依頼 RF-08 が届きました',
+  quote:'工場から見積依頼 RF-08 の回答が届きました',
+  agree:'運営から見積 Q-02 が届きました',
+  invoice:'顧客が見積 Q-02 に同意しました',
+  contract:'運営から請求書 I-07 が届きました',
+  report:'注文内容を確認しました',
+  bank:'顧客から振込の申告が届きました',
+  purchase:'前受分の着金を確認しました',
+  firstProof:'運営から初回の校正 V1 が届きました',
+  revise:'顧客からロゴの位置に修正依頼が届きました',
+  proof:'運営から校正 V2 が届きました',
+  sign:'工場が校正 V2 を承認しました',
+  start:'顧客が校正 V2 を承認しました',
+  make:'製造ロット L-12 を開始しました',
+  review:'工場からロット L-12 の検品資料が届きました',
+  depart:'運営が検品結果を承認しました',
+  pickup:'工場から第2便の出荷連絡が届きました',
+  export:'第2便を現地で受領しました',
+  handover:'第2便の輸出許可と輸入側の記録が届きました',
+  direct:'国内の配送担当から配達の連絡が届きました',
+  inbound:'入庫予定 W-01・W-02 が届きました',
+  request:'日本ロジに40個が入庫されました',
+  hold:'顧客から出荷依頼 R-10 が届きました',
+  release:'運営が依頼 R-10 の10個を確保しました',
+  holdProof:'日本ロジが依頼 R-10 の出庫を記録しました',
+}
+
+// These are scene controls for the reviewer. Only the action inside the
+// current desk exercises a handoff. Looking ahead does not submit a form.
+function Guide({state,jump,open}:{state:Exercise;jump:(n:number)=>void;open:()=>void}){
+  const {index,unknown}=state
+  const locked=unknown||state.unselected||state.stale
+  useEffect(()=>{
+    const browse=(event:KeyboardEvent)=>{
+      if(locked||event.defaultPrevented||event.ctrlKey||event.altKey||event.metaKey||event.shiftKey||
+        event.repeat||document.querySelector('dialog[open]')||!(event.target instanceof Element)||
+        event.target.closest('input,summary,select,textarea,[contenteditable]'))return
+      if(event.key!=='ArrowLeft'&&event.key!=='ArrowRight')return
+      const to=index+(event.key==='ArrowLeft'?-1:1)
+      if(to>=0&&to<=terminal){event.preventDefault();jump(to)}
+    }
+    document.addEventListener('keydown',browse)
+    return ()=>document.removeEventListener('keydown',browse)
+  },[index,jump,locked])
+  return <div className="five-guide">
+    <div className="five-brand"><span className="login-mark">B</span>BAO Connect</div>
+    <span className="five-sample">操作見本<span>　実際の送信・保存なし</span></span>
+    <nav aria-label="見本の画面送り">
+      <button type="button" aria-label="前の画面" aria-keyshortcuts="ArrowLeft" title="前の画面（←）" disabled={locked||index===0} onClick={()=>jump(index-1)}><ArrowLeft/><span>前へ</span></button>
+      <button type="button" className="five-locator" disabled={locked} onClick={open} aria-label="画面一覧"><ListOrdered/>
+        <span>{pad(index+1)} / {jumps.length}</span></button>
+      <button type="button" aria-label="次の画面" aria-keyshortcuts="ArrowRight" title="次の画面（→）" disabled={locked||index===terminal} onClick={()=>jump(index+1)}><span>次の画面</span><ArrowRight/></button>
+    </nav>
+  </div>
+}
+
+type WindowName='history'|'menu'|'confirm'
+const linkStage=(s:Exercise)=>s.unknown?point('release'):s.index
 export default function Five({cup}:{cup:Cup}){
-  const [state,set]=useState(()=>openScene('quote'))
-  const [tab,show]=useState<Tab>(primary)
-  const [listing,list]=useState(false)
-  const [confirm,ask]=useState(false)
-  const [receipt,done]=useState(false)
+  const [state,set]=useState(()=>openScene('case'))
+  const [overlay,open]=useState<WindowName|null>(null)
   const [lost,interrupt]=useState(false)
   const [help,explain]=useState(false)
-  const top=useRef<HTMLHeadingElement>(null)
-  const {step,selected,next,operator,receipts}=display(state)
-  const {viewer,index,unknown,stale,unselected}=state
-  const interrupted=stale||unknown||unselected
-  const end=index===terminal&&!unknown
-  const focus=()=>requestAnimationFrame(()=>{
-    top.current?.focus({preventScroll:true})
-    window.scrollTo({top:0,behavior:'instant'})
-  })
-  const go=(t:Tab,all=false)=>{
-    show(t);list(all);ask(false);explain(false);focus()
+  const [handed,setHanded]=useState(false)
+  const title=useRef<HTMLHeadingElement>(null)
+  const {viewer,unknown,unselected,stale}=state
+  const index=linkStage(state)
+  const {step,next,canStart}=display(state)
+  const current=stepAt(index)
+  const end=index===terminal
+  const issue=unknown||unselected||stale
+  const close=()=>open(null)
+  function update(s:Exercise,byAction=false){
+    set(s)
+    close()
+    setHanded(byAction)
+    interrupt(false)
+    explain(false)
+    requestAnimationFrame(()=>{
+      title.current?.focus({preventScroll:true})
+      window.scrollTo({top:0,behavior:'instant'})
+    })
   }
-  const jump=(id:string)=>{
-    set(openScene(id));done(false);interrupt(false);go(primary)
+  function jump(i:number){
+    if(issue)return
+    update(openScene(stepAt(i).id))
   }
-  const switchTo=(viewer:Who)=>{
-    set({...state,viewer});done(false);go(primary)
+  function submit(id:string,ok:boolean){
+    if(!canStart)throw Error('現在の担当と作業を確認してください')
+    const result=move(state,id,ok,lost)
+    update({...result,viewer:result.unknown?viewer:stepAt(result.index).owner},!result.unknown)
   }
-  const submit=(id:string,checked:boolean)=>{
-    const result=move(state,id,checked,lost)
-    set(result);ask(false);done(!result.unknown);interrupt(false);focus()
-  }
-  const demoTitle=!state.unknown&&state.viewer===step.owner?step.title:'引き継ぎを確認'
-  const task=display(state)
-  const previous=index>0?stepAt(index-1):null
-  const showUnknown=unknown&&viewer==='日本ロジ'
-  const owner=unknown?'日本ロジ':step.owner
-  const showDesk=tab===primary&&!listing
-  const viewTitle=tab!==primary?tab:listing?'担当の作業':showUnknown?'出庫結果を確認':receipt?'引き継ぎを記録しました':demoTitle
-  const status=(showUnknown||interrupted&&selected)?'要確認':end?'照合待ち':selected?'あなたの作業':'担当者の作業中'
-  const tray=<div className="five-tray">
-    <div className="five-demo-label">操作見本 <span>合成データ・送信なし</span></div>
-    <label><span>担当</span><select aria-label="見本の担当" title="担当を切り替えて見る" value={viewer} onChange={e=>switchTo(e.target.value as Who)}>
-      {people.map(actor=><option key={actor} value={actor}>{actor}</option>)}</select></label>
-    <label><span>場面</span><select aria-label="場面を選んで見本をやり直す" value="" onChange={e=>jump(e.target.value)}>
-      <option value="" disabled>場面を選ぶ</option>{jumps.map(entry=><option key={entry.id} value={entry.id}>{entry.title}</option>)}</select></label>
-    <button className="five-reset" onClick={()=>jump('quote')}>リセット</button>
-  </div>
+  const heading=unknown?'出庫結果を確認する':unselected?'担当する便を選び直す':stale?'旧版を開いています':step.title
+  const stage=stageNames[current.stage-1]
   return <div className="five-root">
-    {tray}
-    <div className="five-frame">
-      <aside>
-        <div className="five-brand"><span>BAO</span> Connect</div>
-        <div className="five-actor"><b>{roleName(viewer)}</b><small>{whoLabel[viewer]}</small></div>
-        <Tabs tab={tab} go={go}/>
-        <div className="five-side-info">
-          <span>確認中の案件</span><b>BA-0350</b>
-          <span>紙カップ 350 mL</span>
-          <button type="button" onClick={()=>go(primary,true)}>作業一覧を見る</button>
-        </div>
+    <Guide state={{...state,index}} jump={jump} open={()=>open('menu')}/>
+    <div className="five-shell">
+      <aside className="five-side">
+        <div className="five-side-case"><span>案件 BA-0350</span><strong>紙カップ 350 mL</strong></div>
+        <Route index={index} jump={jump} disabled={issue}/>
+        <button className="five-restart" disabled={issue} onClick={()=>jump(0)}><RotateCcw/>最初から見る</button>
       </aside>
       <main>
-        <div className="five-crumb">
-          <button type="button" onClick={()=>go(primary,true)}>担当の作業</button>
-          {!listing&&<><span aria-hidden="true">／</span><button onClick={()=>go(primary)}>BA-0350</button></>}
-          <div><Badge actor={viewer}/></div>
-        </div>
-        <div className="five-heading">
-          <div><h1 ref={top} tabIndex={-1}>{viewTitle}</h1>
-          <p>{operator?'青葉珈琲　／　':''}紙カップ 350 mL　·　工程 {step.stage} / 9</p></div>
-          {showDesk&&<span className={'five-pill '+(interrupted||end?'warn':'')}>{receipt?'記録済み':status}</span>}
-        </div>
-        {tab===tabs[2]?<History state={state}/>:tab===tabs[1]?<Timeline state={state} back={()=>go(primary)}/>:
-          listing?<section className="five-box five-list">
-            <span className="five-caption">表示中 1件</span><h2>BA-0350　紙カップ 350 mL</h2>
-            {selected&&!unknown&&<b>{step.title}　／　{step.due}</b>}
-            {showUnknown&&<b>出庫の結果を照会　／　依頼 R-10</b>}
-            {selected&&index===point('quote')&&<Packing/>}
-            <button className="five-primary" onClick={()=>go(primary)}>{selected&&!unknown?'この作業を開く':'状況を見る'}</button>
-          </section>:
-          <div className="five-page">
-            {showUnknown?<section className="five-box five-wait">
-              <span className="five-pill warn">結果が不明です</span>
-              <h2>再出庫せず、依頼 R-10 を確認</h2>
-              <p>保存後に通信が途切れました。追加依頼できる数は出庫の前後とも30個です。依頼番号で出庫記録を確認してください。</p>
-              <button className="five-primary" onClick={()=>{set({...state,unknown:false});done(true);focus()}}>同じ依頼の記録を照会する</button>
-            </section>:receipt&&previous?<section className="five-box five-wait" role="status">
-              <span className="five-caption">{previous.ref}　／　{roleName(previous.owner)}</span><h2>{previous.done}</h2>
-              {end?<p>出庫記録は1件、−10個。帳簿在庫30個、確保0個、追加依頼可30個。実箱数と顧客の受領は未確認です。</p>:
-                <p>次は{roleName(step.owner)}が「{step.title}」を担当します。</p>}
-              {end&&<p>次は運営が納品との対応を確認します。</p>}
-              <button className="five-primary" onClick={()=>switchTo(step.owner)}>
-                {selected?'次の作業へ':roleName(step.owner)+'の見本を見る'}</button>
-            </section>:!selected||unknown?<section className="five-box five-wait">
-              <h2>今、あなたの作業はありません</h2>
-              <p>{operator||viewer==='顧客'?roleName(owner)+'の確認を待っています。':'新しい担当作業が届いたら、ここに表示します。'}</p>
-              <button className="five-primary" onClick={()=>switchTo(owner)}>{roleName(owner)}の見本を見る</button>
-            </section>:<>
-              <section className="five-box five-work">
-                <div className="five-due"><span>{roleName(viewer)}{next&&next.owner!==viewer?' → '+roleName(next.owner):'の作業'}</span><b>{step.due}{!end&&' まで'}</b></div>
-                <p>{stale?'古い見積 Q-01 を開いています。回答は引き継がれません。最新の差分を確認してください。':
-                  unselected?'再ログイン後に便を特定できませんでした。数量は同じです。割り当てられた便を確認してください。':step.note}</p>
-                {unselected?<div className="five-choice"><span>第1便 D-01　20個　記録済み</span>
-                  <button className="five-primary" onClick={()=>set({...state,unselected:false})}>第2便 D-02　20個を開く</button></div>:
-                  <Detail state={state} cup={cup}/>}
-                {end&&help&&<div className="five-stop" role="status">入庫明細と出庫依頼、納品先の受領控えを運営が確認します。発注・便・数量が一致するまで検収、精算、再注文は保留です。</div>}
-                {step.id==='release'&&<label className="five-attest five-fault"><input type="checkbox" checked={lost} onChange={e=>interrupt(e.target.checked)}/>見本で出庫直後の通信切れを試す</label>}
-                {!unselected&&<div className="five-actions">
-                  {stale?<button className="five-primary" onClick={()=>set({...state,stale:false})}>最新の見積 Q-02 に戻る</button>:
-                  end?<button className="five-primary" onClick={()=>explain(!help)}>{help?'確認方法を閉じる':step.action}</button>:
-                  <button className="five-primary" disabled={!task.canStart} onClick={()=>ask(true)}>{step.action}</button>}
-                  {['quote','agree'].includes(step.id)&&!stale&&<button className="five-secondary" onClick={()=>set({...state,stale:true})}>旧版を開く</button>}
-                  {step.id==='export'&&<button className="five-secondary" onClick={()=>set({...state,unselected:true})}>中断からの再開を試す</button>}
-                </div>}
-              </section>
-              <div className="five-rail">
-                <section className="five-box five-now">
-                  <div><span>現在の工程</span><b>{stageNames[step.stage-1].label}</b></div>
-                  <div className="five-bar" aria-hidden="true">{stageNames.map(s=><i key={s.n} data-status={s.n===step.stage?'now':s.n<step.stage?'past':'next'}/>)}</div>
-                  <button onClick={()=>go(tabs[1])}>進行状況を見る</button>
-                </section>
-                <section className="five-box five-next">
-                  <h2>{end?'保留中':'引き継ぎ先'}</h2>
-                  {next?<><Badge actor={next.owner}/><p>{next.title}</p></>:<p>倉庫分の検収記録が必要です。</p>}
-                </section>
-                {receipts[0]&&<section className="five-box five-recent">
-                  <h2>直前の記録</h2><b>{receipts[0].done}</b><small>{receipts[0].ref}</small>
-                  <button onClick={()=>go(tabs[2])}>履歴を開く</button>
-                </section>}
-              </div>
-            </>}
+        <header className="five-header">
+          <div><Badge actor={viewer}/><ChevronRight size={14} aria-hidden/><span>{desks[viewer]}</span></div>
+          <button className="five-archive" onClick={()=>open('history')}><History/>確認の履歴</button>
+        </header>
+        <div className="five-body" key={current.id+(issue?'hold':'active')}>
+          <div className="five-stage">
+            <span><b>工程 {stage.n} / 9</b>{stage.label}</span>
+            <span><Clock3/>{current.due}{!end&&'まで'}</span>
+          </div>
+          <div className="five-incoming" role="status">
+            {issue?<AlertCircle/>:handed?<Check/>:<FileText/>}
+            {unknown?'出庫直後に通信が切れました':stale?'見積 Q-01 は更新されています':unselected?'再開した発注に便の指定がありません':incoming[current.id]}
+          </div>
+          <h1 ref={title} tabIndex={-1}>{heading}</h1>
+          {unknown?<section className="five-problem">
+            <b>依頼 R-10　出庫結果は未確認</b>
+            <p>もう一度出庫せず、この依頼の記録を確認してください。追加依頼できる数は出庫の前後とも30個です。</p>
+            <button className="work-primary" onClick={()=>update(openScene('holdProof'),true)}>同じ依頼の記録を照会する</button>
+          </section>:unselected?<section className="five-problem">
+            <p>どちらも20個入り1箱です。許可書と同じ便を開いてください。</p>
+            <small>第1便 D-01　20個　記録済み</small>
+            <button className="work-primary" onClick={()=>update({...state,unselected:false})}>第2便 D-02　20個を開く</button>
+          </section>:<section className="five-work" aria-label={roleName(viewer)+'の作業'}>
+            <p className="five-note">{stale?'旧版では回答できません。変更後の箱数を確認してください。':step.note}</p>
+            <Detail state={state} cup={cup}/>
+            {step.id==='release'&&<label className="five-attest"><input type="checkbox" checked={lost}
+              onChange={e=>interrupt(e.target.checked)}/>出庫直後の通信切れを試す</label>}
+            {end&&<div role="status" className="five-stop">
+              <b><AlertCircle size={17}/> 顧客の検収待ち</b>
+              <p>運営が出庫依頼と配送先の受領控えを照合するまで、検収・精算・再注文は保留です。</p>
+              {help&&<p>依頼 R-10、出庫10個の記録、納品先と便の番号を確認します。直送した60個の受領記録は使えません。</p>}
+            </div>}
+            <div className="five-actions">
+              {['quote','agree'].includes(step.id)&&!stale&&<button type="button" className="five-secondary"
+                onClick={()=>update({...state,stale:true})}>旧版を開く</button>}
+              {step.id==='export'&&<button className="five-secondary" onClick={()=>update({...state,unselected:true})}>再開を試す</button>}
+              {end&&<button className="five-secondary" onClick={()=>explain(!help)}>{help?'閉じる':step.action}</button>}
+              {stale?<button className="work-primary" onClick={()=>update({...state,stale:false})}>最新の見積 Q-02 に戻る</button>
+                :end?<button className="work-primary" onClick={()=>jump(0)}>相談の受付に戻る</button>
+                :<button type="button" className="work-primary" disabled={!canStart}
+                  onClick={()=>step.check||['quote','request','hold','rfq','firstProof'].includes(step.id)||step.id==='spec'
+                    ?open('confirm'):submit(step.id,false)}>{step.action}<ArrowRight aria-hidden/></button>}
+            </div>
+          </section>}
+          {!issue&&next&&<div className="five-handoff">
+            <span>次の画面</span><div><Badge actor={next.owner}/><ChevronRight aria-hidden/>{next.title}</div>
           </div>}
-        <footer>合成データ　／　期限は日本時間の例です。実際の注文や送信は行いません。</footer>
+          <p className="five-disclaimer">BA-0350 <span>・　操作見本　実際の送信・保存はありません</span><span>・　画面の移動はキーボードの ← → でもできます</span></p>
+        </div>
       </main>
     </div>
-    {confirm&&<Confirm state={state} submit={submit} cancel={()=>ask(false)}/>}
+    {overlay==='menu'&&<WorkDialog title="画面一覧" close={close}><List index={index} jump={jump}/></WorkDialog>}
+    {overlay==='history'&&<WorkDialog title="確認の履歴" close={close}><HistoryPane state={state}/></WorkDialog>}
+    {overlay==='confirm'&&<Confirm state={state} submit={submit} cancel={close}/>}
   </div>
 }
