@@ -12,6 +12,6 @@ diff --git a/src/components/portal/client-portal.tsx b/src/components/portal/cli
                    <small>{[i.item_code,i.warehouse_name,i.location_note].filter(Boolean).join(' ・ ')}</small>
 -                  <StockItemUsage actorId={actorId} clientId={clientId} item={i}/>
 +                  <StockItemUsage actorId={actorId} clientId={clientId} item={i}
-+                    art={i.item_name==='合成カップ'?<StockSampleArt/>:undefined}/>
++                    art={items.length===1&&!i.thumbnail_url&&i.unit==='個'&&i.item_name==='紙カップ / 350ml入り / 紙 / 1色 (標準)'?<StockSampleArt/>:undefined}/>
                  </div>
                </div>

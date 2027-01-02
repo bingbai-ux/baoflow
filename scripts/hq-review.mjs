@@ -264,7 +264,7 @@ try{
     if(usage){
       // Keep the approved entry independent from its private, temporary
       // issuer. A normal inventory row never imports the sample artwork.
-      checks.push(['usage-sample','src/components/portal/client-portal.tsx','c4ecdc222bfff38d4997c6fbb79d293a2a29f12f','07bd834137144baa0bcaf9a04f33b3aa9f5f2e15'])
+      checks.push(['usage-sample','src/components/portal/client-portal.tsx','c4ecdc222bfff38d4997c6fbb79d293a2a29f12f','e7634c2dd541856e9044d989a232e5d8aa75bdb5'])
       checks.push(['usage-issuer','src/lib/commerce/stock-action.ts','22fc7376f1dfa4ca92fb6b01528274e0bc1a626c','4f17dd445c2518b90f2f9323885c676f51bb2c54'])
     }
     if(stock){

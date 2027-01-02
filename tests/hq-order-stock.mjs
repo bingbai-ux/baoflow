@@ -3,6 +3,8 @@
 // The separate --supply pair sends both approved orders to the warehouse.
 import {randomUUID} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
+import {readPackingCheck} from '../src/lib/product/packing-check.ts'
+import {readCaseShipment} from '../src/lib/product/shipment.ts'
 import {bindPortalReorder} from '../src/lib/commerce/portal-reorder.ts'
 import {readPartialDelivery,readDeliveredSource} from '../src/lib/commerce/delivered-source.ts'
 import {assignedAgreement} from '../src/lib/finance/factory-receipts.ts'
@@ -88,6 +90,10 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
     check(same(view,{state:'read',orderId,unit:'個',ordered:100,directPlanned:60,inboundBooked:booked,
       unallocated:40-booked,preparation:onFile(itemId)}) && view.unallocated>=20,
       'assigned sales must see the same frozen line and remaining units after '+booked)
+    const packing=await readPackingCheck(staff,{id:dealId,order:orderId})
+    check(packing.state==='match' && packing.unit===view.unit && packing.requested===20 &&
+      packing.reply===20 && packing.ordered===20 && !packing.manufacture && !packing.purchase,
+      'the cup request, factory reply and signed purchase must agree on 20 per carton')
     return view.preparation
   }
   async function assignment(booked){
@@ -147,6 +153,34 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
     held(await readPurchaseInboundAllocation(staff,dealId,uuid()))
     for(const db of [client,colleague,foreign])held(await readPurchaseInboundAllocation(db,dealId,orderId,'prepare'))
   }
+  // Compare the named bookings with the three direct cartons on this case.
+  // Only a matching booking line supplies its expected number of cartons.
+  const arrivals=new Map()
+  async function shipmentProgress(){
+    const review=await readCaseShipment(staff,{id:dealId,order:orderId})
+    check(review.state==='read' && review.orders.length===1 && review.selected?.orderId===orderId &&
+      review.selected.state==='held' && !review.schedule.acceptedOn && review.schedule.partial,
+      'same purchase and partial delivery calendar at '+arrivals.size+' bookings')
+    const [po]=review.orders
+    check(po.orderId===orderId && po.unit==='個' && po.quantity===100 && po.specRevision===order.spec_revision &&
+      po.unallocated===40-20*arrivals.size && po.plans.length===3 &&
+      po.plans.every(p=>p.quantity===20 && p.accepted===20) && po.warehouse.length===arrivals.size,
+      'same version, three direct cartons and separate warehouse destinations')
+    const routes=review.selected.routes.filter(route=>route.kind==='warehouse')
+    check(routes.length===arrivals.size && routes.every(route=>route.packing?.cartons===1 && route.quantity===20 &&
+      !route.approved && !route.acceptedOn),'planned cartons only, no new delivery or inspection')
+    for(const [id,received] of arrivals){
+      const found=po.warehouse.filter(w=>w.id===id)
+      check(found.length===1 && found[0].expected===20 && found[0].received===received &&
+        routes.filter(route=>route.id===id).length===1,'named receipt agrees with the selected route')
+    }
+    // Do not hide an outstanding assigned job with a generic suggestion.
+    const action=po.unallocated?'配送・入庫の未手配分を確認':
+      po.warehouse.some(w=>w.received===null)?'倉庫の入庫予定と実績を照合':'倉庫から先の引渡記録を照合'
+    if(!review.handoff)check(review.next===action,'partial order must point to its open task')
+    console.log('PASS HQ signed shipment / booked',arrivals.size*20,'unallocated',po.unallocated,
+      'received',po.warehouse.filter(w=>w.received===20).length*20,review.handoff?'assigned task':action)
+  }
   // #9 may book the second consignment against an item created by the
   // first receipt. Neither a missing plan nor a booked plan is an arrival.
   async function receive(itemId){
@@ -166,6 +200,9 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
       if(!itemId)held(next)
       else check(next.state==='read' && next.unallocated===0 && next.preparation===null,
         'no further booking after the second plan')
+      check(!arrivals.has(shipmentId),'new consignment ID')
+      arrivals.set(shipmentId,null)
+      await shipmentProgress()
       console.log('PASS HQ booking / prior to receipt, observed clock offset ms',ahead)
     }
     const receipt=()=>read(staff.from('inbound_shipment_items')
@@ -199,6 +236,11 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
     check((await post()).success && (await post()).success,'idempotent inbound confirmation')
     const arrived=await receipt()
     check(arrived.item_id && arrived.received_quantity===20 && arrived.received_cartons===1,'posted receipt')
+    if(warehouse){
+      check(arrivals.get(shipmentId)===null,'one receipt for this booking')
+      arrivals.set(shipmentId,20)
+      await shipmentProgress()
+    }
     return arrived.item_id
   }
   const item=await receive()
