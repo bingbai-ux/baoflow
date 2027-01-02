@@ -217,14 +217,24 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
       stage='第1便のリンクを再読込しても第2便を保留'
       await page.reload()
       for (const readAgain of [false,true]) {
+        const phase=readAgain?'再照会後':'再読込後'
+        stage=phase+'の保留案内'
         if (readAgain) await view.getByRole('button',{name:'履歴を読み直す',exact:true}).click()
         await expect(view.getByRole('alert')).toContainText('元の受付は未確認です。再入力は保留中です。')
+        stage=phase+'の便と元リンク'
         await expect(page).toHaveURL(origin+path)
         await expect(selected).toHaveValue(plan.id)
         await expect(selected).toBeDisabled()
-        await expect(view.getByRole('heading',{level:3})).toContainText(plan.shipping_ref+'・')
+        // A separate heading labels the next export task, even while disabled.
+        stage=phase+'の便名と明細'
+        const headings=view.getByRole('heading',{level:3})
+        await expect(headings.filter({hasText:plan.shipping_ref+'・'}))
+          .toContainText(plan.shipping_ref+'・'+plan.quantity+'個・'+plan.cartons+'箱 ／ 船便')
+        await expect(headings.filter({hasText:entry.shipping_ref+'・'})).toHaveCount(0)
+        stage=phase+'の再入力停止'
         await expect(view.locator('form :enabled')).toHaveCount(0)
         await expect(view.getByRole('status').filter({hasText:'記録しました。'})).toHaveCount(0)
+        stage=phase+'の原本不変'
         expect(await reports(assigned,actor,kind,2)).toEqual(original)
       }
     } else {
