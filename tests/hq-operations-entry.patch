@@ -1,16 +1,9 @@
-diff --git a/src/app/(main)/deals/[id]/page.tsx b/src/app/(main)/deals/[id]/page.tsx
---- a/src/app/(main)/deals/[id]/page.tsx
-+++ b/src/app/(main)/deals/[id]/page.tsx
-@@ -29,4 +29,5 @@
- import { CampaignLedger } from '@/components/growth/campaign-summary'
- import { casePublications } from '@/lib/growth/case-publications'
-+import { operationExercise } from '../../../../../tests/hq-operations-source.mjs'
- import { CaseIntake } from '@/lib/growth/case-intake'
- import { approvedAmount, waitingLabel } from '@/lib/deals/case-workspace'
-@@ -239,5 +240,5 @@
-           <div className="case-settings">
-             <Link href={`/deals/${id}/edit`}>案件を編集</Link>
--            {!deal.archived_at&&<CaseIntake dealId={id} actor={user.id}/>}
-+            {!deal.archived_at&&<CaseIntake dealId={id} actor={user.id} operations={operationExercise(user.id,id)}/>}
-             <details><summary>連絡待ちの設定</summary>
-               <div className="manual-wait">{deal.archived_at ? waitingLabel(deal.waiting_on) : <WaitingOnBadge dealId={deal.id} value={deal.waiting_on} />}
+diff --git a/src/lib/growth/case-operations.ts b/src/lib/growth/case-operations.ts
+--- a/src/lib/growth/case-operations.ts
++++ b/src/lib/growth/case-operations.ts
+@@ -3,3 +3,4 @@
+ // Server configuration only. Leave unset until the appointment owner is
+ // connected. Once connected it must explicitly select each ordinary case.
+-export const caseOperationSource:CaseOperationSource|null=null
++import {operationExercise} from '../../../tests/hq-operations-source.mjs'
++export const caseOperationSource:CaseOperationSource=operationExercise

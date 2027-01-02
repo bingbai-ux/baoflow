@@ -22,11 +22,13 @@ const supply=supplyScreen||process.argv.length===3 && process.argv[2]==='--suppl
 const clock='tests/local/hq-pair-close.mjs'
 const integrated=business||supply
 const screens=[
+  ['src/lib/growth/case-operations.ts',operationsScreen?'b755ab9b54da4399713131969ceb42eda2c258a1':'ba66da694ed3bb7af70a5b4bda039ee4deea3502'],
+  ['src/lib/finance/settlement-check.tsx',collectionsScreen?'292257496d50c352830fc5f67e0c8da6255941ab':'c98337b757a5f6a3ee820789e3985745aa9a7ce7'],
   ['src/components/portal/client-portal.tsx','c4ecdc222bfff38d4997c6fbb79d293a2a29f12f'],
   ['src/lib/growth/case-publications.ts','e3ec61ce240510c4b99d282a51b6e00a1ee2dd85'],
-  ['src/app/(main)/deals/[id]/page.tsx',operationsScreen?'3a7b06c472c63f9f359c7ee6fb4ebbc424755ec7':'9c333078a2421d47bdce1497f933b69063867a38'],
+  ['src/app/(main)/deals/[id]/page.tsx','9c333078a2421d47bdce1497f933b69063867a38'],
   ['src/app/(main)/deals/[id]/production/page.tsx',supplyScreen?'9c1afa957f3161852c854c08a624e0b8a3648fc4':'38672732de30e48d1db9ebdbed85a3189eb60a93'],
-  ['src/app/(main)/deals/[id]/settlement/page.tsx',supplierScreen?'378759287f563847d1a7de7798b02dc1f33b4549':collectionsScreen?'e84b66af5889e723dc165d348222062a5315e816':'057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
+  ['src/app/(main)/deals/[id]/settlement/page.tsx',supplierScreen?'378759287f563847d1a7de7798b02dc1f33b4549':'057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
 ]
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
 if((process.argv.length!==2 && !film && !integrated) || process.env.BAO_TEST_STACK!=='isolated' ||
@@ -505,6 +507,8 @@ function adminCase(){
   expect(date()).toBe(dayAtStart)
   console.log('HQ local database day / default '+observed+' Japan '+dayAtStart+
     (observed===dayAtStart?' same calendar day, timezone unproved':' DIFFERENT, default finance date unresolved'))
+  const {tsImport:loadClock}=await import('tsx/esm/api')
+  const {withInvoiceClock}=await loadClock(resolve(testInfo.file,'../../hq-checkout-session.mjs'),testInfo.file)
   const invoice=await readCaseCollections(staff,dealId,date(),null)
   expect(invoice).toMatchObject({state:'held',invoice:{totalJpy,upfrontJpy:5573,balanceJpy:0,
     netJpy:5573,pendingReports:0},payment:null})
@@ -548,7 +552,7 @@ function adminCase(){
     const cwd=process.cwd()
     try{
       process.chdir(${JSON.stringify(root)})
-      await withCollectionScreen({key,report,request:{...request,method:'checkout'}},async(status:string)=>{
+      await withCollectionScreen({key,report,staff,withInvoiceClock,request:{...request,method:'checkout'}},async(status:string)=>{
         await view(detail+'/settlement')
         const item=page.locator('details').filter({has:page.getByText('前払・残額と入出金を照合',{exact:true})})
         await expect(item.locator('summary')).toBeVisible()
@@ -601,8 +605,6 @@ ${factory}
   expect(settlement).toMatchObject({state:'held',review:null,canPay:false,canRetry:false,canPost:false,
     purchase:{agreedUsd:'10.0000',reportedUsd:'10.0000',receivedUsd:'10.0000'}})
   expect((await readPurchaseSettlement(client,picked,date(),null)).purchase).toBeNull()
-  const {tsImport:loadClock}=await import('tsx/esm/api')
-  const {withInvoiceClock}=await loadClock(resolve(testInfo.file,'../../hq-checkout-session.mjs'),testInfo.file)
   ${supplierScreen?'const showSupplier=':''}await (async()=>{
     const cwd=process.cwd()
     try{

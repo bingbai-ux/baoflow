@@ -14,13 +14,13 @@ function sample(file){
   return {body:readFileSync(file,'utf8'),inode:stat.ino,changed:stat.ctimeMs}
 }
 
-/** @returns {import('../src/lib/growth/operations-sales.ts').CaseOperations|null|undefined} */
+/** @returns {import('../src/lib/growth/operations-sales.ts').CaseOperations|null|'ordinary'} */
 export function operationExercise(actorId,dealId){
   try{
     const file=operationPath(),initial=sample(file)
     // Only absence of a fixture selects the ordinary #9 page. Invalid,
     // missing-scope and unreadable records never switch back to sales.
-    if(initial===undefined)return undefined
+    if(initial===undefined)return 'ordinary'
     const {assignment:a,stopped}=JSON.parse(initial.body)
     if(typeof stopped!=='boolean'||a.state!=='pending'||a.revision!=='isolated-operation-1'||
        ![actorId,dealId,a.clientId,a.requestId,a.taskId].every(uuid)||a.dealId!==dealId||

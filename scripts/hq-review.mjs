@@ -222,13 +222,17 @@ try{
       // Approved R100 and R105 entries are independent. No fixture or
       // private source can be selected by a query or a browser action.
       assert.equal(git(['rev-parse',tree+':src/lib/growth/case-publications.ts']),'e3ec61ce240510c4b99d282a51b6e00a1ee2dd85')
+      // The normal pages resolve the staff appointment and invoice provider
+      // themselves. Only an isolated selection can supply a test publication.
+      assert.equal(git(['rev-parse',tree+':src/lib/growth/case-operations.ts']),'ba66da694ed3bb7af70a5b4bda039ee4deea3502')
+      assert.equal(git(['rev-parse',tree+':src/lib/finance/settlement-check.tsx']),'c98337b757a5f6a3ee820789e3985745aa9a7ce7')
+      assert.equal(git(['rev-parse',tree+':src/lib/product/print-upload.ts']),'a2b21af6f0b8516a4bef1f2ca8ae5925694b3e6c')
       checks.push(['creative-entry','src/app/(main)/deals/[id]/page.tsx',
         '239211d86c88036ef43351a4efc5034706a2d895','9c333078a2421d47bdce1497f933b69063867a38'])
       checks.push(['purchase-check','src/app/(main)/deals/[id]/production/page.tsx','1d01cb6bb8032601ace613bf54619153a5626d8e','38672732de30e48d1db9ebdbed85a3189eb60a93'])
       checks.push(['payment-status','src/app/(main)/deals/[id]/settlement/page.tsx','aa9581dd55f1f3adce8cabfda266bac9a9cd0006','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'])
     }
-    if(operations)checks.push(['operations-entry','src/app/(main)/deals/[id]/page.tsx',
-      '9c333078a2421d47bdce1497f933b69063867a38','3a7b06c472c63f9f359c7ee6fb4ebbc424755ec7'])
+    if(operations)checks.push(['operations-entry','src/lib/growth/case-operations.ts','ba66da694ed3bb7af70a5b4bda039ee4deea3502','b755ab9b54da4399713131969ceb42eda2c258a1'])
     if(factory)checks.push(['factory-screen','src/app/(main)/deals/[id]/production/page.tsx',
       '38672732de30e48d1db9ebdbed85a3189eb60a93','538f84a1f49e1121b366cc1bc79786fe09c6d11e'])
     if(supplier)checks.push(['supplier-screen','src/app/(main)/deals/[id]/settlement/page.tsx',
@@ -247,11 +251,7 @@ try{
           assert.ok(verifier.includes("git('hash-object','"+path+"')==='"+hash+"'"),'Mismatched case reader pin')
       }
     }
-    if(collections){
-      // Only this isolated review supplies a synthetic payment reader.
-      checks.push(['payment-source','src/app/(main)/deals/[id]/settlement/page.tsx',
-        '057c5bef236fa6dd9b0dcc9ecc0e3a108e274988','e84b66af5889e723dc165d348222062a5315e816'])
-    }
+    if(collections)checks.push(['payment-source','src/lib/finance/settlement-check.tsx','c98337b757a5f6a3ee820789e3985745aa9a7ce7','292257496d50c352830fc5f67e0c8da6255941ab'])
     if(trial)checks.push(['usage-trial','src/lib/commerce/stock-action.ts',
       '22fc7376f1dfa4ca92fb6b01528274e0bc1a626c','78c9184736a08f84be8f04614f67ee1461c71918'])
     if(usage){
@@ -270,7 +270,8 @@ try{
       '04d245e649853d6ef2e032afbc7b9e2ad140373c','d333328200c108018008b5ab95f317c425651c76'])
     if(printing){
       assert.equal(git(['rev-parse',phase1+':src/app/external/packaging-file/route.ts']),'4c45de19130207baf66bbce3add623f25f19c0f5')
-      checks.push(['print-route','src/app/external/packaging-file/route.ts','4c45de19130207baf66bbce3add623f25f19c0f5','223ada400875eddb273cf6a1f8130b47de5f11cb'])
+      checks.push(['print-route','src/app/external/packaging-file/route.ts','4c45de19130207baf66bbce3add623f25f19c0f5','775997f10fdee71bccf20443b74e188234af6823'])
+      checks.push(['print-issuer','src/lib/product/print-upload.ts','a2b21af6f0b8516a4bef1f2ca8ae5925694b3e6c','421d255123b203db5d0dec91f7438214adca8e4f'])
     }
     if(purchase){
       // The private test transport is never imported by an ordinary build.

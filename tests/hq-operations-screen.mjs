@@ -13,7 +13,7 @@ export async function verifyOperationsScreen({page,staff,dealId,taskId,reopen,fa
   const {data:session,error}=await staff.auth.getUser()
   assert.ok(!error&&session.user?.id)
   const actorId=session.user.id
-  assert.equal(operationExercise(actorId,dealId),undefined)
+  assert.equal(operationExercise(actorId,dealId),'ordinary')
   async function work(){
     const {data,error}=await staff.rpc('phase1_handoff_details',
       {p_deal_id:dealId,p_audience:'staff',p_before:null})

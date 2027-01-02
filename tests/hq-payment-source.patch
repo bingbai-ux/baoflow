@@ -1,9 +1,11 @@
-diff --git a/src/app/(main)/deals/[id]/settlement/page.tsx b/src/app/(main)/deals/[id]/settlement/page.tsx
---- a/src/app/(main)/deals/[id]/settlement/page.tsx
-+++ b/src/app/(main)/deals/[id]/settlement/page.tsx
-@@ -1,4 +1,4 @@
- import Link from 'next/link'
--import { SettlementCheck } from '@/lib/finance/settlement-check'
-+import { SettlementCheck } from '../../../../../../tests/hq-collection-screen.mjs'
- import {ClientFinanceCorrections,type FinanceState} from '@/components/deals/client-finance-corrections'
- import {notFound,redirect} from 'next/navigation'
+diff --git a/src/lib/finance/settlement-check.tsx b/src/lib/finance/settlement-check.tsx
+--- a/src/lib/finance/settlement-check.tsx
++++ b/src/lib/finance/settlement-check.tsx
+@@ -13,5 +13,6 @@
+ // Server configuration only. Never resolve by deal alone or share a previous
+ // invoice's sources across requests. No production owner is configured yet.
+-const settlementOwners:SettlementResolver|null=null
++import {exercise} from '../../../tests/hq-collection-screen.mjs'
++const settlementOwners:SettlementResolver=exercise
+
+ function mixed(owners:Owners|null|undefined){

@@ -1,0 +1,11 @@
+diff --git a/src/lib/product/print-upload.ts b/src/lib/product/print-upload.ts
+--- a/src/lib/product/print-upload.ts
++++ b/src/lib/product/print-upload.ts
+@@ -26,5 +26,6 @@
+ export type ResolvePrintUpload=(db:SupabaseClient,receipt:Receipt)=>Promise<Reviewed|'ordinary'|null>
+
+-export const printUploadSource: ResolvePrintUpload | null = null
++import {resolvePrintUpload} from '../../../tests/product-print-source'
++export const printUploadSource: ResolvePrintUpload = resolvePrintUpload
+ type Download=()=>Promise<{data:Blob|null;error:unknown}>
+ type Registration=Readonly<{data:unknown;error:unknown}>

@@ -1,9 +1,10 @@
 // Opt-in exercise only. The owner component resolves the authenticated
 // administrator, current invoice and recorded receipts itself. No webhook,
 // keys or real provider connections are configured here.
-import {existsSync,lstatSync,readFileSync,writeFileSync,unlinkSync} from 'node:fs'
+import {chmodSync,existsSync,lstatSync,readFileSync,writeFileSync,unlinkSync} from 'node:fs'
+import {createConnection,createServer} from 'node:net'
+import {once} from 'node:events'
 import {issuerPath} from './hq-portal-issuer.mjs'
-import {SettlementCheck as OwnerCheck} from '../src/lib/finance/settlement-check.tsx'
 import {CollectionObservations} from '../src/lib/finance/collections.ts'
 import {stableSnapshot} from '../src/lib/finance/check.ts'
 import {paidAttempt,reported} from '../src/lib/finance/exercise.ts'
@@ -51,7 +52,48 @@ async function publish(key,asOf,report,requestId,status){
     periods:snapshot(await closing.periods()),corrections:snapshot(await closing.corrections())}
 }
 
-export async function withCollectionScreen({key,request,report},inspect){
+// The existing invoice reader belongs to the authenticated test runner.
+// The temporary server can only request a fresh date for this one invoice.
+// It receives no SQL, login, account data or way to select another case.
+const datePath=()=>issuerPath().replace('bao-check-','bao-clock-')
+async function observeInvoice(key,clock,inspect,requireRecheck){
+  const file=datePath()
+  let failed=false,reads=0
+  const server=createServer(socket=>{
+    socket.on('error',()=>{failed=true;socket.destroy()})
+    socket.setTimeout(5000,()=>socket.destroy())
+    clock.sample(key).then(row=>{
+      if(!row||row.invalidated.aborted||stableSnapshot(row.key)!==stableSnapshot(key))throw Error('Unverified invoice')
+      reads++
+      const {databaseDay,observedAt}=row
+      socket.end(JSON.stringify({key,databaseDay,observedAt}))
+    }).catch(()=>{failed=true;socket.destroy()})
+  })
+  server.listen(file)
+  await once(server,'listening')
+  try{
+    chmodSync(file,0o600)
+    await inspect()
+    if(failed||reads<(requireRecheck?2:1))throw Error('Missing assigned invoice date or final recheck')
+  }finally{await new Promise(resolve=>server.close(resolve))}
+}
+async function readDate(selected,invalidated){
+  const file=datePath(),stat=lstatSync(file)
+  if(!stat.isSocket()||stat.uid!==process.getuid?.()||(stat.mode&0o077)||invalidated.aborted)return null
+  const socket=createConnection(file)
+  socket.setTimeout(5000,()=>socket.destroy())
+  try{
+    let message=''
+    for await(const chunk of socket){
+      message+=chunk.toString()
+      if(message.length>4096)return null
+    }
+    const row=JSON.parse(message)
+    return invalidated.aborted||stableSnapshot(row.key)!==stableSnapshot(selected)?null:{...row,invalidated}
+  }finally{socket.destroy()}
+}
+
+export async function withCollectionScreen({key,request,report,staff,withInvoiceClock},inspect){
   if(report.packet_id!==key.invoiceId||report.amount_jpy!==request.expectedJpy||
     report.status!=='confirmed'||request.order.dealId!==key.dealId||request.method!=='checkout')
     throw Error('Expected one assigned synthetic invoice')
@@ -81,7 +123,10 @@ export async function withCollectionScreen({key,request,report},inspect){
     const input=JSON.stringify({status,asOf,original,grant,deliveries,receipts,records})
     if(existsSync(path(!corrected)))throw Error('Ambiguous invoice examples')
     writeFileSync(file,input,{flag:'wx',mode:0o600})
-    try{await inspect(status)}finally{
+    try{
+      if(corrected)await inspect(status)
+      else await withInvoiceClock(staff,key,clock=>observeInvoice(key,clock,()=>inspect(status),status==='booked'))
+    }finally{
       if(sample(corrected)!==input)throw Error('The isolated payment history changed')
       unlinkSync(file)
     }
@@ -90,7 +135,7 @@ export async function withCollectionScreen({key,request,report},inspect){
 
 // The simulated verifier can resolve only exact local deliveries. Real
 // transport verification and approval remain with the external owner.
-function exercise(){
+export function exercise(assigned,day){
   const unposted=existsSync(path(true))
   const guard=new AbortController(),{signal:invalidated}=guard
   let body,fixture
@@ -98,6 +143,7 @@ function exercise(){
     if(!body||sample(unposted)!==body)guard.abort()
     return !invalidated.aborted
   }
+  const calendar={sample:key=>readDate(key,invalidated)}
   const same=(a,b)=>stableSnapshot(a)===stableSnapshot(b)
   const provider={
     nowMs:Date.now,
@@ -105,7 +151,7 @@ function exercise(){
       body=sample(unposted)
       fixture=JSON.parse(body)
       const {original,status}=fixture
-      if(!same(key,original.key)||asOf!==fixture.asOf||(status==='current')!==unposted||
+      if(!same(assigned,key)||day!==asOf||!same(key,original.key)||asOf!==fixture.asOf||(status==='current')!==unposted||
         !['withdrawn','mismatch','booked','current'].includes(status))return null
       const observations=new CollectionObservations(original.history[0].entries[0].request.order)
       return {key,asOf,revision:original.revision,requestIds:original.requestIds,observations,invalidated,
@@ -132,10 +178,6 @@ function exercise(){
     return {...row,invalidated:row.invalidated?AbortSignal.abort():invalidated}
   }
   if(unposted)return {provider,bank:{statements:read('statements')}}
-  return {provider,bank:{credits:read('credits')},accounting:{journals:read('journals')},
+  return {calendar,provider,bank:{credits:read('credits')},accounting:{journals:read('journals')},
     closing:{approvals:read('approvals'),periods:read('periods'),corrections:read('corrections')}}
-}
-
-export async function SettlementCheck({db,dealId}){
-  return OwnerCheck({db,dealId,owners:exercise()})
 }
