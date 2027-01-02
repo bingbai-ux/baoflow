@@ -13,58 +13,66 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
  export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
 -  writerLogin:Identify,reviewLogin:Identify,directorLogin:Identify,revise=false,
 +  writerLogin:Identify,reviewLogin:Identify,directorLogin:Identify,revise:boolean,assigned:{
-+    prepare(scope:object):Promise<void>;backend():ExerciseDB;restart():Promise<void>;issuerSignal:AbortSignal
++    prepare(scope:object):Promise<void>;checkQuotaSource():Promise<void>;backend():ExerciseDB;restart():Promise<void>;issuerSignal:AbortSignal
 +    dispatch(confirmed:()=>boolean):CreativeIssuer['service']['dispatch']
 +  },
    transferDuringRead?:(requestId:string)=>Promise<void>){
 +  assert.ok(!revise&&assigned)
    const start=await databaseTime(db)
    const {left,right,choice}=await pair(start)
-@@ -103,4 +107,5 @@
+@@ -58,4 +62,5 @@
+   let approval:AssignedCreative['approval']
+   let appointment:ReturnType<typeof reviewAppointment>|undefined
++  let assignedWriter=false
+   let quota:Awaited<ReturnType<typeof prepareCreativeQuota>>|undefined
+   const initial={assignment,event,writerLogin}
+@@ -103,4 +108,5 @@
      }
      let finished=false,closed=false
-+    const backend=quota?assigned.backend():db
++    const backend=assignedWriter?assigned.backend():db
      const session:CreativeSession={
        async query<T>(sql:string,args?:unknown[]){
-@@ -128,5 +133,5 @@
+@@ -128,5 +134,5 @@
            return crm.query<T>(sql,args)
          }
 -        const result=await db.query<T>(sql,args)
 +        const result=await backend.query<T>(sql,args)
          if(sql.includes('bao_jobs.finish('))finished=true
          if(sql.includes('bao_jobs.write_creative('))holdActions?.push(args?.[5])
-@@ -135,5 +140,5 @@
+@@ -135,5 +141,5 @@
        async exec(command){
          assert.ok(!closed)
 -        await db.exec(command)
 +        await backend.exec(command)
          active=command==='begin isolation level read committed'
          committed=command==='commit'
-@@ -208,5 +213,5 @@
+@@ -208,5 +214,5 @@
        return {campaign,event,assignment,record,product,policy:pilot,invalidated:pin?.signal??invalidated}
      }}
 -    return {host,session,roster}
 +    return {host,session,roster,confirmed:()=>committed}
    }
    function readSummary(identify:Identify,expected:StaffScope,edition:typeof initial,assets:AssignedCreative['assets'],
-@@ -224,5 +229,10 @@
+@@ -224,5 +230,10 @@
    function connection(identify:Identify,expected:StaffScope,edition=initial,assets?:AssignedCreative['assets'],
      crm?:Pick<ExerciseDB,'query'>){
 -    const {host,session,roster}=sources(expected,edition,assets,crm)
 +    const {host,session,roster,confirmed}=sources(expected,edition,assets,crm)
-+    if(!revise&&host.quota){
++    if(assignedWriter){
 +      const issued:CreativeIssuer={dealId,invalidated:assigned.issuerSignal,roster,
-+        service:{...host,quota:host.quota,dispatch:assigned.dispatch(confirmed)}}
++        service:{...host,quota:host.quota??(async()=>null),dispatch:assigned.dispatch(confirmed)}}
 +      return connectIssuedCreativeService(session,dealId,()=>issued,identify)
 +    }
      const worker=connectCreativeService(session,host,dealId,identify,roster)
      if(!revise||edition===initial||expected.actorId!==reviewer.actorId)return worker
-@@ -250,6 +260,9 @@
+@@ -250,6 +261,11 @@
 
    const engine=new AgentExercise(pilot),retry=new AgentExercise(pilot)
 +  await assigned.prepare({dealId,campaignRevision:1,rootId:requestId,ownerId:sales.actorId,
 +    requestId,sourceId:campaignId,revision:event.revision})
++  assignedWriter=true
    quota=await prepareCreativeQuota(writer(),start,campaignId,requestId,event)
++  await assigned.checkQuotaSource()
    assert.equal(await writer().produce(engine,quota.planner),'recorded')
 +  await assigned.restart()
    assert.equal(await writer().produce(retry,mockPlanner),'lookup')

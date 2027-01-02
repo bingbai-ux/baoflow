@@ -12,7 +12,7 @@ export async function withAssignedWorkers(open,connect,run){
     process.argv[2]==='--sales-assigned')
   const seen=new Set()
   let channel,client,principal,current,original,withdrawn,retirement,appointmentId
-  let newClaims=0,stopped=false,restarted=false
+  let originals=0,newClaims=0,stopped=false,restarted=false
   const next=async()=>{
     const previous=current
     if(channel){
@@ -82,6 +82,7 @@ export async function withAssignedWorkers(open,connect,run){
           // Only the original appointment comes from this mock. #16
           // reopens the retained #11 record on this authenticated writer.
           assert.ok(db===client&&tx&&id===original.dealId&&!invalidated.aborted)
+          originals++
           return {...duty,invalidated}
         },
         sources:{
@@ -100,6 +101,12 @@ export async function withAssignedWorkers(open,connect,run){
           },
         },
       }
+    },
+    async checkQuotaSource(){
+      assert.ok(originals>0&&newClaims===0&&stopped&&!restarted)
+      const row=await read(client,original.sourceId)
+      assert.deepEqual([row.id,row.attempts,row.status,row.result_id],[original.jobId,0,'queued',null])
+      console.log('PASS HQ quota / independent original on the assigned writer. No claim or production during the expense lookup.')
     },
     async restart(){
       assert.ok(stopped&&!restarted&&newClaims===1)

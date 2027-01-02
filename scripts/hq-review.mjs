@@ -186,7 +186,7 @@ try{
     const reorder=mode==='--reorder-candidate'||business
     const checks=mode==='--assigned-candidate'?[
       ['worker-login','tests/growth-postgres.integration.mjs','5e1ae6ed56a2fbed51302c320ecefe2721e6d401','0dae604f681403fb16df8552db0e8e750f4f4e0f'],
-      ['worker-binding','tests/fixtures/growth-creative-pg.ts','764ddecfa84e6975cc7f9f7c4917e75f224cc9af','a8231d05be67907a70021b5daf3d35fe50cd3ae7'],
+      ['worker-binding','tests/fixtures/growth-creative-pg.ts','764ddecfa84e6975cc7f9f7c4917e75f224cc9af','fd5a2b1eb1dd04a58d4828acec1d0dc4a63a963d'],
     ]:actions||talk||reorder||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
       ['intake','tests/e2e/process-stage6.spec.ts','d1df640f261188598ccce9637a6a79d18236e899'],
     ]:[

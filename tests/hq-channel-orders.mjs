@@ -389,8 +389,7 @@ async function exercise(withContract){
     const service={db,writer:login,partnerEvidence:evidence}
     const bound=bindAssignedPartnerHistory(db,sales.actorId,evidence)
     assert.ok(bound?.current())
-    const reader={ownerDb:async actor=>actor===sales.actorId?db:null,history:bound.history,
-      confirmedReorder,review:evidence.review,payments:evidence.payments}
+    const reader=bound.source
     const desk=createSalesPartnerHistory(reader,login)
     // An approved order alone does not say how this customer ordered.
     f.control.assigned=false
