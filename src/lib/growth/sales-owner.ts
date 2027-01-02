@@ -2,9 +2,11 @@
 // the sales operator can enqueue. Never grant a browser access to these calls.
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
-import { bindIssuedCommunication, type CommunicationEdition, type CommunicationReader } from './communication'
+import { bindIssuedCommunication, createCommunicationInbox, type CommunicationEdition,
+  type CommunicationReader, type ScheduledContact } from './communication'
 import { CrmReadError } from './crm'
 import { transactionPins, type Transaction } from './crm-save'
+import { readSalesIntake } from './intake'
 import { draftJob, draftReceipt, requireActive, type DraftAssignment, type DraftRegistry } from './job-store'
 import { canonicalId } from './lead'
 import { bindAssignedPartnerHistory, type AssignedPartnerEvidence } from './partner-orders'
@@ -35,6 +37,10 @@ export type AssignedSales=Pick<SalesHost,'evidence'|'planner'|'brandLibrary'|'po
   // The follow-up concession above is not a record of dispatch. Only an
   // independent, current attribution can link the handed draft to #9.
   communication?:CommunicationReader['original']|Parameters<typeof bindIssuedCommunication>[0]
+  // A private, independently versioned link to the original handoff.
+  // Invalidate on any change of assignment, licence or correspondence.
+  scheduledContact?:(receipt:Readonly<{actorId:string;dealId:string;handoffId:string;scheduleId:string}>)=>
+    Promise<ScheduledContact|null>
   partnerEvidence?:AssignedPartnerEvidence|null
 }
 const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
@@ -77,11 +83,11 @@ export function bindIssuedSales(original:DraftAssignment,read:()=>AssignedSales|
   draftJob(assignment)
   const source=read()
   check(source&&source.ownerId===assignment.ownerId&&source.dealId===assignment.target.dealId)
-  const {db,ownerId,dealId,current,budget,expense,recovery,evidence,policy,planner,brandLibrary,delivery}=source
+  const {db,ownerId,dealId,current,budget,expense,recovery,evidence,policy,planner,brandLibrary,delivery,scheduledContact}=source
   const communication=communicationReader(source)
   const partner=source.partnerEvidence
   const owners=()=>[source.current,source.budget,source.expense,source.recovery,source.evidence,
-    source.delivery,source.communication,source.brandLibrary,db.query,db.transaction,planner.generate,
+    source.delivery,source.communication,source.scheduledContact,source.brandLibrary,db.query,db.transaction,planner.generate,
     'companyEvidence' in source,source.companyEvidence,source.companyEvidence?.declaration,source.companyEvidence?.company]
   const bound=owners(),terms=stableRecord([policy,planner.kind,planner.version])
   const revoked=current.call(source,structuredClone(assignment))
@@ -198,6 +204,13 @@ export function bindIssuedSales(original:DraftAssignment,read:()=>AssignedSales|
       const value=await brandLibrary.call(source,actor,a)
       active()
       return value
+    }:undefined,
+    scheduledContact:scheduledContact?async receipt=>{
+      active()
+      check(receipt.actorId===ownerId&&receipt.dealId===dealId&&receipt.handoffId===assignment.requestId)
+      const row=await scheduledContact.call(source,receipt)
+      active()
+      return row&&{...row,invalidated:AbortSignal.any([revoked,row.invalidated])}
     }:undefined,
     communication:communication?async key=>{
       active()
@@ -393,15 +406,15 @@ export function connectAssignedSales(source:AssignedSales){
   })
   // Read the same registered handoff used by the writer. Never consume
   // another delivery concession, pin a job, or obtain the original copy.
-  async function receipts(){
+  async function readReceipts(){
     check(source.policy.disabled===false)
     return db.transaction(async tx=>{
       const active=await find(tx,true)
       const grant=active??await find(tx,true,false,true)
       check(grant)
       const {assignment:a,revoked}=grant
-      const {rows}=await tx.query<{handoff:string;schedule:string|null}>(`
-        select j.request_id::text as handoff,k.result->>'followId' as schedule
+      const {rows}=await tx.query<{handoff:string;schedule:string|null;handed:number}>(`
+        select j.request_id::text as handoff,k.result->>'followId' as schedule,j.sales_archive->'handed' as handed
           from bao_spec.commands k join bao_jobs.work j on ${handed}
          where k.id=$1 and k.action='sales.assignment' and k.payload=$2::jsonb and k.deal_id=$3
            and j.owner_id=$4 and k.actor=$5 and k.result->>'registeredAt' is not null
@@ -409,9 +422,10 @@ export function connectAssignedSales(source:AssignedSales){
       check(rows.length===1)
       const result=await readSalesReceipts(tx,a,!active,rows[0])
       requireActive(revoked)
-      return result
+      return {result,assignment:a,revoked,handed:rows[0].handed}
     })
   }
+  async function receipts(){return (await readReceipts()).result}
   async function evidence(tx:Transaction,scope:Delivery){
     const a=scope.assignment
     const changed=await pinScope(tx,a)
@@ -485,12 +499,30 @@ export function connectAssignedSales(source:AssignedSales){
   }
   // A new workflow per read keeps the archive and the session scoped to
   // this owner. No receipt, recipient or delivery decision from the caller.
+  const {scheduledContact}=source
   function communication(identify=staffForLeads,expected?:CommunicationEdition){
     const login=async()=>{
       const staff=await identify()
       return staff?.actor===ownerId?staff:null
     }
-    return createSalesWorkflow(runtime,login).communication.review(dealId,expected)
+    const workflow=createSalesWorkflow(runtime,login)
+    if(!scheduledContact||!original)return workflow.communication.review(dealId,expected)
+    return createCommunicationInbox({
+      ownerDb:runtime.ownerDb,salesResult:workflow.inbox.salesResult,original,
+    },login,async target=>{
+      const {result,assignment,revoked,handed}=await readReceipts()
+      const {schedule,handoff}=result.receipt
+      check(schedule.state==='saved'&&same(target,result.target)&&source.scheduledContact===scheduledContact)
+      const row=await scheduledContact.call(source,{actorId:ownerId,dealId,handoffId:handoff.requestId,
+        scheduleId:schedule.requestId})
+      const latest=await readSalesIntake(target,login)
+      requireActive(revoked)
+      check(row&&latest.status==='checked'&&latest.permission==='allowed'&&latest.dueOn===result.dueOn&&
+        latest.evidenceVersion===target.evidenceVersion&&source.scheduledContact===scheduledContact&&source.current===current&&source.db===db&&
+        source.policy.disabled===false&&row.scheduleId===schedule.requestId&&row.key.receivedAt===handed&&
+        row.key.draftId===handoff.requestId&&same(row.key.target,assignment.target))
+      return {...row,invalidated:AbortSignal.any([row.invalidated,revoked])}
+    }).review(dealId,expected)
   }
   return {runtime:scoped,follow:delivery?follow:null,communication,receipts}
 }
@@ -510,7 +542,7 @@ export function createAssignedSalesCase(
     // response reconstructed on another connection still names one intake.
     const active=new Set<AbortSignal>()
     let selected:DraftAssignment|undefined
-    const {communication,current}=source
+    const {communication,current,scheduledContact}=source
     const services=connectAssignedSales({...source,ownerId,dealId,current(a){
       selected??=structuredClone(a)
       const signal=source.current(a)
@@ -528,8 +560,9 @@ export function createAssignedSalesCase(
       // A held delivery can still contain a receipt. Cover all assignment
       // reads made by the registered handoff, including the final login.
       if(result.history){
-        check(source.current===current&&source.communication===communication&&source.policy.disabled===false)
-        verifyLookup(expected,false)
+        check(source.current===current&&source.communication===communication&&source.policy.disabled===false&&
+          source.scheduledContact===scheduledContact)
+        verifyLookup(expected,!!scheduledContact&&selected?.target.lead.version!==expected.leadVersion)
       }
       return result
     }}

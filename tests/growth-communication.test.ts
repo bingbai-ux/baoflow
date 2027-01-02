@@ -29,10 +29,14 @@ const factory={party:'factory',purpose:'order',language:'zh',recipientId:id(905)
 const restrictions={canContact:false,canOrder:false,canSend:false,canRetry:false} as const
 const empty={link:null,submission:null,arrival:null,reply:null,manual:null}
 const denied={...restrictions,state:'hold',next:'担当・利用許可・連絡記録を再確認',history:null}
+const assignment={ownerId:actorId,reviewerId:reviewer.actorId,target,requestId:key.draftId}
+// The existing follow event for this handoff, not the intake or draft ID.
+const scheduleId='a9449003-038e-8a05-aef0-a6e18ce83e77'
 
 // Synthetic projections of the existing reads only. There is no sender,
 // receipt writer or access to a database in this exercise.
-function exercise(){
+function exercise(scheduled=false){
+  const version=scheduled?4:3,dueOn=scheduled?'2027-02-04':null
   const revoked=new AbortController()
   const s={actor:actorId as string,owner:actorId as string,permission:'allowed',role:'sales',evidenceVersion:2,handed:true,
     evidence:{key,version:1,invalidated:revoked.signal,permission:'allowed',approved:client,recorded:client,
@@ -46,7 +50,7 @@ function exercise(){
     rpc(name:string){
       if(name==='phase1_lead_growth')return {data:s.permission,error:null}
       if(name==='phase1_lead_evidence')return {data:{revision:s.evidenceVersion,decision:s.permission,
-        leadVersion:3,contacts:[{id:lead.contactId}]},error:null}
+        leadVersion:version,contacts:[{id:lead.contactId}]},error:null}
       if(name==='phase1_talk_status'){
         const data=s.submission?[{party:s.mailFactory?'factory':'client',factoryId:s.mailFactory,
           revision:attempt.revision,state:s.submission,at:date(10),...s.newer}]:[]
@@ -64,8 +68,8 @@ function exercise(){
     from(table:string){
       const rows:Record<string,unknown>={
         profiles:{role:s.role},sales_lead_deals:{lead_id:lead.leadId,linked_by:actorId,linked_at:date(-500)},
-        sales_lead_queue:{owner_id:s.owner,client_id:lead.clientId,version:3,phase:'deal',due_on:null},
-        sales_leads:{version:3,created_by:actorId,created_at:date(-900),qualified_at:date(-700)},
+        sales_lead_queue:{owner_id:s.owner,client_id:lead.clientId,version,phase:'deal',due_on:dueOn},
+        sales_leads:{version,created_by:actorId,created_at:date(-900),qualified_at:date(-700)},
         sales_lead_events:{version:3,actor_id:actorId,action:'project',created_at:date(-500)},
         sales_lead_cases:{archived:false,mismatched:false,missing_evidence:false,quoted:false,agreed:false,
           linked_at:date(-500),term_revision:null,referral_check:null},
@@ -91,7 +95,7 @@ function exercise(){
           return this
         },
         eq(){return this},is(){return this},in(){return this},gte(){return this},lte(){return this},order(){return this},
-        limit(n:number){return n===1?{error:null,count:3,data:[{version:3,owner_id:s.owner}]}:
+        limit(n:number){return n===1?{error:null,count:version,data:[{version,owner_id:s.owner}]}:
           {error:null,count:2,data:[{version:1,action:'open',actor_id:actorId,request_id:target.requestId,
             created_at:date(-900),deal_id:null},{version:2,action:'start',created_at:date(-700),deal_id:null}]}},
         not(){return {error:null,count:0}},
@@ -102,9 +106,16 @@ function exercise(){
   const ownerDb={
     async query<T>(sql:string){
       s.sql.push(sql)
-      const row=sql.includes('as lead, o.request_id')?target:
+      const row=sql.includes('as lead, o.request_id')?{...target,lead:{...target.lead,version}}:
         sql.includes('from sales_lead_queue q')?{owner:s.owner,permission:s.permission,evidenceVersion:2,
           recordedAt:date(-500),agreed:false}:
+        scheduled&&sql.includes('k.payload as assignment')&&sql.includes("k.result->>'followId'")?
+          {assignment,registered:true}:
+        scheduled&&sql.includes('j.request_id::text as handoff')?
+          {handoff:key.draftId,schedule:scheduleId,handed:receivedAt}:
+        scheduled&&sql.includes('select e.next_action,e.due_on')?
+          {next_action:'原案件で数量を確認',due_on:dueOn}:
+        scheduled?null:
         sql.includes('as draft_id')?{lead_id:lead.leadId,client_id:lead.clientId,contact_id:lead.contactId,
           version:3,intake_id:target.requestId,draft_id:key.draftId,claimed:true,result_id:key.draftId,
           status:'done',attempts:1,lease_until:null}:null
@@ -349,7 +360,6 @@ test('連絡原本 | 発行元不明は受付まで。原受付・配信番号�
 function salesDesk({reader,ownerDb,identify}:ReturnType<typeof exercise>,communication:AssignedSales['communication'],
   current?:AssignedSales['current']){
   const assigned=new AbortController()
-  const assignment={ownerId:actorId,reviewerId:reviewer.actorId,target,requestId:key.draftId}
   const forbidden=async():Promise<never>=>assert.fail('受付の照会だけ')
   const source:AssignedSales={
     ownerId:actorId,dealId,db:{...ownerDb,transaction:run=>run(ownerDb)},current:current??(()=>assigned.signal),
@@ -612,6 +622,58 @@ test('営業受付 | 工場への送信受付に明示した引継ぎだけを�
   s.recent=[task]
   s.change=()=>{if(s.reads===second)s.handoffSource=null}
   assert.deepEqual(await check(),denied)
+})
+
+test('営業受付 | 予定保存後も元の引取と発注だけで受付・到達・返信を再読。担当、許諾、対応版の変化で保留',async()=>{
+  const {s,ownerDb,identify,reader}=exercise(true)
+  s.mailFactory=factory.recipientId
+  s.submission='accepted'
+  s.evidence={...s.evidence,approved:factory,recorded:factory,attempt,reply}
+  const task={id:id(971),party:'factory',ownerId:null,subject:'order',subjectId:factory.orderId}
+  s.handoffSource=task.id
+  s.recent=[task]
+  const assigned=new AbortController(),linked=new AbortController(),sent=new AbortController()
+  const issued={key,attributionVersion:1,revision:2,attempt,invalidated:sent.signal}
+  let revision=2,observed=scheduleId,forbidden=0
+  const closed=async():Promise<never>=>{forbidden++;throw Error('照会のみ')}
+  const source:AssignedSales={ownerId:actorId,dealId,db:{...ownerDb,transaction:run=>run(ownerDb)},
+    policy:pilot,planner:mockPlanner,current:()=>assigned.signal,evidence:closed,budget:closed,expense:closed,delivery:closed,
+    communication:{
+      async attribution(k){const row=await reader.original(k);return row&&{...row,reply:null}},
+      async dispatch(){return {...issued,request}},
+      async outcome(){return {revision:3,invalidated:sent.signal,result:arrival('delivered').result}},
+      async match(){return {...issued,matchedBy:actorId,updatedAt:reply.updatedAt,
+        mail:{...reply.inbound,communication_id:reply.id}}},
+    }}
+  const consult=createAssignedSalesCase(async()=>bindIssuedSales(assignment,()=>source),identify)
+  const read=()=>consult({action:'communication',dealId})
+  assert.deepEqual(await read(),denied)
+  assert.equal(s.reads,0)
+  source.scheduledContact=async ids=>{
+    assert.deepEqual(ids,{actorId,dealId,handoffId:key.draftId,scheduleId})
+    return {key,revision,scheduleId:observed,rightsUntil:date(3600000),invalidated:linked.signal}
+  }
+  const found={...restrictions,state:'review',next:'案件の連絡履歴を確認',
+    history:{...empty,submission:'accepted',arrival:'delivered',reply:'matched'}}
+  assert.deepEqual(await read(),found)
+  observed=id(980)
+  assert.deepEqual(await read(),denied)
+  observed=scheduleId
+  s.recent=[{...task,subjectId:id(981)}]
+  assert.deepEqual(await read(),denied)
+  s.recent=[task]
+  for(const change of [()=>revision++,()=>s.owner=reviewer.actorId,()=>s.permission='stopped',()=>s.role='admin',
+    ()=>linked.abort()]){
+    const second:number=s.reads+2
+    s.change=()=>{if(s.reads===second)change()}
+    assert.deepEqual(await read(),denied)
+    assert.equal(s.reads,second)
+    Object.assign(s,{owner:actorId,permission:'allowed',role:'sales'})
+  }
+  assert.deepEqual(await consult({action:'receipts',dealId}),{state:'receipts',
+    handoff:{state:'saved',requestId:key.draftId},schedule:{state:'saved',requestId:scheduleId}})
+  assert.equal(forbidden,0)
+  assert.ok(s.sql.every(sql=>!/(?:for update|insert into|update bao|save_sales_lead|->'draft')/i.test(sql)))
 })
 
 test('営業受付 | 同一案件・同じ宛先への別メールがあっても、原稿に帰属した受付だけで到達・返信を照合',async()=>{

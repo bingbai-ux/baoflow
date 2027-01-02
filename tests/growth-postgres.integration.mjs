@@ -893,7 +893,7 @@ function assignedSource(db,assignment,evidence,signal,recovery){
     current:a=>{assert.deepEqual(a,assignment);return signal},evidence,recovery,
     async budget(tx,a){
       assert.deepEqual(a,assignment)
-      return {policy:pilot,stopped:false,terms:{ownerId,assignment:'sales',revision:1,
+      return {policy:pilot,stopped:false,terms:{ownerId,assignment:/** @type {const} */('sales'),revision:1,
         policyVersion:pilot.version,validFrom:0,validUntil:Date.UTC(2099,0,1),maxJpy:100,perCallJpy:100}}
     },
     async expense(tx,ticket){
@@ -903,7 +903,7 @@ function assignedSource(db,assignment,evidence,signal,recovery){
     },
     async delivery(tx,scope,jobId){
       assert.deepEqual(scope.assignment,assignment)
-      return {jobId,scope,invalidated:signal,evidenceId:'synthetic-unsent-'+requestId,state:'unsent'}
+      return {jobId,scope,invalidated:signal,evidenceId:'synthetic-unsent-'+requestId,state:/** @type {const} */('unsent')}
     },
   }
 }
@@ -1068,7 +1068,7 @@ function salesMaterials(assignment,evidence,record){
   const grant=new AbortController()
   const original=structuredClone(assignment)
   const scope={clientId:original.target.lead.clientId,brandId:evidence.brand_id,
-    guide:structuredClone(record.guide),use:'sales'}
+    guide:structuredClone(record.guide),use:/** @type {const} */('sales')}
   const validUntil=new Date(Date.now()+day/2).toISOString()
   const material={...scope,reference:'synthetic-cup',revision:2,approved:true,validUntil}
   const kit={...scope,revision:3,approved:true,forbidden:['無料保証'],materials:[material],examples:[]}
@@ -1122,8 +1122,8 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   const record=currentRecord()
   for(const k of ['ownerId','reviewerId','ref','evidence','evidenceVersion'])delete record[k]
   const {bindIssuedSales,connectAssignedSales,createAssignedSalesCase}=require('../src/lib/growth/sales-owner.ts')
-  const resolveSales=async(staff,selected,db=left,communication)=>
-    staff.actor===assignment.ownerId&&selected===dealId?source(db,communication):null
+  const resolveSales=async(staff,selected,db=left,communication,scheduledContact)=>
+    staff.actor===assignment.ownerId&&selected===dealId?source(db,communication,scheduledContact):null
   const {createCaseNext}=require('../src/lib/growth/operations-sales.ts')
   const caseNext=session=>createCaseNext(resolveSales,session.identify)(dealId)
   const ordinary=session=>createCaseNext(null,session.identify,{includeOrigin:true})(dealId)
@@ -1211,9 +1211,9 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   const materials=salesAssigned?salesMaterials(assignment,evidence,record):null
   const issuer=assignedOnly?{...assignedSource(left,assignment,readEvidence,revoked.signal),
     ...(materials?{brandLibrary:materials.brandLibrary}:{}),ownerId:assignment.ownerId,dealId}:null
-  function source(db=left,communication){
+  function source(db=left,communication,scheduledContact){
     if(!issuer)return null
-    const owner=db===left&&!communication?issuer:{...issuer,db,communication}
+    const owner=db===left&&!communication&&!scheduledContact?issuer:{...issuer,db,communication,scheduledContact}
     return salesAssigned?bindIssuedSales(assignment,()=>owner):owner
   }
   const connected=assignedOnly?connectAssignedSales(source()):null
@@ -1384,6 +1384,15 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
     const replacement=await signIn()
     assert.deepEqual(await submit(replacement,receiptState,null),{state:'receipts',handoff:handoffId,
       schedule:{state:'unknown',requestId:null}})
+    // Keep the actual handoff edition before the follow advances the lead.
+    // No new draft or current brand can stand in for this evidence.
+    const taken=await createSalesWorkflow(runtime,replacement.identify).inbox.salesResult(dealId)
+    assert.equal(taken.state,'recorded')
+    assert.ok(materials&&taken.receivedAt!==null&&Number.isSafeInteger(taken.receivedAt))
+    assert.deepEqual([taken.revision,taken.brandVersion,taken.rightsUntil],
+      [lead.version,materials.expected.brandVersion,materials.expected.validUntil])
+    const key=structuredClone({actorId:assignment.ownerId,target,draftId:assignment.requestId,
+      receivedAt:taken.receivedAt,brandVersion:taken.brandVersion})
     const editable=await submit(replacement,lookup)
     assert.equal(editable.state,'follow')
     const form={action:'record',version:editable.version,nextAction:'納品予定の根拠を社内で照合',dueOn:'2027-01-08'}
@@ -1408,6 +1417,38 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
       assert.deepEqual(committed,[{action:'handoff',requestId:assignment.requestId},{action:'record',requestId}])
       assert.deepEqual(observed,{state:'receipts',handoff:handoffId,schedule:{state:'saved',requestId}})
       assert.deepEqual(await submit(fresh,lookup,null),{state:'recorded',nextAction:form.nextAction,dueOn:form.dueOn})
+      step='case / link the original handoff and committed follow without a synthetic send'
+      // Only the correspondence is synthetic. Unlike the separate delivery
+      // exercise, this enquiry has no outgoing receipt or inbound message.
+      const match=new AbortController()
+      const audience=/** @type {const} */({party:'client',purpose:'growth',language:'ja',recipientId:lead.contactId,attachments:[]})
+      /** @type {Pick<import('../src/lib/growth/sales-owner.ts').AssignedSales,'communication'|'scheduledContact'>} */
+      const readers={
+        async scheduledContact(ids){
+          assert.deepEqual(ids,{actorId:assignment.ownerId,dealId,handoffId:assignment.requestId,scheduleId:requestId})
+          return {key,revision:1,scheduleId:requestId,rightsUntil:taken.rightsUntil,
+            invalidated:AbortSignal.any([match.signal,materials.grant.signal])}
+        },
+        communication:{async attribution(selected){
+          assert.deepEqual(selected,key)
+          return {key,version:1,permission:'allowed',approved:audience,recorded:audience,
+            attempt:null,manual:null,linkId:null,invalidated:revoked.signal}
+        }}}
+      const consult=createAssignedSalesCase(async(login,selected)=>{
+        const owner=await resolveSales(login,selected,left,readers.communication,readers.scheduledContact)
+        return owner&&{...owner,delivery:null}
+      },fresh.identify)
+      const contact=()=>consult({action:'communication',dealId})
+      const original=await contact()
+      assert.ok('history' in original)
+      assert.deepEqual(original.history,{link:null,submission:null,arrival:null,reply:null,manual:null})
+      assert.deepEqual([original.canSend,original.canRetry,original.canContact,original.canOrder],[false,false,false,false])
+      step='case / withdrawing the contact match hides history but keeps both saved numbers'
+      match.abort()
+      const hidden=await contact()
+      assert.ok('history' in hidden)
+      assert.deepEqual([hidden.state,hidden.history,hidden.canSend,hidden.canRetry],['hold',null,false,false])
+      assert.deepEqual(await consult({action:'receipts',dealId}),observed)
       step='case / the assigned case sees the saved schedule after both reply losses'
       assert.deepEqual(await caseNext(fresh),{...safe,canSend:false,status:'review',reminder:null,
         next:{party:'us',action:'相談に記録した次の対応を確認',dueOn:form.dueOn,zone:'Asia/Tokyo',

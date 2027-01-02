@@ -303,12 +303,28 @@ export function bindIssuedCommunication(source:CommunicationIssuers|ReceiptSourc
   }
 }
 
-async function scope(reader:CommunicationReader,actorId:string,dealId:string){
+// The saved follow advances the lead. Only a separately retained match
+// may identify the earlier handoff; today's brand is not its edition.
+export type ScheduledContact=Version & Readonly<{key:Key;scheduleId:string;rightsUntil:string}>
+type SavedContactReader=(target:CrmTarget)=>Promise<ScheduledContact|null>
+async function scope(reader:CommunicationReader,actorId:string,dealId:string,
+  saved:SavedContactReader|undefined,pins:AbortSignal[]){
   const db=await reader.ownerDb(actorId)
   check(db)
   const target=await assignedCrmTarget(db,actorId,dealId)
   const {source}=await readCrmFields(db,{actorId,role:'sales'},target)
   const job=await assignedCaseDraft(db,dealId,actorId)
+  if(!job&&saved){
+    const row=await saved(structuredClone(target))
+    check(row&&canonicalId(row.scheduleId)&&Number.isSafeInteger(row.revision)&&row.revision>0)
+    const {key,invalidated,rightsUntil,scheduleId,revision}=row
+    check(key.actorId===actorId&&canonicalId(key.draftId)&&validTime(key.receivedAt)&&key.receivedAt<=Date.now()&&
+      key.brandVersion.trim()&&withinRights(rightsUntil,Date.now())&&
+      same(target,{...key.target,lead:{...key.target.lead,version:key.target.lead.version+1}}))
+    pins.push(invalidated)
+    requireActive(...pins)
+    return {key,source,review:null,rightsUntil,scheduleId,revision}
+  }
   check(job&&matchesIntake(job,target)&&job.status==='done'&&job.result_id===job.draft_id&&job.lease_until===null)
   const review=await reader.salesResult(dealId)
   check(review.state==='recorded'&&review.decision==='recommend'&&!review.unconfirmed.length&&
@@ -316,7 +332,7 @@ async function scope(reader:CommunicationReader,actorId:string,dealId:string){
     validTime(review.recordedAt)&&review.recordedAt<=review.receivedAt&&review.receivedAt<=Date.now()&&
     withinRights(review.rightsUntil,Date.now())&&review.brandVersion.trim())
   const key:Key={actorId,target,draftId:job.draft_id,receivedAt:review.receivedAt,brandVersion:review.brandVersion}
-  return {key,source,review,attempt:job.attempts}
+  return {key,source,review,rightsUntil:review.rightsUntil,attempt:job.attempts}
 }
 
 async function history(db:Session['db'],file:Evidence){
@@ -438,7 +454,7 @@ async function history(db:Session['db'],file:Evidence){
 export type CommunicationEdition=Readonly<{leadVersion:number;evidenceVersion:number}>
 
 export type CommunicationGuard=Readonly<{current:()=>boolean;reread:()=>Promise<boolean>}>
-type Handoff=Awaited<ReturnType<typeof scope>>['review']
+type Handoff=NonNullable<Awaited<ReturnType<typeof scope>>['review']>
 type Observation={
   handoff:Handoff;retain?:(guard:CommunicationGuard)=>void
   // A follow-up may only refer to the very same draft. Keep the edition
@@ -446,7 +462,8 @@ type Observation={
   follow?:{key:Key;pin:(guard:CommunicationGuard,edition:string)=>void}
 }
 
-export function createCommunicationInbox(reader:CommunicationReader|null=null,identify=staffForLeads){
+export function createCommunicationInbox(reader:CommunicationReader|null=null,identify=staffForLeads,
+  saved?:SavedContactReader){
   const hold={...restrictions,state:'hold',history:null,next:'担当・利用許可・連絡記録を再確認'} as const
   async function review(dealId:string,expected?:CommunicationEdition,observe?:Observation){
     if(typeof window!=='undefined'||!reader||!canonicalId(dealId))return hold
@@ -455,9 +472,13 @@ export function createCommunicationInbox(reader:CommunicationReader|null=null,id
       const first=await identify()
       check(first&&canonicalId(first.actor))
       const actor=first.actor
-      const start=structuredClone(await scope(reader,actor,dealId))
-      if(expected)check(start.key.target.lead.version===expected.leadVersion&&
-        start.key.target.evidenceVersion===expected.evidenceVersion)
+      // The schedule route is read-only. Never use it as an unsent
+      // concession, a current draft or an instruction to the case inbox.
+      const grants:AbortSignal[]=[]
+      const readScope=()=>scope(source,actor,dealId,observe?undefined:saved,grants)
+      const start=structuredClone(await readScope())
+      if(expected)check(start.source.version===expected.leadVersion&&
+        start.source.evidenceVersion===expected.evidenceVersion)
       if(observe)check(same(observe.handoff,start.review))
       if(observe?.follow)check(same(observe.follow.key,start.key))
       const file=await reader.original(structuredClone(start.key))
@@ -480,8 +501,9 @@ export function createCommunicationInbox(reader:CommunicationReader|null=null,id
       // candidate. Keep the independent records live through that last read.
       const pins=[{row:file,signal:invalidated}]
       let valid=true
-      const active=()=>valid&&source.original===original&&pins.every(({row,signal})=>row.invalidated===signal&&!signal.aborted&&
-        stableRecord(row)===version)&&withinRights(start.review.rightsUntil,Date.now())&&
+      const active=()=>valid&&source.original===original&&grants.every(signal=>!signal.aborted)&&
+        pins.every(({row,signal})=>row.invalidated===signal&&!signal.aborted&&
+        stableRecord(row)===version)&&withinRights(start.rightsUntil,Date.now())&&
         (current.link!=='created'||initial.expiresAt>Date.now())
       async function reread(){
         try{
@@ -489,14 +511,14 @@ export function createCommunicationInbox(reader:CommunicationReader|null=null,id
           // A retained read can run after a change of owner or consent.
           // Reopen the exact assignment before accessing the private source.
           await login()
-          check(same(start,await scope(source,actor,dealId))&&active())
+          check(same(start,await readScope())&&active())
           const latest=await source.original(structuredClone(start.key))
           check(latest&&stableRecord(latest)===version)
           const signal=latest.invalidated
           requireActive(signal)
           pins.push({row:latest,signal})
           const final=await history((await login()).db,latest)
-          check(same(initial,final)&&same(start,await scope(source,actor,dealId)))
+          check(same(initial,final)&&same(start,await readScope()))
           await login()
           check(active())
           return true
