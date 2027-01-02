@@ -34,7 +34,7 @@ const same=(a:unknown,b:unknown)=>stableSnapshot(a)===stableSnapshot(b)
 
 // Use only with readCaseCollections, which selects and rechecks the assigned
 // administrator, agreement, issuer and invoice. No payment or acknowledgement.
-export function bindProviderCollections(reader:ProviderCollectionReader|null):CaseCollectionSource{
+export function bindProviderCollections(reader:ProviderCollectionReader|null):CaseCollectionSource<CollectionEvidence>{
   return {async read(selection,asOf){
     if(typeof window!=='undefined'||!reader)return null
     try{

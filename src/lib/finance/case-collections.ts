@@ -3,6 +3,8 @@ import { todayInJapan } from '../process/stages'
 import { requireAgreement } from '../contracts/operations'
 import { matchedVersions } from './accounting'
 import type { InvoiceCredits } from './cash-position'
+import { createCostCheckedAccounting, type CaseCostRecords } from './case-cost'
+import type { CostPeriod } from '../contracts/order-cost'
 import { amount, check, id, isoDay, stableSnapshot } from './check'
 import { cashReceipts, CollectionObservations, UnresolvedCollection, type CashCollections, type CollectionRevision } from './collections'
 import { collectionInvoice, readCurrentCaseFinance, type CaseFundingResolver, type FundingSelection } from './customer-receipts'
@@ -21,8 +23,18 @@ export type CollectionEvidence=Readonly<{
   account:InvoiceCredits|null
   funding?:Readonly<{resolve:CaseFundingResolver;current():boolean}>
 }>
-export interface CaseCollectionSource{
-  read(key:Readonly<Selection>,asOf:string):Promise<CollectionEvidence|null>
+// A missing customer bank statement need not suppress an independently
+// verified purchase cost. Neither publisher owns the other one's totals.
+export type InvoiceCosts=Readonly<{period:CostPeriod;records:CaseCostRecords}>
+type Balance=Readonly<{
+  key:Readonly<Selection>
+  receipts:CollectionEvidence|null
+  costs:InvoiceCosts|null
+  current():boolean
+  recheckDay():Promise<boolean>
+}>
+export interface CaseCollectionSource<T extends CollectionEvidence|Balance=CollectionEvidence|Balance>{
+  read(key:Readonly<Selection>,asOf:string):Promise<T|null>
 }
 
 const issue='同じ請求版の決済通知・決済元の最新状態・銀行明細を照合してください'
@@ -184,6 +196,18 @@ async function financeForInvoice(db:SupabaseClient,target:string|FundingSelectio
 
 const blocked=Object.freeze({state:'held',invoice:null,payment:null,next:'担当管理者・発行請求・合意版を再確認してください',...restrictions} as const)
 
+async function costsForInvoice(db:SupabaseClient,key:Selection,day:string,balance:Balance){
+  try{
+    const {costs}=balance
+    if(!costs||!balance.current()||!same(balance.key,key)||costs.period.through!==day)return null
+    const read=await createCostCheckedAccounting(db,costs.records).forInvoice(key,costs.period)
+    return ()=>{
+      try{return read&&balance.current()&&balance.costs===costs&&same(balance.key,key)?read():null}
+      catch{return null}
+    }
+  }catch{return null}
+}
+
 // Pin a single local day before the first permission check. A midnight
 // rollover also invalidates the invoice, even if its amounts did not change.
 export async function readTodaysCaseCollections(db:SupabaseClient,target:string|FundingSelection,source:CaseCollectionSource|null){
@@ -211,16 +235,22 @@ export async function readCaseCollections(db:SupabaseClient,target:string|Fundin
       pendingReports:observed.reports.filter(r=>r.status==='pending').length,
       upfrontShortJpy:Math.max(0,upfrontJpy-observed.netReceivedJpy),differenceJpy:observed.invoiceDifferenceJpy}
     let evidence:CollectionEvidence|null=null,payment:ReturnType<typeof inspect>|null=null
-    let unresolved:UnresolvedCollection|null=null
+    let unresolved:UnresolvedCollection|null=null,balance:Balance|null=null
     try{
-      evidence=source&&await source.read({...current.key},asOf)
+      const result=source&&await source.read({...current.key},asOf)
+      if(result&&'receipts' in result){
+        balance=result
+        evidence=result.receipts
+      }else evidence=result
       if(evidence)payment=inspect(current,evidence,asOf)
     }catch(error){if(evidence&&error instanceof UnresolvedCollection)unresolved=error}
+    const costs=balance?await costsForInvoice(db,current.key,asOf,balance):null
     const finance=evidence?.funding&&payment?.bank?await financeForInvoice(db,selection,current,asOf,evidence,payment):null
     if(!same(current,await readInvoice())||!same(target,selection))return blocked
     // A late clock mismatch withholds the reconciliation. Keep the
     // independently verified invoice, with no payment or funding claim.
-    const changedDay=evidence?.recheckDay&&!(await evidence.recheckDay().catch(()=>false))
+    const clock=evidence??balance
+    const changedDay=clock?.recheckDay&&!(await clock.recheckDay().catch(()=>false))
     if(changedDay||evidence?.invalidated?.aborted||(evidence?.current&&evidence.current()!==true)){
       payment=null
       unresolved=null
@@ -239,7 +269,17 @@ export async function readCaseCollections(db:SupabaseClient,target:string|Fundin
       !payment?.matched?issue:!payment.bank?'同じ入金の銀行記録と会計の訂正履歴を確認してください':
       invoice.upfrontShortJpy?'前受金の残額を確認してください':
       invoice.differenceJpy?'残金の支払条件を確認してください':null
-    return {state:payment?.bank?'read':'held',invoice,payment,next,...restrictions,
-      ...(evidence?.funding?{finance:payment?.bank&&finance?finance():null}:{})} as const
+    const orderCosts=!changedDay&&costs&&clock?.recheckDay===balance?.recheckDay?costs():null
+    const funds=payment?.bank&&finance?finance():null
+    // The existing accountant's hint stays singular. Keep confirmed invoice
+    // amounts when a PO cost or the independent closing cannot be verified.
+    const follow=balance&&!next?
+      !orderCosts?.lines.length||orderCosts.lines.some(line=>line.state!=='confirmed')?
+        '発注ごとの原価と訂正履歴を確認してください':
+      !funds?'入出金と締めの記録を確認してください':null
+      :next
+    return {state:payment?.bank?'read':'held',invoice,payment,next:follow,...restrictions,
+      ...(balance?{orderCosts}:{}),
+      ...(balance||evidence?.funding?{finance:funds}:{})} as const
   }catch{return blocked}
 }

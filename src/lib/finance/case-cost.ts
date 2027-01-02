@@ -5,6 +5,7 @@ import type { StaffScope } from '../contracts/work'
 import type { InvoiceLine } from '../process/invoice-format'
 import type { JournalApproval } from './accounting'
 import { readCostLinks, type SupplierRecords } from './case-accounting'
+import type { CollectionEvidence } from './case-collections'
 import { admin, amount, check, id, isoDay, stableSnapshot } from './check'
 import { assignedAgreement, confirmedPurchaseCancellation } from './factory-receipts'
 
@@ -134,12 +135,19 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
     check(signed.scope.role==='admin'&&signed.scope.actorId===actor.actorId,reason)
     return signed
   }
-  async function review(actor:StaffScope,dealId:string,range:Period,target?:OrderCostTarget,explain=false){
+  async function review(actor:StaffScope,dealId:string,range:Period,target?:OrderCostTarget,explain=false,
+    invoice?:CollectionEvidence['key']){
     let need:Need='assignment'
     try{
       const requested=target&&structuredClone(target)
       const args:Request=[Object.freeze({...actor}),dealId,Object.freeze({...range})]
       const {ref,scope}=await assigned(...args)
+      if(invoice){
+        const {actorId,companyId,agreementRevision,invoiceId,approvalId,...parent}=invoice
+        check(same(parent,ref)&&actorId===scope.actorId&&companyId===scope.issuerId&&
+          agreementRevision===scope.revision&&id(invoiceId)&&id(approvalId),reason)
+      }
+      const byOrder=!!(requested||invoice)
       if(requested)check(same(requested.ref,ref)&&requested.invoiceRevision===scope.revision&&
         same(requested.period,args[2])&&Array.isArray(requested.orders)&&requested.orders.length===scope.lines.length,reason)
       need='costs'
@@ -158,7 +166,7 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
       check(snapshot.lines.every(l=>amount(l.returnedNetJpy)&&amount(l.bookedJpy)&&
         l.bookedJpy<=l.net_jpy-l.returnedNetJpy),reason)
       need='costs'
-      check(snapshot.lines.every(l=>amount(l.costJpy)||(requested&&l.costJpy===null)),reason)
+      check(snapshot.lines.every(l=>amount(l.costJpy)||(byOrder&&l.costJpy===null)),reason)
       check(sales.current()&&records.supplier===supplier,reason)
       const current=await source.costs(...args)
       check(current&&current.complete===true&&current.kind==='cost-of-sales'&&current.currency==='JPY'&&
@@ -175,7 +183,7 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
       const links=await readCostLinks(db,dealId,args[2].through,id=>{
         check(source.current()&&sales.current()&&records.supplier===supplier,reason)
         return supplier.call(records,id)
-      })
+      },invoice)
       // A missing settlement alone is not evidence of cancellation. Only
       // the assigned administrator's inspection may explain that hold.
       if(!links&&explain&&await confirmedPurchaseCancellation(db,ref,scope)&&
@@ -199,14 +207,14 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
           cost.invoiceVersion===purchase.invoiceVersion&&cost.invoiceDigest===purchase.invoiceDigest&&
           cost.settlementId===purchase.settlementId&&id(cost.journalId)&&!used.has(cost.journalId)&&
           cost.status==='posted'&&amount(cost.revision,1)&&
-          (amount(cost.netJpy)||(requested&&cost.netJpy===null))&&
+          (amount(cost.netJpy)||(byOrder&&cost.netJpy===null))&&
           isoDay(cost.postedOn)&&cost.postedOn>=args[2].from&&cost.postedOn<=args[2].through,reason)
         const verified={orderId:purchase.orderId,quoteId:purchase.line.quote_id,priceRevision:purchase.line.price_revision}
         if(requested)check(same(expected.get(purchase.orderId),verified)&&expected.delete(purchase.orderId),reason)
         // A missing amount is meaningful only after both owners have
         // identified the same order, invoice and current corrected journal.
         if(row.costJpy===null||cost.netJpy===null){
-          check(requested,reason)
+          check(byOrder,reason)
           lines.push({...verified,state:'missing',costJpy:null})
         }else{
           check(cost.netJpy===row.costJpy,reason)
@@ -232,7 +240,8 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
         same(sale,{...snapshot,invalidated})&&same(current,{...costs,invalidated:costLive}),reason)
       const orders:OrderCostResult={directorId:scope.actorId,ref,period:{from:range.from,through:range.through},
         invoiceRevision:scope.revision,statementRevision:revision,currency:'JPY',tax:'excluded',invalidated:live,lines}
-      return {state:'matched',need:null,statement:{...snapshot,invalidated:live},orders} as const
+      const active=()=>!live.aborted&&source.current()&&sales.current()&&records.supplier===supplier
+      return {state:'matched',need:null,statement:{...snapshot,invalidated:live},orders,active} as const
     }catch{return {state:'held',need,statement:null} as const}
   }
   const orderCosts:ReadOrderCosts=async(actor,target)=>{
@@ -243,6 +252,16 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
   }
   return {
     orderCosts,
+    // The assigned invoice supplies the identity, never an incoming order
+    // list. Keep the journals private and recheck after the last login read.
+    async forInvoice(key:CollectionEvidence['key'],period:Period){
+      const invoice=Object.freeze({...key})
+      const result=await review({role:'admin',actorId:invoice.actorId},invoice.dealId,period,undefined,false,invoice)
+      if(result.state!=='matched')return null
+      const {currency,tax,lines,statementRevision}=result.orders
+      return ()=>result.active()&&same(invoice,key)?{currency,tax,statementRevision,period:result.orders.period,
+        lines:lines.map(({orderId,state,costJpy})=>({orderId,state,costJpy}))}:null
+    },
     async revision(...args:Request){
       try{
         const pinned:Request=[Object.freeze({...args[0]}),args[1],Object.freeze({...args[2]})]

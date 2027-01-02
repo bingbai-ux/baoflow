@@ -1142,6 +1142,9 @@ test('O09/C05 | 同一請求の入金仕訳と残高のみ管理者照会に接�
   const matched=await today(dealId)
   assert.deepEqual(matched,joined)
   assert.equal(bankReads,1)
+  // The missing cost publication cannot suppress verified payment and closing records.
+  assert.deepEqual(await bindCurrentCaseCollections(db,{...records,costs:null})(dealId),
+    {...matched,orderCosts:null})
   await t.test('同一担当・同一請求・同一資金原本だけを再読し、接続中の失効なら既読の金額も返さない',async()=>{
     const {provider,bank,accounting,closing,funding}=records
     const sources={provider,bank,accounting,closing,funding}

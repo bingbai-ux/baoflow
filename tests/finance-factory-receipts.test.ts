@@ -10,6 +10,7 @@ import { readCaseAccounting, readSupplierAccounting, type CaseAccountingReader, 
   type SupplierRecords } from '../src/lib/finance/case-accounting'
 import { createJournalApprovals, type ClosingRecords } from '../src/lib/finance/closing-records'
 import { createCostCheckedAccounting, type CaseCostRecords, type PostedCosts } from '../src/lib/finance/case-cost'
+import { bindCurrentCaseCollections, type CurrentCollectionRecords } from '../src/lib/finance/issued-collections'
 import type { CashPosting } from '../src/lib/finance/cash-position'
 import { readPurchaseSettlement, type PurchaseSettlementReader } from '../src/lib/finance/purchase-settlement'
 import { checkedSettlementIntent, settlementBinding } from '../src/lib/finance/settlement'
@@ -770,7 +771,7 @@ test('O07/O08 | 同じ管理者の照合欄で2発注の訂正・欠測・失効
   assert.doesNotMatch(revoked,/照合済み|訂正反映/)
 })
 
-test('案件原価 | 売上側の計上と別原本の税抜原価を発注別に照合。支払・旧訂正・別案件は代用不可',async()=>{
+test('案件原価 | 売上側の計上と別原本の税抜原価を発注別に照合。支払・旧訂正・別案件は代用不可',async t=>{
   const a=supplierSources('a'),b=supplierSources('b'),before=structuredClone(a.x)
   const db=local(a.x).db,period={from:'2026-12-01',through:today}
   const key={directorId:'staff',ref,period,invoiceRevision:'rev',saleRevision:5}
@@ -816,6 +817,53 @@ test('案件原価 | 売上側の計上と別原本の税抜原価を発注別�
   assert.deepEqual(await wrong.inspect(...args),{state:'held',need:'journals'})
   assert.equal(await checked.statement(a.actor,'other',period),null)
   assert.equal(await checked.statement({...a.actor,actorId:'sales'},'deal',period),null)
+  await t.test('O09 | 管理者の1請求と2発注の訂正後原価。未取得の会社保管料は配賦しない',async t=>{
+    t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T12:00:00+09:00')})
+    const invoice={...ref,actorId:'staff',companyId:'issuer',agreementRevision:'rev',invoiceId:'doc',approvalId:'quote'}
+    let reads=0
+    const owners:CurrentCollectionRecords={
+      costs:{period,records:{...records,costs:async()=>{reads++;return costs}}},
+      calendar:{sample:async()=>({key:invoice,databaseDay:today,observedAt:new Date().toISOString(),
+        invalidated:new AbortController().signal})},
+      provider:{nowMs:Date.now,payments:async()=>null,approval:async()=>null,inbox:async()=>null,verify:async()=>null},
+      bank:{credits:async()=>null},accounting:{journals:async()=>null},
+      closing:{approvals:async()=>null,periods:async()=>null,corrections:async()=>null},
+      funding:async()=>null,
+    }
+    for(const role of ['sales','client']){
+      const x=structuredClone(a.x)
+      x.profiles[0].role=role
+      const result=await bindCurrentCaseCollections(local(x).db,owners)('deal')
+      assert.equal(result.invoice,null)
+      assert.equal('orderCosts' in result,false)
+    }
+    assert.equal(reads,0)
+    const joined=await bindCurrentCaseCollections(db,owners)('deal')
+    assert.ok('orderCosts' in joined&&joined.orderCosts)
+    assert.deepEqual([joined.invoice?.totalJpy,joined.invoice?.netJpy,joined.payment,joined.finance],
+      [2787,1394,null,null])
+    assert.deepEqual(joined.orderCosts,{period,currency:'JPY',tax:'excluded',statementRevision:8,lines:[
+      {orderId:'po-a',state:'confirmed',costJpy:650},{orderId:'po-b',state:'confirmed',costJpy:975},
+    ]})
+    assert.equal(reads,2)
+    const screen=renderToStaticMarkup(await SettlementCheck({db,dealId:'deal',resolve:()=>owners}))
+    assert.equal(reads,4)
+    assert.match(screen,/顧客の差引入金記録 1,394円/)
+    assert.doesNotMatch(screen,/650|975|po-a|journal|保管/)
+    const missing={...records,sales:{...records.sales,statement:async()=>({...statement,
+      lines:statement.lines.map((row,i)=>i===1?{...row,costJpy:null}:row)})}}
+    const partial=await bindCurrentCaseCollections(db,{...owners,costs:{period,records:missing}})('deal')
+    assert.ok('orderCosts' in partial)
+    assert.deepEqual(partial.orderCosts?.lines,[joined.orderCosts.lines[0],{orderId:'po-b',state:'missing',costJpy:null}])
+    const stopped=new AbortController()
+    const changed={...records,costs:async()=>({...costs,invalidated:stopped.signal})}
+    const revoked=await bindCurrentCaseCollections(local(a.x,p=>{
+      if(p.table==='summary'&&p.read===2)stopped.abort()
+    }).db,{...owners,costs:{period,records:changed}})('deal')
+    assert.ok(stopped.signal.aborted&&'orderCosts' in revoked)
+    assert.equal(revoked.orderCosts,null)
+    assert.deepEqual(revoked.invoice,joined.invoice)
+  })
   assert.deepEqual(a.x,before)
   b.controller.abort()
   assert.equal(verified.invalidated.aborted,true)

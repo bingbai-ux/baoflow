@@ -3,7 +3,7 @@ import { amount, check, id, isoDay, stableSnapshot } from './check'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { todayInJapan } from '../process/stages'
 import { bindInvoiceClock, openBusinessDay, type BusinessClock, type InvoiceClockSession } from './business-date'
-import { readTodaysCaseCollections, type CaseCollectionSource, type CollectionEvidence } from './case-collections'
+import { readTodaysCaseCollections, type CaseCollectionSource, type CollectionEvidence, type InvoiceCosts } from './case-collections'
 import { readCaseAccounting } from './case-accounting'
 import { bindCaseCashReview, type CaseFundingResolver, type FundingSelection } from './customer-receipts'
 import type { BankMatch } from './collections'
@@ -122,6 +122,7 @@ function bankReader(records:CollectionBankRecords|null,mode:'credit'|'history'):
 
 export type CurrentCollectionRecords=CollectionBankRecords & Pick<CollectionOwners,'provider'|'funding'> & Readonly<{
   calendar:BusinessClock<Key>
+  costs?:InvoiceCosts|null
 }>
 const japan=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo'})
 
@@ -154,8 +155,9 @@ export function readIssuedCustomerAccounting(staff:SupabaseClient,dealId:string,
 export function currentCollectionSource(records:CurrentCollectionRecords|null):CaseCollectionSource{
   return {async read(key,day){
     if(typeof window!=='undefined'||!records||!isoDay(day)||!separate(records))return null
-    const {provider,bank,accounting,closing,funding,calendar}=records
+    const {provider,bank,accounting,closing,funding,calendar,costs}=records
     if(!calendar)return null
+    const owner=costs?.records,period=costs&&Object.freeze({...costs.period})
     const pinned=await openBusinessDay(calendar,key,day).catch(()=>null)
     if(!pinned)return null
     const current=()=>{
@@ -165,7 +167,13 @@ export function currentCollectionSource(records:CurrentCollectionRecords|null):C
       return amount(now)&&japan.format(now)===day
     }
     const result=await issued({provider,bank:bindCollectionBank(records),funding},current).read(key,day)
-    return result&&current()?{...result,recheckDay:pinned.recheck}:null
+    const receipts=result&&current()?{...result,recheckDay:pinned.recheck}:null
+    if(costs===undefined)return receipts
+    // The same invoice and calendar cover all POs. Do not allocate the
+    // single customer invoice or the company's storage closing across them.
+    const active=()=>!!costs&&!!owner&&!!period&&records.costs===costs&&
+      costs.records===owner&&same(costs.period,period)&&records.calendar===calendar&&pinned.current()
+    return {key,receipts,current:active,recheckDay:pinned.recheck,costs:period&&owner?{records:owner,period}:null}
   }}
 }
 
@@ -194,7 +202,7 @@ export function bindAssignedInvoiceReview(staff:SupabaseClient,dealId:string,ses
     !records.provider||!records.bank||'statements' in records.bank||!records.accounting||!records.closing||
     typeof records.funding!=='function'||typeof session.query!=='function'||!(session.invalidated instanceof AbortSignal))
     return {collections:async()=>denied,cash:async()=>held}
-  const {provider,bank,accounting,closing,funding}=records
+  const {provider,bank,accounting,closing,funding,costs}=records
   const {auth,from,rpc}=staff,{getUser}=auth
   const {query,invalidated}=session
   const clock=bindInvoiceClock(session),day=todayInJapan()
@@ -203,7 +211,7 @@ export function bindAssignedInvoiceReview(staff:SupabaseClient,dealId:string,ses
   const current=()=>!retired&&!invalidated.aborted&&session.invalidated===invalidated&&session.query===query&&
     staff.auth===auth&&auth.getUser===getUser&&staff.from===from&&staff.rpc===rpc&&day===todayInJapan()&&
     records.provider===provider&&records.bank===bank&&records.accounting===accounting&&records.closing===closing&&
-    records.funding===funding&&!('calendar' in records)
+    records.funding===funding&&records.costs===costs&&!('calendar' in records)
   const calendar:BusinessClock<Key>={async sample(key){
     if(!current()||key.dealId!==dealId)return null
     const row=await clock.sample(key)
@@ -225,7 +233,7 @@ export function bindAssignedInvoiceReview(staff:SupabaseClient,dealId:string,ses
     book??=selected.reader
     return selected
   }
-  const collections=bindCurrentCaseCollections(staff,{provider,bank,accounting,closing,funding:resolve,calendar})
+  const collections=bindCurrentCaseCollections(staff,{provider,bank,accounting,closing,funding:resolve,calendar,costs})
   const cash=bindCaseCashReview(staff,resolve,calendar)
   return {
     async collections(...args:never[]){
@@ -241,11 +249,11 @@ export function bindAssignedInvoiceReview(staff:SupabaseClient,dealId:string,ses
   }
 }
 
-export function issuedCaseCollections(owners:CollectionOwners|null):CaseCollectionSource{
+export function issuedCaseCollections(owners:CollectionOwners|null):CaseCollectionSource<CollectionEvidence>{
   return issued(owners)
 }
 
-function issued(owners:CollectionOwners|null,live?:()=>boolean):CaseCollectionSource{
+function issued(owners:CollectionOwners|null,live?:()=>boolean):CaseCollectionSource<CollectionEvidence>{
   return {async read(selection,day){
     if(typeof window!=='undefined'||!owners||!isoDay(day))return null
     try{

@@ -54,7 +54,8 @@ async function customer(db:SupabaseClient,dealId:string,asOf:string,reader:CaseA
   const captured:{key?:Key;approval?:ApprovalSet;account?:CollectionEvidence['account']}={}
   const result=await readCaseCollections(db,dealId,asOf,{
     async read(scope,day){
-      const evidence=await source.read({...scope},day)
+      const result=await source.read({...scope},day)
+      const evidence=result&&'receipts' in result?result.receipts:result
       if(!evidence?.account||!same(scope,evidence.key)||evidence.invalidated.aborted)return null
       const key={...scope,kind:'customer-receipt' as const,revision:evidence.revision}
       const approvals=await reader.approvals({...key},day)
@@ -163,7 +164,8 @@ async function supplier(db:SupabaseClient,target:{id:string;order:string},asOf:s
 export type SupplierRecords=Readonly<{settlement:PurchaseSettlementReader;closing:ClosingRecords|null}>
 type Suppliers=((orderId:string)=>SupplierRecords|null)|null
 type InvoiceCheck=Readonly<{invoice:CollectionEvidence['key'];watch(signal:AbortSignal):void}>
-async function supplierCase(db:SupabaseClient,dealId:string,asOf:string,records:Suppliers,checkInvoice?:InvoiceCheck){
+async function supplierCase(db:SupabaseClient,dealId:string,asOf:string,records:Suppliers,
+  checkInvoice?:InvoiceCheck|Pick<InvoiceCheck,'invoice'>){
   const unavailable={state:'held',orders:null,activeCount:null,next:reason,...restricted} as const
   try{
     const sources=new Map<string,SupplierCheck>()
@@ -218,7 +220,7 @@ async function supplierCase(db:SupabaseClient,dealId:string,asOf:string,records:
       }
       return {orderId,purchase:result.purchase,invoice,...view}
     })
-    if(checkInvoice){
+    if(checkInvoice&&'watch' in checkInvoice){
       // Retain the settlement and journal guards until the customer's
       // invoice and the assigned login have finished their final recheck.
       const guards=[basis().invalidated]
@@ -262,8 +264,8 @@ export async function readSupplierAccounting(db:SupabaseClient,dealId:string,asO
   return (await supplierCase(db,dealId,asOf,records,checkInvoice)).view
 }
 
-export async function readCostLinks(db:SupabaseClient,dealId:string,asOf:string,records:Suppliers){
-  const {links}=await supplierCase(db,dealId,asOf,records)
+export async function readCostLinks(db:SupabaseClient,dealId:string,asOf:string,records:Suppliers,invoice?:InvoiceCheck['invoice']){
+  const {links}=await supplierCase(db,dealId,asOf,records,invoice&&{invoice})
   try{return links?.()??null}catch{return null}
 }
 
