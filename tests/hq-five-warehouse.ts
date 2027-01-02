@@ -38,8 +38,11 @@ export async function fiveWarehouse({admin, staff, company, dealId, orderId, pag
   if (customer.email !== 'cup-' + company + '@example.test') throw Error('Synthetic cup customer required')
   await read(staff.from('deals').select('id').eq('id', dealId).eq('client_id', company)
     .eq('sales_user_id', sales.id).single(), 'assigned case')
-  await read(staff.from('factory_purchase_orders').select('id').eq('id', orderId).eq('deal_id', dealId)
+  const purchase = await read(staff.from('factory_purchase_orders').select('snapshot').eq('id', orderId).eq('deal_id', dealId)
     .eq('quantity', 100).eq('status', 'ordered').single(), 'cup order')
+  const itemName = purchase.snapshot?.item_name
+  if (typeof itemName !== 'string' || !itemName.trim() || purchase.snapshot.quantity_unit !== '個')
+    throw Error('Frozen item name and unit required')
 
   const partner = uuid(), warehouse = '合成日本倉庫 ' + partner.slice(0, 8)
   await read(admin.from('logistics_partners').insert({id: partner, company_name: warehouse,
@@ -96,7 +99,7 @@ export async function fiveWarehouse({admin, staff, company, dealId, orderId, pag
       .single(), 'assigned consignment'))
     const before = await shipment()
     expect(before).toMatchObject({status: 'in_transit', received_by: null, inbound_shipment_items: [
-      {item_id: item, quantity_unit: '個', expected_quantity: 20, expected_cartons: 1, received_quantity: null},
+      {item_id: item, item_name: itemName, quantity_unit: '個', expected_quantity: 20, expected_cartons: 1, received_quantity: null},
     ]})
     const line = before.inbound_shipment_items[0]
     const finish = await open('inbound')
@@ -140,7 +143,7 @@ export async function fiveWarehouse({admin, staff, company, dealId, orderId, pag
     submitted = true
     const inventory = await read(staff.from('inventory_items').select('item_name,unit,quantity_on_hand')
       .eq('id', itemId).eq('client_id', company).eq('deal_id', dealId).single(), 'cup stock')
-    expect(inventory).toEqual({item_name:'合成カップ', unit:'個', quantity_on_hand:40})
+    expect(inventory).toEqual({item_name:itemName, unit:'個', quantity_on_hand:40})
     expect(await read(staff.from('shipment_requests').select('id').eq('client_id', company).limit(1),
       'empty customer queue')).toEqual([])
     await access.role('client')
@@ -151,8 +154,8 @@ export async function fiveWarehouse({admin, staff, company, dealId, orderId, pag
     if (await stock.getAttribute('aria-pressed') !== 'true') await stock.click()
     const list = page.getByRole('list', {name:'お預かり中の在庫'})
     await expect(list).toContainText(/40\s*個/)
-    await list.getByRole('button', {name:'合成カップ の出荷を依頼', exact:true}).click()
-    const units = page.getByRole('spinbutton', {name:'合成カップ の出荷数', exact:true})
+    await list.getByRole('button', {name:itemName + ' の出荷を依頼', exact:true}).click()
+    const units = page.getByRole('spinbutton', {name:itemName + ' の出荷数', exact:true})
     await expect(units).toHaveAttribute('id', 'order-' + itemId)
     await expect(units).toHaveAttribute('max', '40')
     await units.fill('10')
@@ -170,7 +173,8 @@ export async function fiveWarehouse({admin, staff, company, dealId, orderId, pag
     const history = number.locator('../..')
     await expect(history).toContainText('依頼受付')
     await expect(history).toContainText('合成店舗')
-    await expect(history).toContainText(/合成カップ\s*×10\s*個/)
+    await expect(history).toContainText(itemName)
+    await expect(history).toContainText(/×10\s*個/)
     await finish()
     original = structuredClone(saved)
     return saved
@@ -194,7 +198,7 @@ export async function fiveWarehouse({admin, staff, company, dealId, orderId, pag
     await expect(card).toContainText('合成店舗')
     await expect(card).toContainText('依頼受付')
     const line = card.getByRole('list', {name:'出荷明細'}).getByRole('listitem')
-    await expect(line).toContainText('合成カップ')
+    await expect(line).toContainText(itemName)
     await expect(line).toContainText(/出荷数\s*10\s*個/)
     await expect(line).toContainText(/現在庫\s*40\s*個/)
     expect(await requestRecord()).toEqual(original)
@@ -224,7 +228,7 @@ export async function fiveWarehouse({admin, staff, company, dealId, orderId, pag
     await expect(card).toContainText(customer.company_name)
     await expect(card).toContainText(original.destination_name)
     const detail = card.getByRole('list', {name:'出荷明細'}).getByRole('listitem')
-    await expect(detail).toContainText('合成カップ')
+    await expect(detail).toContainText(itemName)
     await expect(detail).toContainText(/出荷数\s*10\s*個/)
     await expect(detail).toContainText(/現在庫\s*40\s*個/)
     await checkShipmentWidth(card)

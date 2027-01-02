@@ -317,7 +317,7 @@ if(five){
     await openSupply(page,dealId,orderId)`)
   example=change(example,`      await view('/portal?tab=stock')
       const {showUsage}`,`      const {openMyStock}=await import('../hq-five-stock-entry')
-      await openMyStock(page)
+      await openMyStock(page,orders[0].snapshot.item_name)
       const {showUsage}`)
   // The factory attaches all three originals on its order, with a fourth
   // label only after staff approved this same submission. No batch upload.

@@ -45,7 +45,8 @@ export async function openSupply(page:Page,dealId:string,orderId:string){
   }catch{throw Error('合成の分納案件を開けません。'+stage)}
 }
 
-export async function openMyStock(page:Page){
+export async function openMyStock(page:Page,itemName:string){
+  if(typeof itemName!=='string'||!itemName.trim())throw Error('発注時の品名が必要です')
   let stage='顧客ホームと分納先の一致'
   try{
     await limitDesk(page.context())
@@ -63,7 +64,7 @@ export async function openMyStock(page:Page){
     await expect(stock).toHaveAttribute('aria-pressed','true')
     const item=main.getByRole('list',{name:'お預かり中の在庫',exact:true}).getByRole('listitem')
     await expect(item).toHaveCount(1)
-    await expect(item.getByText('合成カップ',{exact:true})).toBeVisible()
+    await expect(item.getByText(itemName,{exact:true})).toBeVisible()
     await expect(item.locator('.stock-units')).toContainText('30 個')
     await expect(item.getByRole('button',{name:'使用量を設定・確認',exact:true})).toBeVisible()
     await finish()

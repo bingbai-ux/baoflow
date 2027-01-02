@@ -3,6 +3,7 @@
 // The separate --supply pair sends both approved orders to the warehouse.
 import {randomUUID} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
+import {bindPortalReorder} from '../src/lib/commerce/portal-reorder.ts'
 import {readPartialDelivery,readDeliveredSource} from '../src/lib/commerce/delivered-source.ts'
 import {assignedAgreement} from '../src/lib/finance/factory-receipts.ts'
 import {accountingReview,mockAccounting} from '../src/lib/finance/accounting.ts'
@@ -71,11 +72,24 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
   const {ref,actors,plus,through,cutoff}=await isolatedStock({staff,colleague,client,foreign,company,dealId,agreementId,today})
   const verifySupply=verifyPurchaseSupply({staff,colleague,client,foreign,ref,orderId,order,other,
     salesId:actors.get(staff),buyerId:actors.get(client),from:today,through,cutoff,readAtClose,inspectUsage,inspectTrial})
-  const inbound=(q,item_id)=>staff.rpc('create_inbound_shipment_atomic',{
-    p_input:{purchase_order_id:orderId,deal_id:dealId,client_id:company,request_key:uuid(),
-      ...(item_id?{shipped_on:today}:{}),
-      lines:[{item_name:'合成カップ',quantity_unit:'個',item_id,expected_quantity:q,expected_cartons:q===20?1:2}]},
+  check(typeof order.item_name==='string' && order.item_name.trim() &&
+    order.quantity_unit==='個' && order.quantity===100,'frozen name and unit on this order')
+  const onFile=itemId=>({purchase_order_id:orderId,deal_id:dealId,client_id:company,
+    line:{item_id:itemId??null,item_name:order.item_name,quantity_unit:order.quantity_unit}})
+  // The form for a versioned, split PO is still missing. Only the isolated
+  // fixture supplies a packing slip, quantity, dispatch date and request ID.
+  const inbound=({line,...target},quantity,cartons)=>staff.rpc('create_inbound_shipment_atomic',{
+    p_input:{...target,request_key:uuid(),...(line.item_id?{shipped_on:today}:{}),
+      lines:[{...line,expected_quantity:quantity,expected_cartons:cartons}]},
     p_shipment_no:'TEST-'+uuid()})
+  async function prepare(itemId){
+    const view=await readPurchaseInboundAllocation(staff,dealId,orderId,'prepare')
+    const booked=itemId?20:0
+    check(same(view,{state:'read',orderId,unit:'個',ordered:100,directPlanned:60,inboundBooked:booked,
+      unallocated:40-booked,preparation:onFile(itemId)}) && view.unallocated>=20,
+      'assigned sales must see the same frozen line and remaining units after '+booked)
+    return view.preparation
+  }
   async function assignment(booked){
     const result=await readPurchaseInboundAllocation(staff,dealId,orderId)
     check(same(result,{state:'read',orderId,unit:'個',ordered:100,directPlanned:60,
@@ -83,7 +97,7 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
   }
   // Direct plans already consume 60 approved units. A second allocation
   // to stock must fit the remaining 40, including concurrent receipts.
-  const rejected=await inbound(41)
+  const rejected=await inbound(onFile(),41,2)
   check(rejected.error?.message==='Allocation exceeds QC approved cumulative quantity' && !rejected.data,'direct and stored units counted twice')
   // Inspection timestamps belong to the Tokyo day. Keep the dated
   // movement window on the original posting date, including before 09:00.
@@ -116,22 +130,30 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
     const actual=await readPartialDelivery(client,dealId,orderId)
     check(same(actual,{state:'read',scope:'partial',quantity:100,unit:'個',directAccepted:60,canReorder:false}),
       'only the signed-in customer can inspect the three direct cartons')
+    // The same server binding used by readPortalPurchase, on the customer
+    // session only. No order ID or synthetic selling adapter is supplied.
+    const portal=bindPortalReorder(client,dealId,actors.get(client),null,company)
+    check(same(await portal.history(),{...actual,state:'held'}),'customer history must keep the direct total on hold')
     held(await readDeliveredSource(client,dealId))
   }
   if(warehouse){
     await partial()
     for(const db of [staff,foreign])held(await readPartialDelivery(db,dealId,orderId))
     held(await readPartialDelivery(client,dealId,uuid()))
+    held(await bindPortalReorder(client,dealId,actors.get(client),null,uuid()).history())
+    held(await bindPortalReorder(client,dealId,actors.get(foreign),null,company).history())
     await assignment(0)
     for(const db of [client,colleague,foreign])held(await readPurchaseInboundAllocation(db,dealId,orderId))
     held(await readPurchaseInboundAllocation(staff,dealId,uuid()))
+    for(const db of [client,colleague,foreign])held(await readPurchaseInboundAllocation(db,dealId,orderId,'prepare'))
   }
   // #9 may book the second consignment against an item created by the
   // first receipt. Neither a missing plan nor a booked plan is an arrival.
   async function receive(itemId){
     // No quantity or existing item selector on #9's versioned shipping desk.
     // This setup remains a synthetic booking, never a staff UI confirmation.
-    const {shipmentId}=await read(inbound(20,itemId),'book consignment')
+    const prepared=warehouse?await prepare(itemId):onFile(itemId)
+    const {shipmentId}=await read(inbound(prepared,20,1),'book consignment')
     if(warehouse){
       const booking=await read(staff.from('inbound_shipments').select('updated_at,received_at,status')
         .eq('id',shipmentId).eq('purchase_order_id',orderId).eq('deal_id',dealId).eq('client_id',company)
@@ -140,13 +162,17 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
       const ahead=Date.parse(booking.updated_at)-Date.now()
       await afterRecord(booking.updated_at)
       await assignment(itemId?40:20)
+      const next=await readPurchaseInboundAllocation(staff,dealId,orderId,'prepare')
+      if(!itemId)held(next)
+      else check(next.state==='read' && next.unallocated===0 && next.preparation===null,
+        'no further booking after the second plan')
       console.log('PASS HQ booking / prior to receipt, observed clock offset ms',ahead)
     }
     const receipt=()=>read(staff.from('inbound_shipment_items')
-      .select('id,item_id,expected_quantity,quantity_unit,received_quantity,received_cartons').eq('shipment_id',shipmentId).single(),'receive line')
+      .select('id,item_id,item_name,expected_quantity,quantity_unit,received_quantity,received_cartons').eq('shipment_id',shipmentId).single(),'receive line')
     const line=await receipt()
     check(line.expected_quantity===20 && line.quantity_unit==='個' && line.received_quantity===null &&
-      line.item_id===(itemId??null),'planned receipt')
+      line.item_id===(itemId??null) && line.item_name===order.item_name,'planned receipt')
     held(await selected())
     if(itemId){
       held(await selected(staff,orderId,cutoff,today))
@@ -196,7 +222,7 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
   await consignment([])
   if(warehouse){
     await assignment(40)
-    console.log('PASS HQ allocation / sales owner PO 100, direct 60, booked 0 to 20 to 40. Remainder 40 to 20 to 0. Bookings synthetic.')
+    console.log('PASS HQ allocation / sales owner PO 100, direct 60, booked 0 to 20 to 40. Remainder 40 to 20 to 0. Frozen line, second receipt same item, synthetic bookings.')
   }
   await reference(2)
   if(inspect)await inspect('received',40,'250円')
@@ -304,7 +330,7 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
   if(warehouse){
     await handoff(0,10,header.request_no)
     await partial()
-    console.log('PASS HQ signed-in buyer / direct 60 of 100 before and after warehouse dispatch, no reorder')
+    console.log('PASS HQ signed-in buyer / purchase history direct 60 of 100 before and after warehouse dispatch, no reorder')
     const ordinary=await readCurrentOrderSupply(staff,dealId,orderId)
     check(ordinary.state==='read'&&ordinary.stock.onHand===30&&!('outboundRequests' in ordinary)&&
       !JSON.stringify(ordinary).includes(header.request_no),'no request numbers on ordinary supply')
