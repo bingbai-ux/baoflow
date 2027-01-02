@@ -244,13 +244,13 @@ type CustomerPort=ReorderPort & {
 export function bindIssuedCustomerReorder(client:()=>Database,sourceId:string,connection?:Connection|null):CustomerPort {
   let session:{port:ReorderPort;guarded:HistoryTransact;owner:ClientScope}|undefined
   let pin:Pick<Delivery,'owner'|'stamp'>|undefined
-  let loading=false,lookupOnly=false,multiple=false
+  let loading=false,lookupOnly=false,historyOnly=false
   function remember({owner,stamp}:Pick<Delivery,'owner'|'stamp'>){
     requireMatch(!pin || (stamp===pin.stamp && sameBuyer(owner,pin.owner)))
     pin={owner:{...owner},stamp}
   }
   async function open(){
-    if(typeof window!=='undefined' || !connection || multiple)return null
+    if(typeof window!=='undefined' || !connection || historyOnly)return null
     if(session)return session
     if(loading)return null
     loading=true
@@ -272,7 +272,7 @@ export function bindIssuedCustomerReorder(client:()=>Database,sourceId:string,co
         requireMatch(displayedActor===undefined || result.owner.actorId===displayedActor)
         requireMatch(displayedCompany===undefined || result.owner.clientId===displayedCompany)
         remember(result)
-        multiple='scope' in result.history
+        historyOnly='scope' in result.history
         return result.history
       }catch{return held}
     },

@@ -381,6 +381,51 @@ test('本人が全3便を検収。承認済みの1明細の前回金額だけを
   assert.deepEqual(x,before)
 })
 
+test('購入履歴の分納 | 本人の表示中の発注だけで60個を再照合。全量・金額・受付と区別',async()=>{
+  const split=splitDelivery()
+  const partial={state:'held',scope:'partial',quantity:100,unit:'個',directAccepted:60,canReorder:false}
+  const {db,calls}=local(split)
+  assert.deepEqual(await bindPortalReorder(db,deal,actor,null,company).history(),partial)
+  for(const name of [account,documents,packets,queue])assert.equal(calls.filter(k=>k===name).length,2,name)
+  assert.deepEqual(await readCustomerDocumentTotals(db,deal),{state:'held'})
+  let transactions=0
+  const adapter:CustomerReorderAdapter={async transact(){transactions++;throw Error('unexpected transaction')}}
+  const portal=bindPortalReorder(db,deal,actor,adapter,company)
+  assert.deepEqual(await portal.history(),partial)
+  assert.deepEqual(await portal.prepare(),{state:'held'})
+  assert.deepEqual(await portal.receipt(),{state:'held'})
+  const pinned=bindIssuedCustomerReorder(()=>db,deal,adapter)
+  assert.deepEqual(await pinned.history(actor,company),{...partial,state:'read'})
+  Object.assign(split,example())
+  assert.deepEqual(await pinned.history(actor,company),{state:'held'})
+  assert.equal((await pinned.inspect()).state,'blocked')
+  assert.deepEqual(await bindPortalReorder(db,deal,actor,adapter,company).history(),{...expected,confirmationConnected:true})
+  assert.equal(transactions,0)
+})
+
+test('購入履歴の分納 | 会社・本人・検収・版・発注のいずれかが合わなければ数量なし',async()=>{
+  const read=(x:Input,who=actor,client=company,visit?:Visit)=>
+    bindPortalReorder(local(x,visit).db,deal,who,null,client).history()
+  assert.deepEqual(await read(splitDelivery(),id(87)),{state:'held'})
+  assert.deepEqual(await read(splitDelivery(),actor,id(88)),{state:'held'})
+  for(const edit of [
+    x=>x.orders[0].plans[0].accepted=19,
+    x=>x.account.payload.role='factory',
+    x=>x.packets[0].snapshot.revision=id(91),
+    x=>{
+      const o=x.account.payload.orders[0]
+      x.account.payload.orders.push({...o,id:id(92),plans:o.plans.splice(1)})
+    },
+  ] as Change[]){
+    const x=splitDelivery()
+    edit(x)
+    assert.deepEqual(await read(x),{state:'held'})
+  }
+  assert.deepEqual(await read(splitDelivery(),actor,company,(x,name,n)=>{
+    if(name===account && n===2)x.orders[0].id=x.account.payload.orders[0].id=id(93)
+  }),{state:'held'})
+})
+
 test('未認証・別本人・別法人・未検収や日付不明は帳票明細に進まない',async()=>{
   const edits:Change[]=[
     x=>x.login=null,x=>x.login=id(30),x=>x.account.payload.role='sales',

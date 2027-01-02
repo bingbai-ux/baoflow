@@ -89,6 +89,9 @@ function sessionFor(db:Session,dealId:string,displayedActor:string,adapter?:Cust
         const result=await open()
         if(!result)return held
         const {history,port}=result
+        // This case has a verified direct receipt, but no completed purchase
+        // history. Keep it outside both the price display and confirmation.
+        if('scope' in history && history.scope==='partial')return {...history,state:'held' as const}
         return port&&!('scope' in history)?{...history,confirmationConnected:true as const}:history
       }catch{return held}
     },
