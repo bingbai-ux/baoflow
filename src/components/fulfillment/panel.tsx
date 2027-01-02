@@ -14,6 +14,40 @@ type ExternalScope = Scope & { audience?: Exclude<Queue['actor'],'staff'> }
 type Target = { id?: string; cursor?: string; plan?: string; actor?: Queue['actor'] }
 type Receipt = Pick<ShipmentCommand,'id'|'orderId'|'op'> & { planId?: string }
 
+// A page-local brake only. Store no form data, actor ID or request ID.
+// Matching a freshly authorised view can only disable input. This is not a
+// receipt, a durable stop, or a way to recover/submit a missing command.
+const pauseKey='baoDeliveryPaused'
+function pausedView():string|null {
+  const state=window.history.state
+  if (!state || !Object.hasOwn(state,pauseKey)) return null
+  return typeof state[pauseKey]==='string' ? state[pauseKey] : 'unknown'
+}
+
+function changePause(expected:string|null,next:string|null) {
+  try {
+    if (pausedView()!==expected) return false
+    const prior=window.history.state
+    if (prior!==null && (typeof prior!=='object' || Array.isArray(prior))) return false
+    const state={...prior}
+    if (next===null) delete state[pauseKey]
+    else state[pauseKey]=next
+    window.history.replaceState(state,'')
+    return pausedView()===next
+  } catch { return false }
+}
+
+async function planViewTag(data:Queue,id:string) {
+  const o=data.order
+  const plan=o?.plans.find(p=>p.id===id)
+  if (!o || !plan) throw new Error('指定された便を確認できません。')
+  const view=JSON.stringify([window.location.pathname,window.location.search,data.actor,o.id,
+    isStaffOrder(o)?o.spec_revision:null,plan.id,plan.revision,plan.clearance_id,
+    plan.legs.map(leg=>[leg.id,leg.live,leg.revoked])])
+  const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(view))
+  return Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('')
+}
+
 function receiptFor(command:ShipmentCommand,result:{outcome:string; planId?:string}):Receipt|undefined {
   if (result.outcome!=='saved') return
   const input=typeof command.input.plan_id==='string' ? command.input.plan_id : undefined
@@ -60,6 +94,14 @@ function QueuePanel({ dealId, orderId, planId, staff, audience }: ExternalScope 
   const [target,setTarget]=useState<Target>({id:orderId,plan:planId})
   const pending=useRef<ShipmentCommand|null>(null)
   const writing=useRef(false)
+  const marked=useRef<string|null>(null)
+  const suspended=useRef<string|null>(null)
+  const releaseMarker=useCallback(()=>{
+    if (marked.current===null) return true
+    if (!changePause(marked.current,null)) return false
+    marked.current=null
+    return true
+  },[])
   const revision=useRef(0)
   const feedback=useRef<HTMLDivElement>(null)
   const actor=data?.actor ?? target.actor ?? audience
@@ -76,6 +118,8 @@ function QueuePanel({ dealId, orderId, planId, staff, audience }: ExternalScope 
     setMessage('')
     setFailure('')
     try {
+      if (!request && suspended.current===null) suspended.current=pausedView()
+      const pause=suspended.current
       // A history read can never issue a second shipment command. A visible
       // milestone from a different request is not a receipt for this one.
       if (request && staff) {
@@ -99,18 +143,42 @@ function QueuePanel({ dealId, orderId, planId, staff, audience }: ExternalScope 
       if (to.plan && order?.plans.filter(p=>p.id===to.plan).length!==1) {
         throw new Error('指定された便は担当外か、閲覧期限が過ぎています。')
       }
+      if (pause!==null) {
+        // Only a currently visible plan of the same edition may be shown.
+        // Leave the incoming link intact and never resume from a priority plan.
+        const queue=response.data
+        const matches=await Promise.all((order?.plans??[]).map(async p=>
+          await planViewTag(queue,p.id)===pause?p.id:null))
+        if (seq!==revision.current) return
+        const visible=matches.filter((id):id is string=>id!==null)
+        if (visible.length!==1 || pausedView()!==pause) {
+          setData(null)
+          setMode('unknown')
+          setFailure(chinese?'批次未确认，请联系 BAO。请勿重复提交。':
+            '元の便は未確認です。入力を保留し、運営の配送担当に確認してください。')
+          return
+        }
+        to={...to,plan:visible[0]}
+      }
       if (receipt && (receipt.orderId!==order?.id || receipt.planId!==to.plan ||
         (request && (request.id!==receipt.id || request.op!==receipt.op)))) {
         throw new Error('対象の発注と受付を確認できません。')
       }
-      if (request && receipt) pending.current=null
+      if (request && receipt) {
+        if (!releaseMarker()) throw new Error('対象の操作を確認できません。')
+        pending.current=null
+      }
       const showPlans=order && (!staff || (isStaffOrder(order) && readiness(order).next==='plans'))
       const plan=to.plan ?? (showPlans ? priorityPlan(role,order.plans)?.id : undefined)
       setTarget({...to,id:order?.id,plan,actor:role})
       setView(seq)
       setData(response.data)
       setRefresh(n=>n+1)
-      if (pending.current) {
+      if (pause!==null) {
+        setFailure(chinese?'原操作未确认，请联系 BAO。请勿重复提交。':
+          '元の受付は未確認です。再入力は保留中です。運営の配送担当に確認してください。')
+        setMode('unknown')
+      } else if (pending.current) {
         setFailure(chinese ? '已刷新记录，仍无法确认原操作。请勿重复提交。' : '履歴を更新しました。元の受付を確認できないため、記録を保留しています。')
         setMode('unknown')
       } else {
@@ -129,7 +197,7 @@ function QueuePanel({ dealId, orderId, planId, staff, audience }: ExternalScope 
           ? (chinese?'保存结果未知。请重新读取记录，不要重复提交。':'保存結果は未確認です。'+reason)
           : reason)
     }
-  },[dealId,staff,audience])
+  },[dealId,staff,audience,releaseMarker])
 
   useEffect(()=>{
     void load({id:orderId,plan:planId})
@@ -145,7 +213,7 @@ function QueuePanel({ dealId, orderId, planId, staff, audience }: ExternalScope 
   }
 
   async function execute(command:ShipmentCommand) {
-    if (writing.current || pending.current) return
+    if (writing.current || pending.current || suspended.current!==null) return
     writing.current=true
     pending.current=command
     const seq=++revision.current
@@ -157,14 +225,33 @@ function QueuePanel({ dealId, orderId, planId, staff, audience }: ExternalScope 
       setFailure(cn?'保存结果未知。请读取记录，暂时不能重复提交。':'保存結果は未確認です。履歴を読み直してください。再保存は停止中です。')
     }
     try {
+      if (command.input.plan_id!==undefined) {
+        let tag:string|undefined
+        try {
+          if (data && current?.id===command.orderId && target.plan && command.input.plan_id===target.plan &&
+              current.plans.filter(p=>p.id===target.plan).length===1) tag=await planViewTag(data,target.plan)
+        } catch { /* Do not issue the command if its view cannot be marked. */ }
+        if (seq!==revision.current || pending.current!==command) return
+        if (!tag || !changePause(null,tag)) {
+          pending.current=null
+          suspended.current='unavailable'
+          setMode('unknown')
+          setFailure(cn?'无法确认批次，未提交。请联系 BAO。':
+            '便の確認を続けられないため送信していません。運営の配送担当に確認してください。')
+          return
+        }
+        marked.current=tag
+      }
       const result=await saveFulfillment(command)
       if (seq!==revision.current || pending.current!==command) return
       const receipt=receiptFor(command,result)
       if (receipt) {
+        if (!releaseMarker()) { hold(); return }
         pending.current=null
         await load({...target,id:receipt.orderId,plan:receipt.planId},receipt)
         if (command.op==='advance_shipped' || command.op==='advance_delivered' || (actor==='factory' && command.op==='report')) router.refresh()
       } else if (result.outcome==='rejected') {
+        if (!releaseMarker()) { hold(); return }
         pending.current=null
         setView(seq)
         setMode('editing')
