@@ -164,6 +164,52 @@ export function readAtClose(asOf){
   return financeReader.readPurchaseSupply
 }
 `
+
+// Keep terms, money and proof on the login of their owner. This fixture is
+// pinned above. Refuse to produce a synthetic success for an unrecognised path.
+function supplierAndProof(input){
+  let example=input
+  const edit=(from,to)=>{example=change(example,from,to)}
+  edit("  const proposal=await ok(factoryAction(factory,'propose_terms',{total_usd:'10',upfront_usd:'10',lead_days:20,payment_mode:'full_prepaid',\n    balance_due:'before_shipment',expected_bank:(await workflow(factory)).registered_bank}))",`  const {proposeSupplier,ackSupplier}=await import('../hq-five-supplier')
+  const {agreeSupplier,reportSupplier}=await import('../hq-five-supplier-staff')
+  const {openProofDesk,continueProduction,openManufacture}=await import('../hq-five-proof-entry')
+  await role('factory')
+  const proposal=await proposeSupplier(page,orderId,()=>workflow(factory))`)
+  edit("  await ok(factoryAction(staff,'agree_terms',{terms_id:proposal.terms_id,expected_terms:(await workflow(staff)).terms[0],bank_verified:true,bank_evidence:'合成原本を照合',note:'合成合意'}))",
+    "  await role('staff')\n  await agreeSupplier(page,dealId,orderId,proposal.terms_id,()=>workflow(staff))")
+  edit("  const transfer=await ok(factoryAction(staff,'report_transfer',{amount_usd:10,sent_on:days.start,reference:'TEST-'+uuid(),sent_confirmed:true}))",
+    '  const transfer=await reportSupplier(page,orderId,days.start,()=>workflow(staff))')
+  edit("  await ok(factoryAction(factory,'ack_receipt',{report_id:transfer.report_id,amount_usd:10,received_on:days.start,bank_reference:'TEST-'+uuid(),bank_confirmed:true}))",
+    "  await role('factory')\n  await ackSupplier(page,orderId,transfer.report_id,days.start,()=>workflow(factory))")
+  edit("  expect(await nextFactory()).toBe('upload')",`  expect(await nextFactory()).toBe('upload')
+  await role('staff')
+  await openProofDesk(page,dealId,orderId,'V1')`)
+  edit("  await role('staff');await view(detail+'?step=9')","  await role('staff')\n  await openProofDesk(page,dealId,orderId,'V2')")
+
+  // Identity changes and damaged originals are exercised by the direct case.
+  // In this case the same five desks keep their original roles across the job.
+  edit("  await originalRecovery(finalProof.id,revisedBytes,bytes,()=>blocked(answer(factory,finalProof.id,'approve',revisedSha),/校正の原本/))",'')
+  const switched=example.slice(example.indexOf("  // The same identity cannot reuse"),example.indexOf("  await role('client');await view('/portal')"))
+  if(!switched.includes('finally{await changeProfile')||!switched.includes('別の担当者'))throw Error('Missing original proof guards')
+  edit(switched,`  expect(await nextFactory()).toBe('client')
+  expect((await getProofs(staff,orderId))[0].history[0].decisions).toHaveLength(1)
+`)
+  edit("  await view('/portal')\n  await expect(page.locator('a[href*=\"'+orderId+'\"]')).toHaveCount(0)","  await expect(page.locator('a[href*=\"'+orderId+'\"]')).toHaveCount(0)")
+  edit("  await view('/portal')\n  const proofLink=page.getByRole('link',{name:/校正を確認して回答/})","  const proofLink=page.getByRole('link',{name:/校正を確認して回答/})")
+  edit("  await view('/factory')\n  const reviewLink=page.getByRole('link',{name:'查看最新校样并答复 →'})","  const reviewLink=page.getByRole('link',{name:'查看最新校样并答复 →'})")
+  edit("  await role('client');await view('/portal')","  await role('client')")
+  edit("  await view('/portal')\n  await expect(proofLink).toHaveCount(0)",`  const home=page.getByRole('navigation',{name:'作業メニュー',exact:true}).getByRole('link',{name:'案件・在庫',exact:true})
+  await expect(home).toHaveAttribute('href','/portal')
+  await home.click()
+  await expect(page).toHaveURL('http://127.0.0.1:3200/portal')
+  await expect(proofLink).toHaveCount(0)`)
+  edit("  await view(detail+'?step=9')","  const handOver=await continueProduction(page,dealId,orderId,9)")
+  edit("  expect(await nextFactory()).toBe('start')","  expect(await nextFactory()).toBe('start')\n  await handOver()")
+  edit("  await view('/factory/orders/'+orderId)",'  await openManufacture(page,orderId)')
+  edit("  await view(detail+'?step=10')","  const onStart=await continueProduction(page,dealId,orderId,10)")
+  edit("  await expect(page.getByRole('link',{name:'検品・出荷条件を確認',exact:true})).toBeVisible()","  await expect(page.getByRole('link',{name:'検品・出荷条件を確認',exact:true})).toBeVisible()\n  await onStart()")
+  return example
+}
 const helpers=[]
 if(five){
   example=cupForms(example,true)
@@ -192,6 +238,7 @@ if(five){
 `)
   example=change(example,"  await ok(audit(staff,5,{...site,reviewed_on:date()}))",'')
   example=change(example,"=>r.revision===5).orders).toBe(1)","=>r.revision===1).orders).toBe(1)")
+  example=supplierAndProof(example)
   example=change(example,"  const issued=await ok(staff.rpc('save_issuer_company',{p_payload:issuer}))",'')
   example=change(example,'  await openFiveIntake(page,staff)',`  const {prepareIssuer}=await import('../hq-five-issuer')
   const issued=await prepareIssuer(page,staff,issuer)
