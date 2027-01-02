@@ -305,7 +305,13 @@ export function bindIssuedCommunication(source:CommunicationIssuers|ReceiptSourc
 
 // The saved follow advances the lead. Only a separately retained match
 // may identify the earlier handoff; today's brand is not its edition.
-export type ScheduledContact=Version & Readonly<{key:Key;scheduleId:string;rightsUntil:string}>
+// Only the schedule issuer can select the factory correspondence. A
+// matching draft by itself does not identify a purchase or a sent email.
+type ScheduledOrder=Readonly<{
+  orderId:string;factoryId:string;agreementRevision:string;specRevision:string
+  attributionVersion:number;handoffSource:string|null;attempt:Attempt|null;linkId:string|null
+}>
+export type ScheduledContact=Version & Readonly<{key:Key;scheduleId:string;rightsUntil:string;order?:ScheduledOrder}>
 type SavedContactReader=(target:CrmTarget)=>Promise<ScheduledContact|null>
 async function scope(reader:CommunicationReader,actorId:string,dealId:string,
   saved:SavedContactReader|undefined,pins:AbortSignal[],scheduledOnly:boolean){
@@ -324,7 +330,7 @@ async function scope(reader:CommunicationReader,actorId:string,dealId:string,
       same(target,{...key.target,lead:{...key.target.lead,version:key.target.lead.version+1}}))
     pins.push(invalidated)
     requireActive(...pins)
-    return {key,source,review:null,rightsUntil,scheduleId,revision}
+    return {key,source,review:null,rightsUntil,scheduleId,revision,order:row.order}
   }
   check(job&&matchesIntake(job,target)&&job.status==='done'&&job.result_id===job.draft_id&&job.lease_until===null)
   const review=await reader.salesResult(dealId)
@@ -336,7 +342,7 @@ async function scope(reader:CommunicationReader,actorId:string,dealId:string,
   return {key,source,review,rightsUntil:review.rightsUntil,attempt:job.attempts}
 }
 
-async function history(db:Session['db'],file:Evidence){
+async function history(db:Session['db'],file:Evidence,saved?:Pick<ScheduledContact,'order'>){
   const {key:{actorId,target:{lead,dealId},receivedAt},approved:a,attempt,arrival,reply,manual,linkId}=file
   const now=Date.now()
   check(file.permission==='allowed'&&Number.isSafeInteger(file.version)&&file.version>0&&
@@ -345,11 +351,20 @@ async function history(db:Session['db'],file:Evidence){
   // authorization is separate from a customer's sales consent.
   if(a.party==='factory'){
     check(a.purpose==='order'&&a.language==='zh'&&canonicalId(a.orderId))
-    const order=await db.from('factory_purchase_orders').select('id,deal_id,factory_id,status')
+    const order=await db.from('factory_purchase_orders')
+      .select('id,deal_id,factory_id,status,agreement_revision:snapshot->>agreement_revision,spec_revision:snapshot->>spec_revision')
       .eq('id',a.orderId).eq('deal_id',dealId).maybeSingle()
     check(!order.error&&order.data?.id===a.orderId&&order.data.deal_id===dealId&&
       order.data.status==='ordered'&&order.data.factory_id===a.recipientId)
-  }else check(a.party==='client'&&a.purpose==='growth'&&a.language==='ja'&&a.recipientId===lead.contactId)
+    if(saved){
+      const pin=saved.order
+      check(pin&&canonicalId(pin.agreementRevision)&&canonicalId(pin.specRevision)&&
+        pin.agreementRevision===order.data.agreement_revision&&pin.specRevision===order.data.spec_revision&&
+        pin.factoryId===a.recipientId&&pin.orderId===a.orderId&&pin.attributionVersion===file.version&&
+        same(pin.attempt,attempt)&&pin.linkId===linkId&&
+        (attempt?canonicalId(pin.handoffSource??''):pin.handoffSource===null&&linkId!==null))
+    }
+  }else check(!saved?.order&&a.party==='client'&&a.purpose==='growth'&&a.language==='ja'&&a.recipientId===lead.contactId)
   const receipts=await talkStatus(db,dealId)
   check(receipts)
   const latest=receipts.find(r=>r.party===a.party&&r.factoryId===(a.party==='factory'?a.recipientId:null))
@@ -380,6 +395,7 @@ async function history(db:Session['db'],file:Evidence){
         outgoing:deal_communications!communication_id(id,deal_id,author_user_id,author_role,channel,occurred_at)`)
       .eq('deal_id',dealId).eq('id',attempt.id).maybeSingle()
     check(!error&&r?.id===attempt.id&&r.deal_id===dealId&&r.created_by===actorId&&r.revision===attempt.revision&&
+      (!saved?.order||r.handoff_source===saved.order.handoffSource)&&
       r.communication_id===attempt.communication_id&&r.party===a.party&&r.factory_id===latest.factoryId&&
       instant(r.created_at)>=receivedAt&&
       (r.status==='attempting'?r.finished_at===null:instant(r.finished_at)>=instant(r.created_at)&&instant(r.finished_at)<=now))
@@ -493,7 +509,8 @@ export function createCommunicationInbox(reader:CommunicationReader|null=null,id
       const {invalidated}=file
       requireActive(invalidated)
       const version=stableRecord(file)
-      const initial=await history(first.db,file)
+      const savedMatch=start.review===null?start:undefined
+      const initial=await history(first.db,file,savedMatch)
       const login=async()=>{
         const session=await identify()
         check(session?.actor===actor)
@@ -524,7 +541,7 @@ export function createCommunicationInbox(reader:CommunicationReader|null=null,id
           const signal=latest.invalidated
           requireActive(signal)
           pins.push({row:latest,signal})
-          const final=await history((await login()).db,latest)
+          const final=await history((await login()).db,latest,savedMatch)
           check(same(initial,final)&&same(start,await readScope()))
           await login()
           check(active())

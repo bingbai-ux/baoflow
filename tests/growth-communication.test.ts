@@ -76,7 +76,8 @@ function exercise(scheduled=false){
         sales_lead_cases:{archived:false,mismatched:false,missing_evidence:false,quoted:false,agreed:false,
           linked_at:date(-500),term_revision:null,referral_check:null},
         deals:{id:dealId,client_id:lead.clientId,contact_id:lead.contactId,sales_user_id:s.owner,updated_at:date(0),archived_at:null},
-        factory_purchase_orders:{id:factory.orderId,deal_id:dealId,factory_id:factory.recipientId,status:'ordered'},
+        factory_purchase_orders:{id:factory.orderId,deal_id:dealId,factory_id:factory.recipientId,status:'ordered',
+          agreement_revision:id(978),spec_revision:id(979)},
         talk_links:{id:id(907),deal_id:dealId,factory_id:factory.recipientId,created_by:actorId,
           created_at:date(1),...s.link},
         phase1_talk_receipts:{...attempt,deal_id:dealId,created_by:actorId,party:s.mailFactory?'factory':'client',factory_id:s.mailFactory,
@@ -664,12 +665,24 @@ test('営業受付 | 予定保存後も元の引取と発注だけで受付・�
   assert.deepEqual(await page(),summary)
   assert.deepEqual(await read(),denied)
   assert.equal(s.reads,0)
+  const matchedOrder={orderId:factory.orderId,factoryId:factory.recipientId,agreementRevision:id(978),
+    specRevision:id(979),attributionVersion:1,handoffSource:task.id,attempt,linkId:null}
+  let order:typeof matchedOrder|undefined
   source.scheduledContact=async ids=>{
     assert.deepEqual(ids,{actorId,dealId,handoffId:key.draftId,scheduleId})
-    return {key,revision,scheduleId:observed,rightsUntil:date(3600000),invalidated:linked.signal}
+    return {key,revision,scheduleId:observed,rightsUntil:date(3600000),invalidated:linked.signal,order}
   }
   const found={...restrictions,state:'review',next:'案件の連絡履歴を確認',
     history:{...empty,submission:'accepted',arrival:'delivered',reply:'matched'}}
+  // The same draft can have more than one correspondence. A schedule
+  // alone does not select the later mail, order edition or completed task.
+  assert.deepEqual(await record(),saved)
+  for(const change of [{specRevision:id(982)},{agreementRevision:id(983)},{handoffSource:id(984)},
+    {attempt:{...attempt,revision:4}},{attributionVersion:2}]){
+    order={...matchedOrder,...change}
+    assert.deepEqual(await record(),saved)
+  }
+  order=matchedOrder
   assert.deepEqual(await read(),found)
   assert.deepEqual(await record(),{...saved,history:found.history})
   const before=s.reads
