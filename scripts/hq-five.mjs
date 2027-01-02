@@ -100,7 +100,7 @@ import {recordShipment} from '../hq-five-shipment'`)
   // Keep the original rejection and replay checks, and use the ordinary
   // assigned screen for each transfer of custody on the first consignment.
   flow=flow.replace(saved,(call,actor,kind)=>
-    "    if(index===0)await recordShipment(page,role,orderId,p,'"+actor+"','"+kind+"')\n    else "+call.trim())
+    "    if(index===0)await recordShipment(page,role,orderId,p,'"+actor+"','"+kind+"',occurred_at)\n    else "+call.trim())
   if(flow.includes("const customerView=page.getByRole")){
     flow=replace(flow,"      await next.press('Enter')",`      const inspectFirst=measureTask(page,'client-inspect-first')
       await next.press('Enter')`)

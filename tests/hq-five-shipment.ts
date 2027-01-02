@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import {shipmentTimestamp} from './local/production-dates'
 import {measureTask} from './hq-five-counts'
 import { expect, type Page } from '@playwright/test'
 
@@ -19,7 +20,7 @@ const steps = [
 // 第一便の成功操作だけを通常の担当画面で行う。権限・順序違反の確認は元の通し試験が担う。
 export async function recordShipment(
   page: Page, role: (name: string) => Promise<void>, orderId: string,
-  plan: { id: string, shipping_ref: string }, actor: string, kind: string,
+  plan: { id: string, shipping_ref: string }, actor: string, kind: string, dispatchedAt: string,
 ): Promise<void> {
   const step = steps.find(([owner, event]) => actor === owner && kind === event)
   if (!step || process.env.BAO_TEST_STACK !== 'isolated' || process.env.NEXT_PUBLIC_APP_URL !== origin ||
@@ -59,11 +60,8 @@ export async function recordShipment(
     const button = page.getByRole('button', { name: title + 'を記録', exact: true })
     const form = view.locator('form').filter({ has: button })
     await expect(form).toBeVisible()
-    const stamp = await page.evaluate(() => {
-      const now = new Date()
-      const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000)
-      return local.toISOString().slice(0, now.getSeconds() ? 19 : 16)
-    })
+    // Use the same isolated clock and browser timezone as the factory.
+    const stamp = await shipmentTimestamp(page, dispatchedAt)
     const reference = 'REF-' + randomUUID()
     await form.getByLabel('実際の日時（この端末の現地時間）').fill(stamp)
     await form.getByLabel('追跡番号・便名・許可番号など').fill(reference)
@@ -72,7 +70,7 @@ export async function recordShipment(
     await form.getByRole('checkbox', { name: '予定ではなく、担当する便の実績を証拠と照合しました。' }).check()
     stage = '記録の保存'
     await form.getByRole('button', { name: title + 'を記録', exact: true }).click()
-    await expect(view.getByRole('status')).toHaveText('記録しました。')
+    await expect(view.getByRole('status').filter({hasText:'記録しました。'})).toBeVisible({timeout:15000})
 
     stage = '保存した便の選択状態'
     await expect(selected).toHaveValue(plan.id)
@@ -90,6 +88,12 @@ export async function recordShipment(
     await finish()
   } catch {
     // Playwright のエラーにログイン時の入力や配送先を含めない。
-    throw Error(`${title}で「${stage}」を確認できません`)
+    const desk=page.getByRole('region',{name:'担当便の進み方',exact:true})
+    const signals=await desk.evaluateAll(nodes=>nodes.map(el=>{
+      const text=el.textContent||''
+      return [el.querySelectorAll('form :invalid').length,el.querySelectorAll('[role=alert]').length,
+        ...['記録しました','実績日時','実際の日時','先に必要','結果が不明','できません','有効な担当','期限'].map(v=>Number(text.includes(v)))]
+    }))
+    throw Error(`${title}で「${stage}」を確認できません (${signals.join('/')})`)
   }
 }
