@@ -12,7 +12,7 @@ export async function requestFiveSpec(page:Page,dealId:string,customerMail:strin
   receive:()=>Promise<{token:string}>){
   await limitDesk(page.context())
   const path=app+'/deals/'+dealId
-  if(!id.test(dealId)||page.url()!==path+'?step=2'||
+  if(!id.test(dealId)||![path,path+'?step=2'].includes(page.url())||
     !customerMail.startsWith('cup-')||!customerMail.endsWith('@example.test')||
     !id.test(customerMail.slice(4,-'@example.test'.length))||
     process.env.RFQ_MAIL_FROM!=='Synthetic BAO <sender@example.test>'){

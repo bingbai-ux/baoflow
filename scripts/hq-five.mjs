@@ -42,7 +42,7 @@ import {issueAgreement} from '../hq-five-agreement'
 // checks on this same fixture. Neither path edits the original #9 exercise.
 function productForms(input,stock){
   let source=replace(input,'  const save=await ok(product(payload))','  const save=await registerFiveCup(page,staff,payload)')
-  source=replace(source,`  await view(detail+'?step=2')`,`  await expect(page).toHaveURL('http://127.0.0.1:3200'+detail+'?step=2')`)
+  source=replace(source,`  await view(detail+'?step=2')`,`  expect(['http://127.0.0.1:3200'+detail,'http://127.0.0.1:3200'+detail+'?step=2']).toContain(page.url())`)
   if(!stock){
     source=replace(source,`  const second=await ok(product({...changed,spec_revision:save.spec_revision,specification:{...payload.specification,fields:{...payload.specification.fields,rim:92}}}))`,
       '  const second=await editFiveCup(page,staff,payload,save,first.id,92)')
@@ -87,7 +87,7 @@ function instrument(input){
     '  await approveFactoryProof(page,orderId,finalProof.id,revisedSha)')
   source=replace(source,'  await ok(start())','  await startFactoryProduction(page,orderId,days.start)')
   source=replace(source,"  await role('staff')\n  await page.setViewportSize({width:390,height:844})",
-    "  await role('staff')\n  await page.setViewportSize({width:390,height:844})\n  const openCase=measureTask(page,'staff-lead-to-project')")
+    "  await role('staff')\n  await page.setViewportSize({width:390,height:844})\n  await openFiveIntake(page,staff)\n  const openCase=measureTask(page,'staff-lead-to-project')")
   source=replace(source,'  expect(leadId).toBeTruthy()','  expect(leadId).toBeTruthy()\n  await openCase()')
   source=replace(source,"  const created=await ok(staff.rpc('phase1_create_rfq',{...args,p_request_id:uuid(),p_expected:preview}))",
     "  const created=await factoryRfq(page,role,preview,()=>ok(factory.rpc('portal_factory_rfqs')))")
@@ -106,7 +106,7 @@ function instrument(input){
   source=replace(source,"  await ok(finance(staff,'confirm_receipt',{...inv,report_id:report.report_id,amount_jpy:1394,received_on:date(),bank_reference:'TEST-'+uuid(),bank_confirmed:true}))",
     "  await pay.confirm(report.report_id)")
   source=replace(source,"  await ok(finance(staff,'advance_paid',inv))","  await pay.advance()")
-  return "import {factoryRfq} from '../hq-five-rfq'\nimport {registerFiveCup,editFiveCup} from '../hq-five-item'\nimport {approveQuote} from '../hq-five-quote'\nimport {paymentFlow} from '../hq-five-payment'\nimport {approveFactoryProof,startFactoryProduction} from '../hq-five-proof'\nimport {fiveLogin,limitDesk} from '../hq-five-login'\nimport {observeDesk,measureTask} from '../hq-five-counts'\n"+source
+  return "import {factoryRfq} from '../hq-five-rfq'\nimport {openFiveIntake,registerFiveCup,editFiveCup} from '../hq-five-item'\nimport {approveQuote} from '../hq-five-quote'\nimport {paymentFlow} from '../hq-five-payment'\nimport {approveFactoryProof,startFactoryProduction} from '../hq-five-proof'\nimport {fiveLogin,limitDesk} from '../hq-five-login'\nimport {observeDesk,measureTask} from '../hq-five-counts'\n"+source
 }
 
 export function cupForms(input,stock){

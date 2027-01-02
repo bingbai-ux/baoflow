@@ -70,20 +70,49 @@ async function cupDesk(page:Page,staff:SupabaseClient,payload:CupInput,invitatio
   return {dealId,spec,quantities,fields,state}
 }
 
+// Keep the one-time catalogue setup before the first enquiry. Reuse the
+// visible mobile shortcut; the existing #9 helper reloads this same list.
+export async function openFiveIntake(page:Page,staff:SupabaseClient){
+  await limitDesk(page.context())
+  const {data:{user},error}=await staff.auth.getUser()
+  if(page.url()!==origin+'/'||!user?.email?.endsWith('@example.test')||error||
+      (staff as unknown as {supabaseUrl:string}).supabaseUrl.replace(/\/$/,'')!=='http://127.0.0.1:56081')
+    throw Error('専用の営業画面で登録済みの選択項目を準備してください')
+  await prepareChoices(page,staff)
+  if(page.url()===origin+'/settings/product-master'){
+    await page.getByRole('navigation',{name:'スマホメニュー'}).getByRole('link',{name:'ホーム',exact:true}).click()
+  }
+  await expect(page).toHaveURL(origin+'/')
+  const finish=measureTask(page,'staff-open-leads')
+  await page.getByRole('navigation',{name:'スマホメニュー'}).getByRole('link',{name:'リード',exact:true}).click()
+  await expect(page).toHaveURL(origin+'/leads')
+  await expect(page.getByRole('heading',{name:'リード',exact:true})).toBeVisible()
+  await finish()
+}
+
 // Enter from the new case under the existing staff login. Only the form
 // writes the product. Reopen its saved edition before the first invitation.
 export async function registerFiveCup(page:Page,staff:SupabaseClient,payload:CupInput){
   const {dealId,spec,quantities,fields,state}=await cupDesk(page,staff,payload,null)
   expect(await state(false)).toEqual([])
-  await prepareChoices(page,staff)
-  await page.goto(origin+'/deals/'+dealId+'?step=2')
+  const path=origin+'/deals/'+dealId
+  await expect(page).toHaveURL(path)
+  const selector=page.locator('button[aria-controls="case-stages"]')
+  const add=page.getByRole('button',{name:'＋ 商品を追加',exact:true})
+  await expect(selector).toBeVisible()
+  if(!await add.isVisible()){
+    await selector.click()
+    await page.getByRole('list',{name:'工程の進み具合'}).locator('button[data-stage="2"]').click()
+    await expect(page).toHaveURL(path+'?step=2')
+  }
+  await expect(add).toBeVisible()
   const editor=page.locator('#product-editor')
   const button=(name:string)=>editor.getByRole('button',{name,exact:true})
   const next=(part:string)=>editor.getByRole('button',{name:new RegExp('^次へ.*'+part+'$')}).click()
   const choice=(group:string,name:string)=>editor.getByRole('group',{name:group,exact:true})
     .getByRole('button',{name,exact:true})
   const finish=measureTask(page,'staff-register-cup')
-  await page.getByRole('button',{name:'＋ 商品を追加',exact:true}).click()
+  await add.click()
   await choice('仕様テンプレート','紙カップ').click()
   for(const f of fields){
     const name=f.label+(f.unit?'（'+f.unit+'）':'')
@@ -161,7 +190,7 @@ export async function editFiveCup(page:Page,staff:SupabaseClient,payload:CupInpu
     await page.locator('button[aria-controls="case-stages"]').click()
     await page.getByRole('list',{name:'工程の進み具合'}).locator('button[data-stage="2"]').click()
   }
-  await expect(page).toHaveURL(path+'?step=2')
+  if(![path,path+'?step=2'].includes(page.url()))throw Error('同一案件の商品画面が必要です')
   const row=page.getByRole('list',{name:'登録した商品'}).locator('[data-product-id]')
   await expect(row).toHaveAttribute('data-product-id',previous.productId)
   await row.getByRole('button',{name:'1番目の商品を編集',exact:true}).click()
