@@ -63,7 +63,7 @@ function Detail({state,cup}:{state:Exercise;cup:Cup}){
         <p>{shipment?'第2便　20個入り × 1箱':warehouse?'倉庫分　20個入り × 2箱':order}</p>
         <small>{showPo?'発注 PO-35　／　仕様 S-03':shipment?'集荷予定 1月18日　中国側':warehouse?'倉庫 W-01　／　W-02':'仕様 S-03　／　図面 D1'}</small>
       </div>
-      {ownFullOrder&&!shipment&&<div className="five-qty"><small>注文総数</small><strong>100<span> 個</span></strong></div>}
+      {ownFullOrder&&!shipment&&<div className="five-qty"><small>合計数量</small><strong>100<span> 個</span></strong></div>}
     </div>
     {packing&&<Packing stale={state.stale}/>}
     {showPrice&&!state.stale&&<div className="five-price">
@@ -168,7 +168,7 @@ export default function Five({cup}:{cup:Cup}){
   const [lost,interrupt]=useState(false)
   const [help,explain]=useState(false)
   const top=useRef<HTMLHeadingElement>(null)
-  const {step,selected,next,operator,buyer,receipts}=display(state)
+  const {step,selected,next,operator,receipts}=display(state)
   const {viewer,index,unknown,stale,unselected}=state
   const interrupted=stale||unknown||unselected
   const end=index===terminal&&!unknown
@@ -189,21 +189,21 @@ export default function Five({cup}:{cup:Cup}){
     const result=move(state,id,checked,lost)
     set(result);ask(false);done(!result.unknown);interrupt(false);focus()
   }
-  const demoTitle=state.viewer===step.owner?step.title:'引き継ぎを確認'
+  const demoTitle=!state.unknown&&state.viewer===step.owner?step.title:'引き継ぎを確認'
   const task=display(state)
   const previous=index>0?stepAt(index-1):null
-  const canSee=selected||operator||buyer
+  const showUnknown=unknown&&viewer==='日本ロジ'
+  const owner=unknown?'日本ロジ':step.owner
   const showDesk=tab===primary&&!listing
-  const canRecover=unknown&&viewer==='日本ロジ'||!unknown&&selected
-  const viewTitle=tab!==primary?tab:listing?'担当の作業':unknown?'出庫結果を確認':receipt?'引き継ぎを記録しました':demoTitle
-  const status=interrupted?'要確認':end?'照合待ち':selected?'あなたの作業':'担当者の作業中'
+  const viewTitle=tab!==primary?tab:listing?'担当の作業':showUnknown?'出庫結果を確認':receipt?'引き継ぎを記録しました':demoTitle
+  const status=(showUnknown||interrupted&&selected)?'要確認':end?'照合待ち':selected?'あなたの作業':'担当者の作業中'
   const tray=<div className="five-tray">
-    <div className="five-demo-label">操作見本 <span>外部送信なし</span></div>
-    <label><span>担当</span><select aria-label="見本の担当" value={viewer} onChange={e=>switchTo(e.target.value as Who)}>
+    <div className="five-demo-label">操作見本 <span>合成データ・送信なし</span></div>
+    <label><span>担当</span><select aria-label="見本の担当" title="担当を切り替えて見る" value={viewer} onChange={e=>switchTo(e.target.value as Who)}>
       {people.map(actor=><option key={actor} value={actor}>{actor}</option>)}</select></label>
     <label><span>場面</span><select aria-label="場面を選んで見本をやり直す" value="" onChange={e=>jump(e.target.value)}>
       <option value="" disabled>場面を選ぶ</option>{jumps.map(entry=><option key={entry.id} value={entry.id}>{entry.title}</option>)}</select></label>
-    <button className="five-reset" onClick={()=>jump('quote')}>最初に戻す</button>
+    <button className="five-reset" onClick={()=>jump('quote')}>リセット</button>
   </div>
   return <div className="five-root">
     {tray}
@@ -226,7 +226,7 @@ export default function Five({cup}:{cup:Cup}){
         </div>
         <div className="five-heading">
           <div><h1 ref={top} tabIndex={-1}>{viewTitle}</h1>
-          <p>{operator?'青葉珈琲　／　':''}紙カップ 350 mL　{canSee?'·　案件 BA-0350':'·　担当分のみ'}</p></div>
+          <p>{operator?'青葉珈琲　／　':''}紙カップ 350 mL　·　工程 {step.stage} / 9</p></div>
           {showDesk&&<span className={'five-pill '+(interrupted||end?'warn':'')}>{receipt?'記録済み':status}</span>}
         </div>
         {tab===tabs[2]?<History state={state}/>:tab===tabs[1]?<Timeline state={state} back={()=>go(primary)}/>:
@@ -237,12 +237,11 @@ export default function Five({cup}:{cup:Cup}){
             <button className="five-primary" onClick={()=>go(primary)}>{selected?'この作業を開く':'状況を見る'}</button>
           </section>:
           <div className="five-page">
-            {unknown?<section className="five-box five-wait">
+            {showUnknown?<section className="five-box five-wait">
               <span className="five-pill warn">結果が不明です</span>
               <h2>依頼 R-10 の出庫をもう一度行わないでください</h2>
               <p>保存後に通信が途切れました。追加で依頼できる数だけでは、確保中か出庫済みかを判断できません。</p>
-              <button className="five-primary" onClick={()=>canRecover?
-                (set({...state,unknown:false}),done(true),focus()):switchTo('日本ロジ')}>{canRecover?'同じ依頼の記録を照会する':'日本ロジの見本を見る'}</button>
+              <button className="five-primary" onClick={()=>{set({...state,unknown:false});done(true);focus()}}>同じ依頼の記録を照会する</button>
             </section>:receipt&&previous?<section className="five-box five-wait" role="status">
               <span className="five-caption">{previous.ref}　／　{roleName(previous.owner)}</span><h2>{previous.done}</h2>
               {end?<p>出庫記録は1件、−10個。帳簿在庫30個、確保0個、追加依頼可30個。実箱数と顧客の受領は未確認です。</p>:
@@ -250,13 +249,13 @@ export default function Five({cup}:{cup:Cup}){
               {end&&<p>次は運営が納品との対応を確認します。</p>}
               <button className="five-primary" onClick={()=>switchTo(step.owner)}>
                 {selected?'次の作業へ':roleName(step.owner)+'の見本を見る'}</button>
-            </section>:!selected?<section className="five-box five-wait">
+            </section>:!selected||unknown?<section className="five-box five-wait">
               <h2>今、あなたの作業はありません</h2>
-              <p>{operator||buyer?roleName(step.owner)+'の確認を待っています。':'新しい担当作業が届いたら、ここに表示します。'}</p>
-              <button className="five-primary" onClick={()=>switchTo(step.owner)}>{roleName(step.owner)}の見本を見る</button>
+              <p>{operator||viewer==='顧客'?roleName(owner)+'の確認を待っています。':'新しい担当作業が届いたら、ここに表示します。'}</p>
+              <button className="five-primary" onClick={()=>switchTo(owner)}>{roleName(owner)}の見本を見る</button>
             </section>:<>
               <section className="five-box five-work">
-                <div className="five-due"><span>次の操作　／　{roleName(viewer)}</span><b>{step.due}{!end&&' まで'}</b></div>
+                <div className="five-due"><span>{roleName(viewer)}{next&&next.owner!==viewer?' → '+roleName(next.owner):'の作業'}</span><b>{step.due}{!end&&' まで'}</b></div>
                 <p>{stale?'古い見積 Q-01 を開いています。回答は引き継がれません。最新の差分を確認してください。':
                   unselected?'再ログイン後に便を特定できませんでした。数量は同じです。割り当てられた便を確認してください。':step.note}</p>
                 {unselected?<div className="five-choice"><span>第1便 D-01　20個　記録済み</span>
@@ -274,7 +273,7 @@ export default function Five({cup}:{cup:Cup}){
               </section>
               <div className="five-rail">
                 <section className="five-box five-now">
-                  <div><span>工程 {step.stage} / 9</span><b>{stageNames[step.stage-1].label}</b></div>
+                  <div><span>現在の工程</span><b>{stageNames[step.stage-1].label}</b></div>
                   <div className="five-bar" aria-hidden="true">{stageNames.map(s=><i key={s.n} data-status={s.n===step.stage?'now':s.n<step.stage?'past':'next'}/>)}</div>
                   <button onClick={()=>go(tabs[1])}>進行状況を見る</button>
                 </section>

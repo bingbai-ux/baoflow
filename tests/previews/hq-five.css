@@ -36,7 +36,8 @@
 .five-demo-label{display:flex;align-items:center;gap:12px;margin-right:auto;font-weight:800;font-size:var(--fc-fs-sm)}
 .five-demo-label span{border-left:1px solid var(--fc-sauge);padding-left:12px;color:var(--quiet);font-weight:500}
 .five-tray label{gap:8px;font-size:var(--fc-fs-sm)}
-.five-tray select{border:var(--edge);border-radius:12px;max-width:144px;padding:8px 12px;background:var(--soft);text-overflow:ellipsis}
+body .five-root .five-tray select{border:var(--edge);border-radius:12px;width:116px;max-width:100%;padding:8px 12px;background:var(--soft);text-overflow:ellipsis}
+.five-tray label:last-of-type select{width:144px}
 .five-tray .five-reset{padding:4px 8px;text-decoration:underline;text-underline-offset:4px}
 .five-frame{display:grid;grid-template-columns:236px minmax(0,1fr);background:var(--soft);border-radius:24px;
   min-height:min(808px,calc(100vh - 96px));box-shadow:0 20px 50px rgba(53,30,40,.12);overflow:hidden}
@@ -166,7 +167,8 @@ body:has(.five-root dialog[open]){overflow:hidden}
   .five-root{padding:0;background:var(--soft)}
   .five-frame{border-radius:0;box-shadow:none;min-height:auto}
   .five-tray{padding:4px 12px 8px;background:var(--fc-bg);flex-wrap:wrap;min-height:60px}
-  .five-tray select{max-width:112px;padding:8px}
+  body .five-root .five-tray select{width:96px;max-width:100%;padding:8px 4px}
+  body .five-root .five-tray label:last-of-type select{width:116px}
   .five-tray .five-reset{padding:4px}
   .five-demo-label{font-size:var(--fc-fs-xs)}
   .five-frame aside{padding:8px 12px;gap:4px;justify-content:center}
@@ -204,8 +206,9 @@ body:has(.five-root dialog[open]){overflow:hidden}
 @media(max-width:380px){
   .five-frame main{padding:0 8px 8px}
   .five-tray{padding:4px 8px;gap:4px}
-  .five-tray select{max-width:88px;padding-inline:4px}
-  .five-tray label:last-of-type select{max-width:92px}
+  body .five-root .five-tray select{width:76px;padding-inline:4px}
+  body .five-root .five-tray label:last-of-type select{width:98px}
+  .five-tray .five-reset{font-size:var(--fc-fs-xs);padding-inline:0}
   .five-rail{grid-template-columns:1fr}
   .five-cup{flex-basis:72px}
   .five-work .five-actions .five-primary{padding:12px}
