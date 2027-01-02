@@ -206,7 +206,7 @@ async function bookings(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,lin
 
 // Keep the two booking reads on either side of the signed PO recheck.
 export async function readBookedUnits(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,
-  link:Allocation,observedAt:string,recheck:()=>Promise<void>,
+  link:Allocation,observedAt:string,recheck:(scheduled:number)=>Promise<void>,
   prepare?:{asOf:string;observe:NonNullable<Initial['observe']>}){
   check(typeof window==='undefined' && uuid(item.deal) && uuid(item.client) &&
     uuid(link.orderId) && isInventoryInteger(link.due,1),mismatch)
@@ -220,11 +220,11 @@ export async function readBookedUnits(db:SupabaseClient,item:Pick<Version,'deal'
   if(prepare && first.scheduled>0 && first.scheduled<link.due){
     const receipt=await allocation(db,item,target,first)
     const finish=await linkedStock(db,{deal:item.deal,client:item.client},target,receipt,prepare.observe)
-    await recheck()
+    await recheck(first.scheduled)
     await finish()
     return first.scheduled
   }
-  await recheck()
+  await recheck(first.scheduled)
   check(stableSnapshot(first)===stableSnapshot(await bookings(db,item,target,cutoff)) &&
     stableSnapshot(owner)===stableSnapshot(await readStockDeal(db,item.deal,item.client)),mismatch)
   return first.scheduled

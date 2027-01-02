@@ -1,9 +1,12 @@
+import { createHash } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
+import type { CreateInboundInput } from '../actions/inbound'
 import type { OrderRef } from '../contracts/operations'
 import { isQuantityUnit, type QuantityUnit } from '../process/package-spec'
 import { todayInJapan } from '../process/stages'
 import { completedNotes } from '../shipping/completed-notes'
 import { readPages } from '../supabase/read-pages'
+import { isInventoryInteger } from '../utils/inventory-validation'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
 import { closedReceiptPlans, readAllocatedStock, preparePurchaseStock, readBookedUnits, readStockDeal, type PurchaseRegister } from './stock-source'
 import { prepareReplenishment, type InboundItem, type PurchaseReplenishmentReader, type SupplyReader } from './replenishment'
@@ -583,29 +586,86 @@ async function assignedCase<T>(db:SupabaseClient,dealId:string,
 // Preparation leaves the quantity decision to sales. QC and the write-time
 // limit belong to #9. Do not derive arrival dates or cartons from this PO.
 export function readPurchaseInboundAllocation(db:SupabaseClient,dealId:string,orderId:string,mode?:'prepare'){
-  return assignedCase(db,dealId,async(ref,rows,periodFor,recheck)=>{
+  return inboundAllocation(db,dealId,orderId,mode)
+}
+
+// #17 owns the comparison. The composition root supplies readPackingCheck,
+// never a caller-provided packing result or an unchecked order selection.
+type PackingReader=(db:SupabaseClient,key:Readonly<{
+  dealId:string;companyId:string;agreementId:string;quoteId:string;orderId:string;specRevision:string
+}>)=>Promise<Readonly<{
+  state:'match'|'mismatch'|'held';unit?:string;requested?:number;reply?:number;ordered?:number
+  manufacture:boolean;purchase:boolean
+}>|null>
+
+function inboundAllocation(db:SupabaseClient,dealId:string,orderId:string,mode?:'prepare',
+  selection?:{before:string;quantity:number;readPackingCheck:PackingReader}){
+  return assignedCase(db,dealId,async(ref,rows,periodFor,recheck,issuer,plans)=>{
     const matches=rows.filter(row=>row.order.id===orderId)
     check(matches.length===1 && (mode===undefined || mode==='prepare'),reason)
-    const {line,link,order}=matches[0]
+    const {line,link,order,quote}=matches[0]
     const period=periodFor(previousDay(todayInJapan()))
     check(period.observedAt,reason)
     const destination:{item_id:string|null}={item_id:null}
+    let receipts:PurchaseRegister['plans']=[]
     const prepare=mode==='prepare'?{asOf:period.asOf,async observe(register:PurchaseRegister){
       const verify=async()=>{await readItemInflows(db,register.item.id,register)}
       await verify()
       destination.item_id=register.item.id
+      receipts=register.plans
       return verify
     }}:undefined
-    const booked=await readBookedUnits(db,{deal:ref.dealId,client:ref.clientId},link,period.observedAt,recheck,prepare)
-    check(todayInJapan()===period.asOf,reason)
-    const summary={state:'read',orderId,unit:line.unit,ordered:line.ordered,
-      directPlanned:line.planned,inboundBooked:booked,unallocated:link.due-booked} as const
-    if(!prepare)return summary
-    if(!summary.unallocated)return {...summary,preparation:null} as const
-    check(id(order.itemName) && (!booked || destination.item_id),reason)
-    return {...summary,preparation:{purchase_order_id:orderId,deal_id:dealId,client_id:ref.clientId,
-      line:{...destination,item_name:order.itemName,quantity_unit:line.unit}}} as const
+    function review(booked:number){
+      check(todayInJapan()===period.asOf,reason)
+      const summary={state:'read',orderId,unit:line.unit,ordered:line.ordered,
+        directPlanned:line.planned,inboundBooked:booked,unallocated:link.due-booked} as const
+      if(!prepare)return summary
+      if(!summary.unallocated)return {...summary,preparation:null} as const
+      check(id(order.itemName) && (!booked || destination.item_id),reason)
+      // A quantity alone cannot identify a reviewed assignment, edition or
+      // previous receipt. Keep source identities out of the #9 input.
+      const reviewKey=createHash('sha256').update(stableSnapshot({ref,issuer,link,order,quote,receipts,
+        direct:plans.filter(p=>p.order_id===orderId).map(p=>[p.id,p.quantity])})).digest('hex')
+      return {...summary,reviewKey,preparation:{purchase_order_id:orderId,deal_id:dealId,client_id:ref.clientId,
+        line:{...destination,item_name:order.itemName,quantity_unit:line.unit}}} as const
+    }
+    // Run the packing check between the two assigned-order and stock reads.
+    // A stale selection cannot select a different quote for the reader.
+    async function verify(booked:number){
+      if(selection){
+        const current=review(booked)
+        check(current.unit==='個' && selection.quantity<=current.unallocated &&
+          stableSnapshot(current)===selection.before,reason)
+        const packing=await selection.readPackingCheck(db,Object.freeze({
+          dealId:ref.dealId,companyId:ref.clientId,agreementId:ref.agreementId,
+          quoteId:quote.id,orderId:order.id,specRevision:order.spec,
+        }))
+        check(packing?.state==='match' && packing.unit===current.unit && amount(packing.requested,1) &&
+          packing.requested===packing.reply && packing.reply===packing.ordered &&
+          packing.manufacture===false && packing.purchase===false,reason)
+      }
+      await recheck()
+    }
+    return review(await readBookedUnits(db,{deal:ref.dealId,client:ref.clientId},link,period.observedAt,verify,prepare))
   },mode==='prepare'?'inbound':true)
+}
+
+// Server-side draft only. The caller supplies a selection and its earlier
+// review, never an item to trust. #9 still owns QC, reservation and retries.
+export async function preparePurchaseInboundInput(db:SupabaseClient,dealId:string,orderId:string,
+  reviewed:Awaited<ReturnType<typeof readPurchaseInboundAllocation>>,quantity:number,readPackingCheck:PackingReader){
+  try{
+    check(reviewed.state==='read' && 'preparation' in reviewed && reviewed.preparation &&
+      reviewed.orderId===orderId && reviewed.preparation.deal_id===dealId &&
+      isInventoryInteger(quantity,1) && quantity<=reviewed.unallocated && typeof readPackingCheck==='function',reason)
+    const before=stableSnapshot(reviewed)
+    const current=await inboundAllocation(db,dealId,orderId,'prepare',{before,quantity,readPackingCheck})
+    check(current.state==='read' && 'preparation' in current && current.preparation &&
+      quantity<=current.unallocated && stableSnapshot(current)===before && stableSnapshot(reviewed)===before,reason)
+    const {line,...source}=current.preparation
+    const input={...source,lines:[{...line,expected_quantity:quantity}]} satisfies CreateInboundInput
+    return {state:'prepared',input} as const
+  }catch{return {state:'held'} as const}
 }
 
 // Current sales handoff for a fully received, dedicated warehouse allocation.
