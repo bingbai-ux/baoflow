@@ -1,0 +1,15 @@
+diff --git a/src/lib/commerce/stock-action.ts b/src/lib/commerce/stock-action.ts
+--- a/src/lib/commerce/stock-action.ts
++++ b/src/lib/commerce/stock-action.ts
+@@ -2,4 +2,5 @@
+
+ import { createClient } from '../supabase/server'
++import { usagePublication } from '../../../tests/hq-usage-publication.mjs'
+ import type { ClientScope } from '../contracts/work'
+ import { createPortalUsageAction } from './portal-usage'
+@@ -9,4 +10,4 @@
+ // clock from the page. No writing issuer is installed on the ordinary site.
+ export async function reviewStockUsage(displayed:ClientScope,itemId:string,command:BuyerUsageCommand){
+-  return createPortalUsageAction(createClient,null)(displayed,itemId,command)
++  return createPortalUsageAction(createClient,usagePublication)(displayed,itemId,command)
+ }

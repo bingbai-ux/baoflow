@@ -1,0 +1,16 @@
+diff --git a/src/app/(main)/deals/[id]/page.tsx b/src/app/(main)/deals/[id]/page.tsx
+index 376cc22128573a21a4f03fe076ba1491f990e1b1..239211d86c88036ef43351a4efc5034706a2d895 100644
+--- a/src/app/(main)/deals/[id]/page.tsx
++++ b/src/app/(main)/deals/[id]/page.tsx
+@@ -23,4 +23,5 @@
+ import { conversationRow } from '@/lib/process/talk-content'
+ import type { DealCommunication } from '@/lib/types'
++import { CaseIntake } from '@/lib/growth/case-intake'
+ import { approvedAmount, waitingLabel } from '@/lib/deals/case-workspace'
+ import { readPages } from '@/lib/supabase/read-pages'
+@@ -212,4 +213,5 @@
+           <div className="case-settings">
+             <Link href={`/deals/${id}/edit`}>案件を編集</Link>
++            {!deal.archived_at&&<CaseIntake dealId={id} actor={user.id}/>}
+             <details><summary>連絡待ちの設定</summary>
+               <div className="manual-wait">{deal.archived_at ? waitingLabel(deal.waiting_on) : <WaitingOnBadge dealId={deal.id} value={deal.waiting_on} />}

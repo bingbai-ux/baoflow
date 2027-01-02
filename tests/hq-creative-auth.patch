@@ -1,0 +1,45 @@
+diff --git a/tests/growth-postgres.integration.mjs b/tests/growth-postgres.integration.mjs
+--- a/tests/growth-postgres.integration.mjs
++++ b/tests/growth-postgres.integration.mjs
+@@ -20,4 +20,8 @@
+ if((process.argv.length!==2&&!workflowOnly&&!evidenceOnly) || process.env.BAO_TEST_STACK!=='isolated')
+   throw Error('Use only the dedicated BAO test VM without arguments')
++import { exerciseCreativeScreen, exerciseCampaignScreen } from './hq-creative-screen.mjs'
++const outcome=process.env.BAO_HQ_RECHECK
++if(creativeHold||!creativeRevision||!['held','adopted'].includes(outcome))throw Error('Expected an isolated recheck')
++let localReview
+ const {startSandbox,testEnv}=await import('../scripts/local-supabase-stack.mjs')
+ const {inspectStack}=await import('../scripts/run-local-supabase-e2e.mjs')
+@@ -212,4 +216,5 @@
+     assert.equal(dirname(realpathSync(sandbox.workdir)),realpathSync(tmpdir()))
+     const {project,status}=inspectStack(sandbox.workdir)
++    localReview={project,status,testEnv,outcome}
+     assert.match(project,/^bao-check-[a-f0-9]{12}$/)
+     if(withLogin)await run(project,await fixtureStaff(status,sales),
+@@ -1328,4 +1333,5 @@
+             [dealId,ownerId,requestId])
+           assert.deepEqual(closed.rows,[{id:dealId}])
++          await localReview.withdraw?.()
+         })
+       if(creativeRevision){
+@@ -1721,7 +1727,11 @@
+       await documents.sql(`set request.jwt.claim.sub='${sales.actorId}'`)
+       const docsDb=exerciseConnection(documents.sql)
+-      revisedId=await returned.resume(proposed,fresh.identify,admin.identify,manager.identify,docsDb,creativeHold?'held':undefined)
++      revisedId=await returned.resume(proposed,fresh.identify,admin.identify,manager.identify,docsDb,
++        (deal,review)=>exerciseCreativeScreen(localReview,deal,review,admin.identify,manager.identify,fresh.identify),
++        (read,withdraw)=>exerciseCampaignScreen(localReview,dealId,admin.identify,manager.identify,fresh.identify,read,withdraw))
+       assert.ok(revisedId&&revisedId!==creativeId)
++      assert.equal(localReview.finished,outcome==='adopted'?true:undefined)
+     }finally{
++      await localReview.cancel?.()
+       await documents.close()
+       await manager.signOut()
+@@ -2257,6 +2267,6 @@
+   crmWithdrawal(project,'workflow',seller,admin,manager,true),'both')
+ console.log(recoveryOnly?'PASS assigned recovery / two backends, one consultation and one expired attempt. Stop and transfer closed old grants. Explicit referral pending after new login. No generation or reservation.':
+   creativeHold?'PASS creative hold / original and revision, two expense records. One hold after lost acknowledgement. No adoption, publication or contact.':
+-  creativeRevision?'PASS creative revision / one CRM follow, next sales receipt queued only, revised copy independently adopted. Synthetic sale matched, actual cost and attribution unconfirmed, staged agreement rolled back. No publication or contact.':
++  creativeRevision?'PASS creative revision / original returned, re-submitted and '+outcome+' by the independent reviewer on the case page. No publication or contact.':
+   assignedOnly?'PASS assigned workflow / #9 independent assignment, #11 isolated sales and creative tickets, three logins, independent adoption after reply loss. Two lost sales replies, one follow, exact receipts after login. Stop and transfer independently hid both. Synthetic evidence only.':
+   'PASS case workflow / logged-in consultation, admission, shared claim, review, re-login, sales handoff, next action and stop. No live AI or contact.')

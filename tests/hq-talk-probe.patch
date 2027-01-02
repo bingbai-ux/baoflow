@@ -1,0 +1,58 @@
+--- a/tests/local/phase1-talk-mail.spec.ts
++++ b/tests/local/phase1-talk-mail.spec.ts
+@@ -309,2 +309,55 @@
+   expect((await review()).rows.find((r:{dealId:string})=>r.dealId===deal)).toBeUndefined()
++  // Pick the already visible disclosure before the editor finishes mounting,
++  // then send a browser key without refocusing it. Keep only target categories.
++  const early=await page.addInitScript(route=>{
++    if(window!==window.top||location.pathname+location.search!==route)return
++    const observer=new MutationObserver(()=>{
++      const contacts=document.getElementById('case-contact-records')
++      const summary=contacts?.querySelector<HTMLElement>('ol[aria-label="やり取り"] summary')
++      if(!contacts||!summary?.getClientRects().length||!contacts.querySelector('fieldset[aria-busy]'))return
++      observer.disconnect()
++      const busy=!!contacts.querySelector('fieldset[aria-busy="true"]')
++      const target=(node:EventTarget|null)=>node===summary?'summary':node===contacts?'contacts':'other'
++      const sequence:string[]=[]
++      let enter='none'
++      document.addEventListener('focusin',e=>sequence.push(target(e.target)),true)
++      document.addEventListener('keydown',e=>{if(e.key==='Enter')enter=target(e.target)},true)
++      summary.focus({preventScroll:true})
++      Object.defineProperty(window,'__talkProbe',{value:()=>({
++        busy,sequence,enter,connected:summary.isConnected,open:summary.closest('details')?.open
++      })})
++    })
++    observer.observe(document,{childList:true,subtree:true,attributes:true,attributeFilter:['hidden','style','aria-busy']})
++  },path)
++  const evidence=[]
++  for(const width of [360,1280]){
++    await page.setViewportSize({width,height:800})
++    await page.goto(path)
++    const contacts=page.locator('#case-contact-records')
++    const line=thread.getByRole('listitem').filter({hasText:'BAO → 工場'})
++    const translation=line.getByText('日本語は社内だけ',{exact:true})
++    await expect(line).toHaveCount(1)
++    await expect(line.locator('summary')).toHaveText('社内用の日本語訳（送付対象外）')
++    await expect(translation).toHaveCount(1)
++    await expect(translation).toBeHidden()
++    await expect(panel(page).locator('fieldset[aria-busy="false"]')).toHaveCount(1)
++    await page.keyboard.press('Enter')
++    const sample=await page.evaluate(()=>Reflect.get(window,'__talkProbe')())
++    const result={width,...sample,visible:await translation.isVisible()}
++    console.log('HQ talk',JSON.stringify(result))
++    evidence.push(result)
++    await page.keyboard.press('Escape')
++    const opener=page.getByRole('button',{name:'会話・連絡記録を開く'})
++    await expect(opener).toBeFocused()
++    await page.keyboard.press('Enter')
++    await expect(contacts).toBeFocused()
++    expect(await sentTo(lost)).toHaveLength(1)
++  }
++  await early.dispose()
++  for(const item of evidence){
++    // A repeated focusin for the same disclosure is not a change of target.
++    expect(new Set(item.sequence)).toEqual(new Set(['summary']))
++    expect(item).toMatchObject({busy:true,connected:true,enter:'summary',open:true,visible:true})
++  }
++  await page.setViewportSize({width:360,height:800})
+   await page.goto(path)

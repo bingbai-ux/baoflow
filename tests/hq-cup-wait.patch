@@ -1,0 +1,9 @@
+diff --git a/tests/local/phase1-paper-cup.spec.ts b/tests/local/phase1-paper-cup.spec.ts
+index 7a6390f6cc5b33d25e10c4485136b3ff9907d8b9..7faf62f4bec12fc195ef7be476a0045176b83919 100644
+--- a/tests/local/phase1-paper-cup.spec.ts
++++ b/tests/local/phase1-paper-cup.spec.ts
+@@ -53,3 +53,3 @@
+   const sessions=new Map<string,Session>()
+-  const {role,finish}=observeCupActions(page,localRole(page,sessions),false)
++  const {role,finish}=observeCupActions(page,localRole(page,sessions),true)
+   const btn=(name:string)=>page.getByRole('button',{name,exact:true})

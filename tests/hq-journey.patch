@@ -1,0 +1,6 @@
+--- a/tests/e2e/invite-journey.spec.ts
++++ b/tests/e2e/invite-journey.spec.ts
+@@ -91,2 +91,3 @@
+  await resumed.getByRole('button',{name:'ログアウト',exact:true}).click()
++ await expect(resumed.getByRole('button',{name:'ログイン',exact:true,disabled:false})).toBeVisible()
+  await resumed.goto(company)

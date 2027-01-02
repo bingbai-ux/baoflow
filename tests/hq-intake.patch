@@ -1,0 +1,22 @@
+--- a/tests/e2e/process-stage6.spec.ts
++++ b/tests/e2e/process-stage6.spec.ts
+@@ -110,4 +110,11 @@
+   const templates = panel(page).getByRole('list', { name: '雛形のファイル' })
+   await expect(templates.getByRole('listitem')).toHaveCount(2)
++  const uploaded = (await state(request)).deal_design_files
++  const candidates = uploaded.filter((row:{file_name:string}) => row.file_name === 'wrong.ai')
++  expect(candidates).toHaveLength(1)
++  const id = candidates[0].id
++  expect(id).toBeTruthy()
++  expect(candidates[0].file_url).toBe('/api/case-files/'+id)
++  expect((await page.request.get(candidates[0].file_url)).status()).toBe(200)
+   await panel(page).getByRole('button', { name: 'wrong.ai を削除' }).click()
+   await expect(templates.getByRole('listitem')).toHaveCount(1)
+@@ -115,5 +122,6 @@
+   expect(withdrawn.deal_design_files.map((f:{file_name:string})=>f.file_name)).toEqual(['template.ai'])
+   expect(withdrawn.storage_objects).toHaveLength(2) // 取り消しは復元可能。元のURLではダウンロードできない。
+-  const id=withdrawn.storage_objects[1].split('/').pop()
++  expect(withdrawn.deal_design_files[0].id).not.toBe(id)
++  expect((await page.request.get('/api/case-files/'+withdrawn.deal_design_files[0].id)).status()).toBe(200)
+   expect((await page.request.get('/api/case-files/'+id)).status()).toBe(404)
+   await record(page, '工場から雛形を受け取る'); await record(page, '雛形を顧客へ渡す')

@@ -1,0 +1,89 @@
+diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creative-pg.ts
+--- a/tests/fixtures/growth-creative-pg.ts
++++ b/tests/fixtures/growth-creative-pg.ts
+@@ -23,4 +23,5 @@
+ import { verifyStaffLibrary } from './growth-library-pg'
+ import { verifyAdoptedOutcome } from './growth-outcome-pg'
++import { exerciseIssuedCosts } from '../hq-cost-review.mjs'
+ import { prepareCreativeQuota } from './growth-quota-pg'
+ import { accepted, director, mockPlanner, pilot, reviewer } from './growth'
+@@ -261,5 +262,6 @@
+     // admits its own next sales request. Do not edit an old scope in place.
+     return {requestId,async resume(next:DraftAssignment,operator:Identify,admin:Identify,manager:Identify,
+-      docsDb:ExerciseDB,exercise?:'held'|((id:string,desk:()=>ReturnType<typeof connectCreativeService>['desk'])=>Promise<'held'|'adopted'>)){
++      docsDb:ExerciseDB,exercise?:'held'|((id:string,desk:()=>ReturnType<typeof connectCreativeService>['desk'])=>Promise<'held'|'adopted'>),
++      showCase?:Parameters<typeof verifyAdoptedOutcome>[5]['showCase']){
+       assert.ok(docsDb&&docsDb!==db)
+       const current=await assignedCrmTarget(db,sales.actorId,dealId)
+@@ -384,5 +386,7 @@
+         },
+       }
+-      const inspect=()=>connection(admin,reviewer,updated,assets).desk.materials(dealId)
++      const {prepareCupMaterials}=await import('../hq-creative-material.mjs')
++      const cup=await prepareCupMaterials(product,active,originals,assets)
++      const inspect=(reader=assets)=>connection(admin,reviewer,updated,reader).desk.materials(dealId)
+       const restrictions={canPrint:false,canReuse:false,canSpend:false,canOrder:false,canPublish:false,canContact:false}
+       const denied={...restrictions,state:'hold'}
+@@ -390,7 +394,9 @@
+       assert.deepEqual(await connection(operator,sales,updated,assets).desk.materials(dealId),denied)
+       assert.equal(fileReads,0)
+-      assert.deepEqual(await inspect(),{...restrictions,state:'available',use:'internal-review',
++      assert.deepEqual(await inspect(cup.reader),{...restrictions,state:'available',use:'internal-review',
+         adoptedRevision:current.lead.version,validUntil,materials:[
+           {kind:'photo',revision:2},{kind:'video',revision:1},{kind:'3d',revision:3}]})
++      await cup.verify(inspect,denied)
++      assert.equal(fileReads,1)
+       replaced=true // Same metadata, different bytes in private storage.
+       assert.deepEqual(await inspect(),denied)
+@@ -399,5 +405,5 @@
+       assert.deepEqual(await inspect(),denied)
+       assert.equal(fileReads,2)
+-      assert.deepEqual(requestedBy,[sales.actorId,reviewer.actorId,reviewer.actorId,reviewer.actorId])
++      assert.deepEqual(requestedBy,[sales.actorId,...Array(7).fill(reviewer.actorId)])
+       // Remember only the file edition already checked in this case. Never
+       // reuse the reviewer's grant or choose a different file by recency.
+@@ -502,5 +508,7 @@
+         assert.deepEqual([actor,deal,id],[director,dealId,campaignId])
+       }
++      const photo=cup.registeredPhoto(registered,material)
+       const inventory:CreativeLibraryRecords={
++        reviewUse:photo.reviewUse,
+         async permissions(actor,deal,id){
+           checks.grants++
+@@ -591,5 +599,5 @@
+       }
+       const proposal={...execution,placement:captured}
+-      const production={drafts:[initialExpense,revisedExpense] as const,
++      const production={showCase,issued:exerciseIssuedCosts,drafts:[initialExpense,revisedExpense] as const,
+         invalidated:AbortSignal.any([usageGrant.signal,endReview.signal,endUse.signal,registered.invalidated,
+           photoDuty.invalidated,adPlacement.invalidated])}
+@@ -630,22 +638,25 @@
+           assert.ok(unverified.state==='hold'&&!('observation' in unverified)&&!unverified.canSpend)
+           await deniedReads()
+-          assert.deepEqual(checks,{placement:4,use:4,grants:3,files:3})
++          // One additional manager lookup with the sales record revoked.
++          // It rechecks the creative grant, then stops before cost or fee reads.
++          assert.deepEqual(checks,{placement:9,use:9,grants:8,files:8})
+           expectReads(1)
+           // Active approval for the registered photo cannot replace the
+           // absent signature, production allocation or accounting costs.
+           assert.deepEqual(await reopen().reconcile(dealId),unconfirmedCosts)
+-          assert.deepEqual(checks,{placement:5,use:5,grants:4,files:4})
++          assert.deepEqual(checks,{placement:10,use:10,grants:9,files:9})
+           expectReads(2)
+           endReview.abort()
+           assert.deepEqual(await readPlacement(manager,director),held)
+           endUse.abort()
+           assert.deepEqual(await readPlacement(manager,director),held)
+           await deniedReads()
+-          assert.deepEqual(checks,{placement:7,use:7,grants:5,files:4})
++          assert.deepEqual(checks,{placement:12,use:12,grants:10,files:9})
+           assert.deepEqual(await reopen().reconcile(dealId),unconfirmedCosts)
+-          assert.deepEqual(checks,{placement:8,use:8,grants:5,files:4})
++          assert.deepEqual(checks,{placement:13,use:13,grants:10,files:9})
+           expectReads(2)
+         }finally{records=previous}
+       })
++      photo.complete()
+       const unchanged=await connection(manager,director,updated).store.current(director,campaignId)
+       assert.deepEqual({version:unchanged?.version,link:unchanged?.link},before)

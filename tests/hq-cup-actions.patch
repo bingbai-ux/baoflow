@@ -1,0 +1,16 @@
+diff --git a/tests/local/phase1-paper-cup.spec.ts b/tests/local/phase1-paper-cup.spec.ts
+index ddffc34debbd5aac314987a2c67bbdb4d92dfd2b..7a6390f6cc5b33d25e10c4485136b3ff9907d8b9 100644
+--- a/tests/local/phase1-paper-cup.spec.ts
++++ b/tests/local/phase1-paper-cup.spec.ts
+@@ -1 +1,2 @@
++import { observeCupActions } from '../hq-action-probe'
+ import { verifyOperations } from './phase1-operations-flow'
+@@ -52,3 +53,3 @@
+   const sessions=new Map<string,Session>()
+-  const role=localRole(page,sessions)
++  const {role,finish}=observeCupActions(page,localRole(page,sessions),false)
+   const btn=(name:string)=>page.getByRole('button',{name,exact:true})
+@@ -662,2 +663,3 @@
+   verifyRender()
++  await finish()
+ })

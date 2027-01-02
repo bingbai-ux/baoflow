@@ -1,0 +1,9 @@
+diff --git a/src/lib/growth/case-operations.ts b/src/lib/growth/case-operations.ts
+--- a/src/lib/growth/case-operations.ts
++++ b/src/lib/growth/case-operations.ts
+@@ -3,3 +3,4 @@
+ // Server configuration only. Leave unset until the appointment owner is
+ // connected. Once connected it must explicitly select each ordinary case.
+-export const caseOperationSource:CaseOperationSource|null=null
++import {operationExercise} from '../../../tests/hq-operations-source.mjs'
++export const caseOperationSource:CaseOperationSource=operationExercise

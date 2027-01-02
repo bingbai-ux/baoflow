@@ -1,0 +1,11 @@
+diff --git a/src/lib/finance/settlement-check.tsx b/src/lib/finance/settlement-check.tsx
+--- a/src/lib/finance/settlement-check.tsx
++++ b/src/lib/finance/settlement-check.tsx
+@@ -15,5 +15,6 @@
+ // invoice's sources across requests. No production owner is configured yet.
+ const settlementOwners:SettlementResolver|null=null
+-const supplierOwners:SupplierResolver|null=null
++import { supplierExercise } from '../../../tests/hq-supplier-screen.mjs'
++const supplierOwners:SupplierResolver=supplierExercise
+
+ function mixed(owners:Owners|null|undefined){

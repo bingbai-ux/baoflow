@@ -1,0 +1,8 @@
+--- a/src/components/deals/deal-flow.tsx
++++ b/src/components/deals/deal-flow.tsx
+@@ -322,3 +322,4 @@
+     if (!contactsOpen) return
+-    chatRef.current?.focus({ preventScroll: true })
++    const panel=chatRef.current
++    if(panel&&!panel.contains(document.activeElement))panel.focus({ preventScroll: true })
+     const close = (event: KeyboardEvent) => {

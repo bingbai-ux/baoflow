@@ -1,0 +1,239 @@
+--- a/scripts/measure-phase1-mixed.mjs
++++ b/scripts/measure-phase1-mixed.mjs
+@@ -13,4 +13,79 @@
+ const sample=(xs,percentiles)=>xs.length?percentiles(xs):null
+ const marker='x-bao-local-sample'
++const timeoutMs=20_000,order='ABBA',limited=32
++
++// One isolated experiment. Both arms schedule the whole cohort at once.
++// A permits the full cohort, B limits outstanding pages at the driver only.
++// A failed observation permits one recovery check. A hard stop (e.g. foreign
++// content or a write failure) throws and must never trigger more requests.
++export async function runAdmissionStages(count,stage){
++  assert.ok(count===100||count===1000)
++  const sizes=count===100?[10,100]:[10,100,500,1000]
++  const before=[['firstRoutes',10,200],['warmup',10,200],...sizes.map(n=>['paced',n,40]),
++    ['sustained',count*2,40],...sizes.slice(0,-1).map(n=>['burst',n,0])]
++  for(const [kind,size,pace] of before){
++    if(await stage(kind,size,pace,size)===true)continue
++    await stage('recovery',10,0,10,{after:kind,afterSize:size})
++    return false
++  }
++  for(const [index,arm] of [...order].entries()){
++    const cap=arm==='A'?count:limited
++    const trial={round:index+1,arm,trialCap:cap}
++    const passed=await stage('burst',count,0,cap,trial)
++    const recovered=await stage('recovery',10,0,10,{...trial,after:'burst',afterSize:count})
++    if(passed!==true||recovered!==true)return false
++  }
++  return true
++}
++
++function distribution(sorted){
++  const at=p=>Number(sorted[Math.ceil(sorted.length*p)-1].toFixed(1))
++  return {n:sorted.length,p50:at(.5),p95:at(.95)}
++}
++
++// The fetch timeout starts after admission. Count full elapsed overruns
++// separately, before rounding. A missing completion invalidates the sample.
++export function scheduledSummary(size,values){
++  if(!Number.isSafeInteger(size)||size<1||!Array.isArray(values)||values.length!==size)return null
++  const sorted=[...values]
++  if(sorted.some(ms=>!Number.isFinite(ms)||ms<0))return null
++  sorted.sort((a,b)=>a-b)
++  return {...distribution(sorted),max:Number(sorted.at(-1).toFixed(1)),over20s:sorted.filter(ms=>ms>timeoutMs).length}
++}
++
++// The page and the optional write can finish in either order. Ordinary
++// timing failures permit a recovery sample. Content and write failures do not.
++export function stageGuard(){
++  const checks={},errors={}
++  const add=(map,key)=>{map[key]=(map[key]||0)+1}
++  let stopped=false
++  return {
++    checks,errors,
++    canStart:()=>!stopped,
++    inspect(key){
++      add(checks,key)
++      if(/^(foreign|wrong|staffOnly)/.test(key))stopped=true
++    },
++    async watch(page,save){
++      const received=page.catch(e=>add(errors,e?.name==='TimeoutError'?'timeout':'transport'))
++      if(!save)return received
++      await Promise.all([received,save.catch(()=>{
++        stopped=true
++        add(errors,'write')
++      })])
++    },
++    timing(size,elapsed){
++      const full=scheduledSummary(size,elapsed)
++      if(!full)checks.timingCoverage=1
++      else if(full.over20s)checks.scheduledOver20s=full.over20s
++      return full
++    },
++    finish(){
++      if(stopped||errors.write)throw Error('Local role, content or save check failed; stopping')
++      return !Object.keys(checks).length&&!Object.keys(errors).length
++    },
++  }
++}
++
+ // Complete each join before computing percentiles. Out-of-order responses
+ // are expected. Neither counter leaves this local test in a report.
+@@ -31,6 +106,5 @@
+   // Retain signed differences, which are not a network or queue estimate.
+   deltas.sort((a,b)=>a-b)
+-  const at=p=>Number(deltas[Math.ceil(size*p)-1].toFixed(1))
+-  return {n:size,p50:at(.5),p95:at(.95),negative:deltas.filter(n=>n<0).length}
++  return {...distribution(deltas),negative:deltas.filter(n=>n<0).length}
+ }
+ function failureCode(response,origin){
+@@ -139,5 +213,6 @@
+   if(users.some(x=>x.account.session.expires_at<Date.now()/1000+600))throw Error('Local session lifetime too short')
+   report('mixedPlan',{users:users.length,staff:count/10,clients:count*6/10,factory:count/10,warehouse:count/10,
+-    carrier:count/10,companies:20,ordersForCarrier:0,stock:20,paceMs:40,peakIsUnpaced:true})
++    carrier:count/10,companies:20,ordersForCarrier:0,stock:20,paceMs:40,peakIsUnpaced:true,
++    admissionOrder:order,driverCaps:{A:count,B:limited},recoveryAfterEach:10,fetchTimeoutMs:timeoutMs})
+
+   const counters=()=>JSON.parse(sql(`select json_build_object('reads',blks_read,'hits',blks_hit,
+@@ -145,10 +220,12 @@
+   const failures=[]
+   let writes=0,sequence=0
+-  async function stage(kind,size,pace,cap=size){
++  async function stage(kind,size,pace,cap,trial={}){
++    const label={kind,size,...trial}
+     const before=counters(),offset=events.length,begin=await resources(server)
+     const base=sequence,clients=[]
+     sequence+=size
+     const waits=[],outside=[],pool=[],scheduler=[],early=[],body=[],fromSchedule=[]
+-    const times=[],headers=[],sizes=[],saves=[],errors={},checks={},byRole={}
++    const times=[],headers=[],sizes=[],saves=[],byRole={}
++    const guard=stageGuard(),{errors,checks}=guard
+     let active=0,peak=0,confirmed=0
+     const add=(map,key)=>{map[key]=(map[key]||0)+1}
+@@ -169,5 +246,4 @@
+       confirmed++
+     }
+-    let stopped=false
+     const start=performance.now()
+     await Promise.all(Array.from({length:size},async(_,i)=>{
+@@ -181,5 +257,5 @@
+       // this queue in the end-to-end figure, never as a faster user response.
+       if(active>=cap)await new Promise(resume=>pool.push(resume))
+-      if(stopped){pool.shift()?.();return}
++      if(!guard.canStart()){pool.shift()?.();return}
+       waits.push(performance.now()-ready)
+       active++
+@@ -188,5 +264,5 @@
+       // Never expose session cookies to another origin, including redirects.
+       const fetchHTML=async()=>{
+-        const response=await fetch(origin+u.path,{redirect:'manual',signal:AbortSignal.timeout(20000),
++        const response=await fetch(origin+u.path,{redirect:'manual',signal:AbortSignal.timeout(timeoutMs),
+           headers:{[marker]:String(base+i+1),cookie:'sb-127-auth-token='+cookie(u.account.session).value}})
+         const first=performance.now()
+@@ -203,15 +279,8 @@
+         if(response.status!==200){add(errors,failureCode(response,origin));return}
+         sizes.push(Buffer.byteLength(html)/1024)
+-        for(const key of validate(html,u)){
+-          add(checks,key)
+-          if(/^(foreign|wrong|staffOnly)/.test(key))stopped=true
+-        }
++        for(const key of validate(html,u))guard.inspect(key)
+       }
+       try{
+-        const work=[fetchHTML()]
+-        if(kind==='sustained'&&u.role==='sales')work.push(change(u,i))
+-        const done=await Promise.allSettled(work)
+-        if(done[0].status==='rejected')add(errors,done[0].reason?.name==='TimeoutError'?'timeout':'transport')
+-        if(done[1]?.status==='rejected')add(errors,'write')
++        await guard.watch(fetchHTML(),kind==='sustained'&&u.role==='sales'?change(u,i):null)
+       }finally{active--;pool.shift()?.()}
+     }))
+@@ -225,11 +294,13 @@
+     const linked=spans.filter(s=>s.length===6)
+     const clientMinusServer=pairedIntervals(base,size,clients,spans)
+-    if(!clientMinusServer||scheduler.length!==size||body.length!==size||fromSchedule.length!==size)
++    const scheduledToEnd=guard.timing(size,fromSchedule)
++    if(!clientMinusServer||!scheduledToEnd||[scheduler,early,body,waits,outside].some(xs=>xs.length!==size))
+       checks.timingCoverage=1
+-    report('mixedTimeline',{kind,size,earlyStart:sample(early,percentiles),lateStart:sample(scheduler,percentiles),body:sample(body,percentiles),
+-      scheduledToEnd:sample(fromSchedule,percentiles),server:sample(spans.map(s=>s[0]),percentiles),
++    if(peak>cap||pace===0&&peak!==cap)checks.admissionPeak=1
++    report('mixedTimeline',{...label,earlyStart:sample(early,percentiles),lateStart:sample(scheduler,percentiles),body:sample(body,percentiles),
++      scheduledToEnd,server:sample(spans.map(s=>s[0]),percentiles),
+       linked:linked.length,clientMinusServer,beforeFirst:sample(linked.map(s=>s[1]),percentiles),
+       localWindow:sample(linked.map(s=>s[2]),percentiles),afterLast:sample(linked.map(s=>s[3]),percentiles)})
+-    report('mixedResources',{kind,size,cpuMs:Math.round((end.cpuMicroseconds-begin.cpuMicroseconds)/1000),
++    report('mixedResources',{...label,cpuMs:Math.round((end.cpuMicroseconds-begin.cpuMicroseconds)/1000),
+       elapsedMs:Math.round(duration),rssMiB:Math.round(end.rss/1048576),peakMiB:Math.round(end.peakKiB/1024),
+       admission:cap,wait:sample(waits,percentiles),outside:sample(outside,percentiles)})
+@@ -239,7 +310,7 @@
+       const calls=end.replicas.map(r=>r.transport?.identity?.count??0)
+       if(calls.length!==4||kind==='burst'&&size>=100&&calls.some(n=>n===0))throw Error('Expected four serving workers')
+-      report('mixedReplicas',{kind,size,calls,workers:end.replicas})
+-    } else report('mixedRuntime',{kind,size,loop:end.delay,busy:end.utilization,undici:end.transport})
+-    report('mixedRest',{kind,size,breakdown:Object.fromEntries(Object.entries(rest).map(([k,t])=>[k,percentiles(t)]))})
++      report('mixedReplicas',{...label,calls,workers:end.replicas})
++    } else report('mixedRuntime',{...label,loop:end.delay,busy:end.utilization,undici:end.transport})
++    report('mixedRest',{...label,breakdown:Object.fromEntries(Object.entries(rest).map(([k,t])=>[k,percentiles(t)]))})
+     // A hidden tab may still render a valid shell if its date read was
+     // rejected before any HTTP call. Check the actual read count as well.
+@@ -255,13 +326,13 @@
+     const stats=Object.fromEntries(Object.entries(byRole).map(([k,v])=>[k,percentiles(v)]))
+     const transportFailed=(end.replicas??[end]).some(worker=>Object.values(worker.transport).some(row=>row.failed>0))
+-    const verdict=transportFailed||Object.keys(errors).length||Object.keys(checks).length||restErrors.length||
+-      times.length!==size||active!==0||after.deadlocks!==before.deadlocks||stopped
+-    report('mixedStage',{kind,size,peak,pace,wallMs:Math.round(duration),actors:Math.min(size,users.length),
++    report('mixedStage',{...label,admission:cap,peak,pace,wallMs:Math.round(duration),actors:Math.min(size,users.length),
+       html:sample(times,percentiles),headers:sample(headers,percentiles),kb:sample(sizes,percentiles),
+       completedWrites:confirmed,savePair:sample(saves,percentiles),checks,errors})
+-    report('mixedRole',{kind,size,...stats})
+-    report('mixedDb',{kind,size,calls:calls.length,failed:breakdown,ms:sample(calls.map(e=>e.ms),percentiles),
++    report('mixedRole',{...label,...stats})
++    report('mixedDb',{...label,calls:calls.length,failed:breakdown,ms:sample(calls.map(e=>e.ms),percentiles),
+       reads:after.reads-before.reads,hits:after.hits-before.hits,temp:after.tmp-before.tmp,connections:after.connections,
+       deadlocks:after.deadlocks-before.deadlocks})
++    const verdict=!guard.finish()||transportFailed||restErrors.length||
++      times.length!==size||active!==0||after.deadlocks!==before.deadlocks
+     if(confirmed){
+       writes+=confirmed
+@@ -270,6 +341,5 @@
+       if(ledger!==[writes,writes,writes].join('|'))throw Error('Internal write count mismatch')
+     }
+-    if(verdict)failures.push({kind,size})
+-    if(stopped||errors.write)throw Error('Local role, content or save check failed; stopping')
++    if(verdict)failures.push(label)
+     return !verdict
+   }
+@@ -298,26 +368,8 @@
+     }
+   }
+-  // Stop growth on an error; assess recovery with the same signed-in cohort.
+-  const sizes=smoke?[10,100]:[10,100,500,1000]
+-  // Same ten roles twice, after the independent /login readiness probe.
+-  if(await stage('firstRoutes',10,200)&&await stage('warmup',10,200)){
+-    for(const size of sizes)if(!await stage('paced',size,40))break
+-    if(!failures.length)await stage('sustained',count*2,40)
+-    if(smoke&&!failures.length){
+-      for(const cap of [8,16,32,32,16,8])if(!await stage('limit'+cap,100,0,cap))break
+-    }
+-    if(!failures.length)for(const size of sizes)if(!await stage('burst',size,0))break
+-    if(!failures.length)await stage('repeat',count,0)
+-    // 100 separate logins, 5 and 10 concurrent pages each, no extra users.
+-    // Expose failures cheaply before a full run with 1,000 distinct logins.
+-    if(smoke&&!failures.length){
+-      for(const n of [500,1000]){
+-        if(!await stage('multiTabLimited',n,0,32))break
+-        if(!await stage('multiTab',n,0))break
+-      }
+-    }
+-  }
+-  await stage('recovery',10,0)
+-  report('mixedDone',{writes,failures})
++  // Smoke follows the same comparison with 100 distinct accounts, no extra tabs.
++  const admissionComplete=await runAdmissionStages(count,stage)
++  report('mixedDone',{writes,failures,admissionComplete})
+   assert.equal(failures.length,0,'Mixed role load failed')
+-}
++  assert.equal(admissionComplete,true,'Incomplete admission comparison')
++}

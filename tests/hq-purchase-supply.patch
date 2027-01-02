@@ -1,0 +1,10 @@
+diff --git a/src/lib/finance/purchase-stock.tsx b/src/lib/finance/purchase-stock.tsx
+--- a/src/lib/finance/purchase-stock.tsx
++++ b/src/lib/finance/purchase-stock.tsx
+@@ -12,4 +12,5 @@
+ // A missing server configuration retains the register-only view. A configured
+ // owner that cannot identify this purchase must not fall back to another plan.
+-const stockSupply:StockResolver|null=null
++import { stockExercise } from '../../../tests/hq-supply-source.mjs'
++const stockSupply:StockResolver=stockExercise
+ const held={state:'held'} as const

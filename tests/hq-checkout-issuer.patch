@@ -1,0 +1,9 @@
+diff --git a/src/lib/commerce/portal-purchase.ts b/src/lib/commerce/portal-purchase.ts
+--- a/src/lib/commerce/portal-purchase.ts
++++ b/src/lib/commerce/portal-purchase.ts
+@@ -7,3 +7,4 @@
+ // Only the server can supply this connection. It does not grant eligibility.
+-const checkoutSource:PortalOwnerSource|null=null
++import {checkoutSource as testIssuer} from '../../../tests/hq-portal-issuer.mjs'
++const checkoutSource:PortalOwnerSource|null=testIssuer
+ const issuer=checkoutSource?createOwnerPortalIssuer(createClient,checkoutSource):null

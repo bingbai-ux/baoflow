@@ -1,0 +1,12 @@
+diff --git a/src/lib/product/quality.ts b/src/lib/product/quality.ts
+--- a/src/lib/product/quality.ts
++++ b/src/lib/product/quality.ts
+@@ -25,5 +25,7 @@
+
+ // A missing issuer leaves the existing inspection and lot history readable.
+-export const purchaseQualitySource: ResolvePurchaseQuality | null = null
++import { qualityExercise } from '../../../tests/hq-screen-records.mjs'
++export const purchaseQualitySource: ResolvePurchaseQuality = ({actorId,purchase}) =>
++  qualityExercise(actorId,purchase.dealId,purchase.orderId)
+
+ const restrictions = { purchase: false, manufacture: false, ship: false } as const

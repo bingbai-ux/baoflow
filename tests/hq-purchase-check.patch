@@ -1,0 +1,31 @@
+diff --git a/src/app/(main)/deals/[id]/production/page.tsx b/src/app/(main)/deals/[id]/production/page.tsx
+index 1d01cb6bb8032601ace613bf54619153a5626d8e..38672732de30e48d1db9ebdbed85a3189eb60a93 100644
+--- a/src/app/(main)/deals/[id]/production/page.tsx
++++ b/src/app/(main)/deals/[id]/production/page.tsx
+@@ -9,12 +9,14 @@
+ import {getFactoryQc} from '@/lib/actions/factory-qc'
+ import {FactoryQcPanel} from '@/components/deals/factory-qc-panel'
++import { PurchaseSpec } from '@/lib/product/purchase-spec'
++import { PurchaseStock } from '@/lib/finance/purchase-stock'
+ import { RetryFactoryRead } from '@/components/external/factory-language'
+
+ export default async function ProductionPage({ params, searchParams }: {
+   params: Promise<{id:string}>
+-  searchParams: Promise<{order?:string}>
++  searchParams: Promise<{order?:string;check?:string}>
+ }) {
+   const { id } = await params
+-  const { order } = await searchParams
++  const { order, check } = await searchParams
+   const db = await createClient()
+   const { data: { user } } = await db.auth.getUser()
+@@ -46,4 +48,9 @@
+         </nav>
+       ) : null}
++      {!error&&selected?.snapshot.spec_revision&&selected.status==='ordered'&&(order||orders.length===1)?<>
++        <PurchaseSpec db={db} selection={{id,order:selected.id}} template={selected.snapshot.specification?.template}/>
++        {context?.production&&selected.snapshot.specification?.template==='cup'&&
++          <PurchaseStock db={db} dealId={id} orderId={selected.id} open={check==='stock'}/>}
++      </>:null}
+       {selected?.snapshot.spec_revision&&selected.status==='ordered'?<ProofPanel orderId={selected.id} audience="staff"/>:null}
+       {error ? <p role="alert">発注履歴を確認できません。 <RetryFactoryRead/></p>
