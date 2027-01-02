@@ -32,7 +32,7 @@ function install(){
   check(realpathSync(file)===file,'verified candidate path')
   const input=readFileSync(file)
   check(createHash('sha256').update(input).digest('hex')===
-    '55bb9d81b0efe9d08223e764ae020771749f5150d4c935e16fbaf23670c372a9','reviewed SQL')
+    '3e4f68850b4783ca7977c8d80eb1771275744f666c819637423d61b1e78e30d7','reviewed SQL')
   const child=spawnSync('docker',['--context',testEnv.DOCKER_CONTEXT,'exec','-i',container,
     'psql','-XqAt','-v','ON_ERROR_STOP=1','-U','postgres','-d','postgres'],{
     env:testEnv,encoding:'utf8',timeout:15000,stdio:['pipe','pipe','pipe'],input})
@@ -271,9 +271,49 @@ export async function partialShort({staff,actorId,dealId,company,orderId,agreeme
     same(view.quality,{approved:100,current:true,available:40}) && qualityKey?.salesId===actorId &&
     qualityKey.quoteId===quoteId && view.preparation?.line.item_id===null,'first carton on the assigned approved purchase')
   const requestKey=randomUUID()
-  const booking=await partialBooking({staff,actorId,dealId,company,orderId,agreementId,quoteId,requestKey,
+  let db=staff,ordinary,race,readAt,writes=0
+  if(cancel===true){
+    const used=new Set([requestKey])
+    ordinary=lines=>{
+      const key=randomUUID()
+      check(!used.has(key),'distinct ordinary request')
+      used.add(key)
+      const day=new Date().toISOString().slice(0,10).replaceAll('-','')
+      return staff.rpc(command,{p_input:{request_key:key,client_id:company,deal_id:dealId,purchase_order_id:orderId,lines},
+        p_shipment_no:`IB-${day}-${key.slice(0,4).toUpperCase()}`})
+    }
+    // Start both requests at the registration boundary, after the sales and QC reads.
+    db=new Proxy(staff,{get(source,prop){
+      // A read against the original header has an as-of cutoff no later
+      // than this point. Observe time only, without request/response bodies.
+      if(prop==='from' && race)return table=>{
+        if(table==='inbound_shipments' && readAt===undefined)readAt=Date.now()
+        return source.from(table)
+      }
+      if(prop!=='rpc')return Reflect.get(source,prop,source)
+      return async(name,args,...options)=>{
+        if(name!==command)return source.rpc(name,args,...options)
+        check(++writes===1 && args.p_shipment_no===null && args.p_input.request_key===requestKey &&
+          same(args.p_input,input),'one original dedicated submission')
+        race=await Promise.all([source.rpc(name,args,...options),ordinary(input.lines)])
+        return race[0]
+      }
+    }})
+  }
+  const booking=await partialBooking({staff:db,actorId,dealId,company,orderId,agreementId,quoteId,requestKey,
     quantity:20,view,first:null})
   const {input}=booking
+  const methodHeld=reply=>reply?.data===null && reply.error?.message==='PARTIAL_INBOUND_METHOD'
+  if(cancel===true){
+    const empty=async()=>{
+      const {error,count}=await staff.from('inbound_shipments').select('id',{count:'exact',head:true})
+        .eq('purchase_order_id',orderId)
+      check(!error && count===0,'no prior or rejected booking on this purchase')
+    }
+    await empty()
+    check(methodHeld(await ordinary(input.lines)),'ordinary first carton held before W01')
+    await empty()
+  }
   async function original(){
     const {data,error}=await staff.from('inbound_shipments').select(
       'id,shipment_no,source_request_key,deal_id,client_id,created_by,status,received_by,received_at,updated_at,'+
@@ -293,6 +333,8 @@ export async function partialShort({staff,actorId,dealId,company,orderId,agreeme
   const result=await booking.submit()
   const returned=Date.now()
   const planned=await original()
+  if(cancel===true)check(writes===1 && race && !race[0].error && race[0].data?.success===true &&
+    race[0].data.shipmentId===planned.header.id && methodHeld(race[1]),'only W01 accepted at registration')
   const receipt=await booking.lookup()
   check(receipt.state==='read' && receipt.original==='matched' && !receipt.canResend,'W01 original after recorded time')
   check(receipt.shipmentId===planned.header.id && receipt.lineId===planned.line.id,'W01 shipment and line')
@@ -321,16 +363,24 @@ export async function partialShort({staff,actorId,dealId,company,orderId,agreeme
         'same approved edition and only active reservations')
       return {header,quantity,qc}
     }
-    await unposted(false)
+    check(Number.isFinite(readAt),'observed first receipt lookup')
+    console.log('PASS HQ W01 / recorded minus first header read ms',Date.parse(planned.header.updated_at)-readAt)
+    const beforeChange=await unposted(false)
+    const changed=await staff.from('inbound_shipments').update({purchase_order_id:null})
+      .eq('id',receipt.shipmentId).eq('status','in_transit')
+    check(!changed.data && changed.error?.message==='PARTIAL_INBOUND_ORIGINAL' &&
+      same(beforeChange,await unposted(false)),'cannot disassociate a dedicated booking from its signed purchase')
     const cancelledRow=await staff.from('inbound_shipments').update({status:'cancelled'})
       .eq('id',receipt.shipmentId).eq('status','in_transit').select('id').single()
     check(!cancelledRow.error && cancelledRow.data?.id===receipt.shipmentId,'cancel only the original unposted W01')
     const cancelled=await unposted(true)
+    check(methodHeld(await ordinary(input.lines)) && same(await unposted(true),cancelled),
+      'ordinary method still held after cancellation, original and reservations unchanged')
     check(same(await booking.lookup(),held) && same(await booking.postedFirst(),held),
       'cancelled receipt cannot be reused or handed off')
     const next=await readCartonSelection(staff,dealId,orderId,readPackingCheck,readInboundQuality)
-    check(same(next,{state:'held'}) && same(await unposted(true),cancelled),'no replacement or next carton')
-    console.log('PASS HQ isolated cancellation / W01 cancelled before receipt, no stock, only direct 60 reserved, W02 held')
+    check(writes===1 && same(next,{state:'held'}) && same(await unposted(true),cancelled),'no replacement or next carton')
+    console.log('PASS HQ isolated cancellation / ordinary held before, alongside and after W01, only direct 60 reserved, no stock, W02 held')
     return
   }
   const posted=await staff.rpc('receive_inbound_shipment_atomic',{p_shipment_id:receipt.shipmentId,

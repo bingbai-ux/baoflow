@@ -202,7 +202,10 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
   // Direct plans already consume 60 approved units. A second allocation
   // to stock must fit the remaining 40, including concurrent receipts.
   const rejected=await inbound(bookingInput(selection(onFile(),41),2,uuid()))
-  check(rejected.error?.message==='Allocation exceeds QC approved cumulative quantity' && !rejected.data,'direct and stored units counted twice')
+  // The isolated method check runs before the line reaches the QC guard.
+  // The dedicated race in --partial-limit exercises the QC guard itself.
+  const refusal=versioned?'PARTIAL_INBOUND_METHOD':'Allocation exceeds QC approved cumulative quantity'
+  check(rejected.error?.message===refusal && !rejected.data,'unapproved ordinary booking on split order')
   // Inspection timestamps belong to the Tokyo day. Keep the dated
   // movement window on the original posting date, including before 09:00.
   const selected=(actor=staff,order=orderId,asOf=through,from)=>readOrderStockByPurchase(actor,dealId,order,asOf,from)

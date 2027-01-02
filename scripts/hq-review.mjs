@@ -14,8 +14,8 @@ const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 // New, explicitly assigned slices of #9 and #11. Keep the inherited base
 // and performance snapshots intact. Pin both sides of every replacement.
 const owners=[
-  [phase1,'1a7eeb2f8b30e144641da664e0b046eaf79f20a0',{
-    'scripts/phase1/partial-inbound.sql':'fdbe5b6d49fd2f67b858cf22f1de1700cc26e3f8',
+  [phase1,'d21a5f6cfd54bec149eba80c31e6f54cd0c5c90f',{
+    'scripts/phase1/partial-inbound.sql':'3ff97601a174f8570ea98a7d55b5cb861f4b1391',
     'scripts/phase1/purchase-confirmation.sql':'0ecf3aa18fd7bb02964a2a1d1bb0e6c273259dfd',
     'scripts/phase1/sales-scope.sql':'ac7360d5390c036f7fd1fab292faaed56585a69c',
     'src/components/fulfillment/panel.tsx':'ef8d7f20b7a6fae8abc4115573176c728aa76434',
@@ -35,8 +35,8 @@ const owners=[
     'src/lib/process/reply-notices.ts':'f89f0cecaa90eb9823df3a0b6e8b20e600971ce8',
     'tests/phase1-reply-notices.test.ts':'d9d844385670e69ddd4fc753efff4487b3f1039c',
   }],
-  [perf,'e66504295a4787171cb590aa796fbb5e62591a23',{
-    'docs/Production_Readiness_Standard.md':'fac22cfcfe50c0e53910f0025e7c3b79f8eb5aaf',
+  [perf,'1bd3d2785090d9af22d24858928c69584e3dc780',{
+    'docs/Production_Readiness_Standard.md':'4b26a8468fddaee71eab6c30aa5c62568d939a84',
     'scripts/perf/jobs/dispatch.mjs':'55f28ce912ec7fed866d2ed5f29e5d69a54b6f22',
     'scripts/perf/jobs/draft.sql':'58da0f054246babe4cc0af71082b561b41c5549b',
     'tests/performance-draft.test.mjs':'cf53aca7e2abe8406c42b7e3a97bd831531ea8e0',
