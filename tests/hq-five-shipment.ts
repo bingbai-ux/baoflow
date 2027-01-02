@@ -223,7 +223,7 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
         if(rows){
           const here=rows.filter(row=>row.plan_id===plan.id)
           saved=here.length===0?'absent':here.length===1 && here[0].kind===kind &&
-            here[0].leg_id===plan.legs.find(l=>l.segment===actor)?.id && here[0].created_by===assigned.actorId &&
+            here[0].leg_id===assigned.planned[assigned.index].legs.find(l=>l.segment===actor)?.id && here[0].created_by===assigned.actorId &&
             here[0].reference===submitted.reference && Date.parse(here[0].occurred_at)===submitted.when?'recorded':'conflict'
         }
       }catch{saved='read-failed'}
