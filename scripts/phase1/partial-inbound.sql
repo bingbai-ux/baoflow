@@ -16,14 +16,24 @@ end $guard$;
 create function bao_stock.partial_inbound_lock() returns trigger
 language plpgsql security definer set search_path='' as $$
 begin
+  if tg_op='DELETE' then raise exception 'PARTIAL_INBOUND_IMMUTABLE'; end if;
   if tg_op='UPDATE' then
     if old.shipment_no like 'IB-P1-%' or new.shipment_no like 'IB-P1-%' then
       if row(old.id,old.shipment_no,old.source_request_key,old.source_input_digest,
-             old.created_by,old.purchase_order_id,old.deal_id,old.client_id)
+             old.created_by,old.created_at,old.purchase_order_id,old.deal_id,old.client_id)
           is distinct from row(new.id,new.shipment_no,new.source_request_key,new.source_input_digest,
-             new.created_by,new.purchase_order_id,new.deal_id,new.client_id)
+             new.created_by,new.created_at,new.purchase_order_id,new.deal_id,new.client_id)
         or (old.status='cancelled' and new.status<>'cancelled')
       then raise exception 'PARTIAL_INBOUND_ORIGINAL'; end if;
+      if new.status='received' and old.status='in_transit' then
+        if auth.uid() is null or new.received_by is distinct from auth.uid()
+            or new.received_at is distinct from transaction_timestamp()
+            or not exists(select from public.inbound_shipment_items where shipment_id=old.id
+              and received_quantity is not null and xmin=pg_current_xact_id()::xid)
+        then raise exception 'PARTIAL_INBOUND_RECEIPT'; end if;
+      elsif row(new.received_at,new.received_by) is distinct from row(old.received_at,old.received_by)
+          or (old.status='received' and new.status<>'received')
+      then raise exception 'PARTIAL_INBOUND_IMMUTABLE'; end if;
       return new;
     end if;
   end if;
@@ -244,7 +254,73 @@ begin
   return null;
 end $$;
 
+-- Preserve the reviewed line while allowing the warehouse to enter the actual
+-- count (including a shortage or zero). The original RPC posts the movement,
+-- then completes the line, then the header, all in the same transaction.
+create function bao_stock.partial_inbound_line() returns trigger
+language plpgsql security definer set search_path='' as $$
+declare
+  s public.inbound_shipments;
+  ref uuid;
+begin
+  if tg_op='INSERT' then ref:=new.shipment_id; else ref:=old.shipment_id; end if;
+  if tg_op='UPDATE' and new.shipment_id is distinct from old.shipment_id then
+    if exists(select from public.inbound_shipments
+        where id in (old.shipment_id,new.shipment_id) and shipment_no like 'IB-P1-%')
+    then raise exception 'PARTIAL_INBOUND_IMMUTABLE'; end if;
+    return new;
+  end if;
+
+  select * into s from public.inbound_shipments
+    where id=ref and shipment_no like 'IB-P1-%' for share nowait;
+  if not found then
+    if tg_op='DELETE' then return old; end if;
+    return new;
+  end if;
+  if tg_op='DELETE' then raise exception 'PARTIAL_INBOUND_IMMUTABLE'; end if;
+  if tg_op='INSERT' then
+    -- The deferred header check also requires this one exact line.
+    if s.status<>'in_transit' or s.created_by is distinct from auth.uid()
+        or exists(select from public.inbound_shipment_items where shipment_id=s.id)
+    then raise exception 'PARTIAL_INBOUND_IMMUTABLE'; end if;
+    return new;
+  end if;
+
+  if tg_when='BEFORE' then
+    if s.status<>'in_transit' or old.received_quantity is not null or new.received_quantity is null
+        or new.received_quantity not between 0 and old.expected_quantity
+        or (to_jsonb(new)-array['item_id','received_quantity','received_cartons'])
+           is distinct from (to_jsonb(old)-array['item_id','received_quantity','received_cartons'])
+        or ((old.item_id is not null or new.received_quantity=0) and new.item_id is distinct from old.item_id)
+        or (new.received_quantity>0 and new.item_id is null)
+    then raise exception 'PARTIAL_INBOUND_IMMUTABLE'; end if;
+    return new;
+  end if;
+
+  -- A changed line alone must not imply receipt. Do not derive actual box
+  -- counts from the booking, and never create stock for zero received.
+  if s.status<>'received' or s.received_at is distinct from transaction_timestamp()
+      or auth.uid() is null or s.received_by is distinct from auth.uid()
+  then raise exception 'PARTIAL_INBOUND_RECEIPT'; end if;
+  if new.received_quantity>0 then
+    perform 1 from public.inventory_items i where i.id=new.item_id and i.client_id=s.client_id
+      and i.deal_id=s.deal_id and i.item_name=new.item_name and i.unit=new.quantity_unit
+      and (old.item_id is not null or (i.created_at=transaction_timestamp() and i.created_by=auth.uid()))
+      for share nowait;
+    if not found then raise exception 'PARTIAL_INBOUND_ITEM'; end if;
+  end if;
+  if (select count(*)<>(case when new.received_quantity>0 then 1 else 0 end)
+          or count(*) filter(where t.item_id=new.item_id and t.quantity_delta=new.received_quantity
+              and t.quantity_unit=new.quantity_unit and t.cartons_delta is not distinct from new.received_cartons
+              and t.deal_id=s.deal_id and t.created_by=s.received_by and t.created_at=s.received_at)<>count(*)
+        from public.inventory_transactions t where t.tx_type='inbound'
+          and t.note='入庫予定 '||s.shipment_no||' 検収' and t.xmin=pg_current_xact_id()::xid)
+  then raise exception 'PARTIAL_INBOUND_POSTING'; end if;
+  return null;
+end $$;
+
 revoke all on function bao_stock.partial_inbound_lock(),
+  bao_stock.partial_inbound_line(),
   bao_stock.partial_inbound_previous(public.inbound_shipments,text,integer),
   bao_stock.partial_inbound_packing(public.factory_purchase_orders,uuid),
   bao_stock.partial_inbound_check() from public,anon,authenticated;
@@ -256,6 +332,13 @@ create trigger a_partial_inbound_original before update on public.inbound_shipme
   for each row when (old.shipment_no like 'IB-P1-%' or new.shipment_no like 'IB-P1-%'
     or old.purchase_order_id is distinct from new.purchase_order_id)
   execute function bao_stock.partial_inbound_lock();
+create trigger a_partial_inbound_keep before delete on public.inbound_shipments
+  for each row when (old.shipment_no like 'IB-P1-%') execute function bao_stock.partial_inbound_lock();
+create trigger a_partial_inbound_line before insert or update or delete on public.inbound_shipment_items
+  for each row execute function bao_stock.partial_inbound_line();
+create constraint trigger partial_inbound_received after update on public.inbound_shipment_items
+  deferrable initially deferred for each row when (old.received_quantity is null and new.received_quantity is not null)
+  execute function bao_stock.partial_inbound_line();
 create constraint trigger partial_inbound_complete after insert on public.inbound_shipments
   deferrable initially deferred for each row when (new.shipment_no like 'IB-P1-%')
   execute function bao_stock.partial_inbound_check();
