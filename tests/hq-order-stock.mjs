@@ -152,10 +152,9 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
   // Only the isolated fixture supplies the selected quantity, carton
   // evidence, dispatch date and request ID. This is not a booking UI.
   const selection=({line,...source},quantity)=>({...source,lines:[{...line,expected_quantity:quantity}]})
-  const inbound=({lines:[line],...source},cartons,requestKey=uuid())=>staff.rpc('create_inbound_shipment_atomic',{
-    p_input:{...source,request_key:requestKey,...(line.item_id?{shipped_on:today}:{}),
-      lines:[{...line,expected_cartons:cartons}]},
-    p_shipment_no:'TEST-'+uuid()})
+  const bookingInput=({lines:[line],...source},cartons,requestKey)=>({...source,request_key:requestKey,
+    ...(line.item_id?{shipped_on:today}:{}),lines:[{...line,expected_cartons:cartons}]})
+  const inbound=input=>staff.rpc('create_inbound_shipment_atomic',{p_input:input,p_shipment_no:'TEST-'+uuid()})
   let previous
   async function prepare(itemId){
     const view=await readPurchaseInboundAllocation(staff,dealId,orderId,readInboundQuality)
@@ -187,7 +186,7 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
   }
   // Direct plans already consume 60 approved units. A second allocation
   // to stock must fit the remaining 40, including concurrent receipts.
-  const rejected=await inbound(selection(onFile(),41),2)
+  const rejected=await inbound(bookingInput(selection(onFile(),41),2,uuid()))
   check(rejected.error?.message==='Allocation exceeds QC approved cumulative quantity' && !rejected.data,'direct and stored units counted twice')
   // Inspection timestamps belong to the Tokyo day. Keep the dated
   // movement window on the original posting date, including before 09:00.
@@ -243,16 +242,18 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
   // Compare the named bookings with the three direct cartons on this case.
   // Only a matching booking line supplies its expected number of cartons.
   const arrivals=new Map(),requests=new Map()
-  // Keep the fixture's response as an independent assertion only. The
-  // assigned reader knows neither the shipment ID nor the line ID.
+  // In the five-person case the fixture withholds the booking response.
+  // Its operator retains only the submitted fields, never the returned ID.
   async function checkBookings(){
     check(requests.size===arrivals.size,'one request per consignment')
-    for(const [request,{shipmentId,lineId}] of requests){
+    for(const [request,{shipmentId,lineId,input}] of requests){
       const receivedQuantity=arrivals.get(shipmentId)
       const result=await readPurchaseInboundReceipt(staff,dealId,orderId,request)
       check(same(result,{state:'read',canResend:false,orderId,shipmentId,lineId,
         status:receivedQuantity===null?'in_transit':'received',unit:'個',expectedQuantity:20,receivedQuantity}),
         'same request, plan and line, separate planned and received quantities')
+      check(same(await readSubmittedInboundReceipt(staff,dealId,orderId,input),{...result,original:'matched'}),
+        'same content and receipt, including after the item and dates become known')
     }
   }
   async function firstBooking(itemId){
@@ -321,6 +322,33 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
     console.log('PASS HQ signed shipment / booked',arrivals.size*20,'unallocated',po.unallocated,
       'received',po.warehouse.filter(w=>w.received===20).length*20,review.handoff?'assigned task':action)
   }
+  async function recoverBooking(input){
+    // Keep the existing direct fixture (C) separate from the sales UI.
+    // Discard the response body, including its shipment ID. A setup
+    // error must still stop the exercise rather than simulate a success.
+    const {error}=await inbound(input)
+    check(!error,'one synthetic submission before withholding its response')
+    const timestamp=await read(staff.from('inbound_shipments').select('updated_at')
+      .eq('deal_id',dealId).eq('client_id',company).eq('purchase_order_id',orderId)
+      .eq('source_request_key',input.request_key).single(),'fixture clock only')
+    await afterRecord(timestamp.updated_at)
+    const held={state:'held',canResend:false}
+    const lookup=(db,original)=>readSubmittedInboundReceipt(db,dealId,orderId,original)
+    check(same(await lookup(colleague,input),held) && same(await lookup(staff,
+      {...input,lines:[{...input.lines[0],expected_cartons:2}]}),held),'wrong salesperson or carton evidence cannot resume')
+    for(const key of requests.keys()){
+      check(same(await lookup(staff,{...input,request_key:key}),held),
+        'the other twenty-unit booking is not this request')
+    }
+    const receipt=await lookup(staff,input)
+    check(receipt.state==='read' && receipt.original==='matched' && receipt.canResend===false &&
+      receipt.orderId===orderId && receipt.unit==='個' && receipt.status==='in_transit' &&
+      receipt.expectedQuantity===20 && receipt.receivedQuantity===null &&
+      receipt.shipmentId && receipt.lineId && !arrivals.has(receipt.shipmentId),
+      'recover both identifiers from the original fields only')
+    console.log('PASS HQ response withheld / original',requests.size+1,'one accepted plan, no repeat, received quantity unknown')
+    return receipt
+  }
   // #9 may book the second consignment against an item created by the
   // first receipt. Neither a missing plan nor a booked plan is an arrival.
   async function receive(itemId){
@@ -328,7 +356,8 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
     // This setup remains a synthetic booking, never a staff UI confirmation.
     const prepared=warehouse?await prepare(itemId):selection(onFile(itemId),20)
     const requestKey=uuid()
-    const {shipmentId}=await read(inbound(prepared,1,requestKey),'book consignment')
+    const input=bookingInput(prepared,1,requestKey)
+    const {shipmentId,lineId}=warehouse?await recoverBooking(input):await read(inbound(input),'book consignment')
     if(warehouse){
       const booking=await read(staff.from('inbound_shipments').select('updated_at,received_at,status')
         .eq('id',shipmentId).eq('purchase_order_id',orderId).eq('deal_id',dealId).eq('client_id',company)
@@ -352,7 +381,8 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
     const line=await receipt()
     if(warehouse){
       check(!requests.has(requestKey),'distinct inbound request')
-      requests.set(requestKey,{shipmentId,lineId:line.id})
+      check(lineId===line.id,'recovered line matches the original consignment')
+      requests.set(requestKey,{shipmentId,lineId,input})
       await checkBookings()
       if(!itemId){
         await firstBooking(null)
