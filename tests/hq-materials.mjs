@@ -59,4 +59,12 @@ export async function verifyMaterials(staff,client,key,source){
   const replacement=await openProofMaterials({catalog,read:async()=>changed},key,proof)
   check(replacement?.valid()&&replacement.changes.surface==='changed','changed print surface')
   console.log('PASS HQ materials / Assigned sales matched V2, synthetic packaging scope and drawing. Customer denied. Missing, expired and changed use distinguished. Reuse held for missing printing terms.')
+  // Keep the V2 publisher attached to this exact order. Nothing here
+  // permits reuse, and no upload bytes or database client leave this reader.
+  return async()=>{
+    const live=await source.read(key)
+    check(live&&live.invalidated===entry.invalidated&&!live.invalidated.aborted&&
+      same(live.key,key)&&same(live.adopted,entry.adopted)&&same(live.current,entry.current),'current V2 print evidence')
+    return {key:live.key,adopted:live.adopted,current:live.current}
+  }
 }

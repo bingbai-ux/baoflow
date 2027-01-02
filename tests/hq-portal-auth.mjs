@@ -325,7 +325,7 @@ async function checkQuality(ctx,{a,q,f,v}){
       'same confirmed quote, factory and invitation')
     // #9 shows an aggregate order count, not this PO's private review ID.
     // With no independent allocation, nothing in this run can certify it.
-    const {exerciseAllocation,withQualityScreen}=await import('./hq-screen-records.mjs')
+    const {exerciseAllocation,withQualityScreen,specExercise}=await import('./hq-screen-records.mjs')
     let reads=0
     const source=record=>({current,allocated:exerciseAllocation(scope,()=>{reads++;return record},()=>selected)})
     const unconfirmed=await readPurchaseQuality(staff,key,null,source(null))
@@ -347,8 +347,26 @@ async function checkQuality(ctx,{a,q,f,v}){
       verify(spec?.actorId===scope.actorId&&spec.orderId===orderId&&spec.link.key.dealId===dealId&&
         spec.packing.unitsPerCarton===20&&spec.link.originalId===spec.original.id,'original sheet and purchase')
       await withQualityScreen({scope,allocation:link,selected,current:assessment,originals:await supplied(),renewal,authority,
-        spec,withdrawn:phase==='withdrawn'},
-        ()=>ctx.showQuality(phase))
+        spec,material:await ctx.issuedMaterial(),withdrawn:phase==='withdrawn'},async()=>{
+        if(phase==='approved'){
+          const {readPurchaseSpec}=await import('../src/lib/product/purchase-spec.tsx')
+          let requests=0
+          const result=await readPurchaseSpec(staff,key,async request=>{
+            const original=await specExercise(request)
+            verify(original?.materials,'assigned print owner')
+            return {...original,async materials(choice){
+              const entry=await original.materials(choice)
+              if(entry?.key.proofId===ctx.proofId)requests++
+              return entry
+            }}
+          })
+          verify(requests>=1&&result.adoption()==='adopted'&&result.materials?.()==='held'&&
+            result.packing.state==='match'&&result.proof.state==='started',
+            'approved supplier edition does not fill missing printing terms for V2')
+          console.log('PASS HQ print use / same V2 on this PO, catalogue adopted. Missing print terms held. Existing production history intact.')
+        }
+        await ctx.showQuality(phase)
+      })
     }
     verify(held(await readPurchaseQuality(staff,{id:randomUUID(),order:orderId},supplied,simulated))&&reads===2,
       'wrong case cannot read the retained assessment')

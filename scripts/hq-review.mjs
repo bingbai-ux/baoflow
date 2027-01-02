@@ -185,7 +185,7 @@ try{
     const business=purchase||stock||usage||trial||collections||recheck||supplier||operations||mode==='--business-candidate'
     const reorder=mode==='--reorder-candidate'||business
     const checks=mode==='--assigned-candidate'?[
-      ['worker-login','tests/growth-postgres.integration.mjs','4c3623c8ca83db2f62d35b8aa18c4dbf53c9c049','d5384decdb6fd194e51d9c18c18c81f84d109ae3'],
+      ['worker-login','tests/growth-postgres.integration.mjs','e8a44dd75e922a848da4bda9b97817d9dc6b8d0b','b6582944b3821b987b26d2282b278ae43a10fab2'],
       ['worker-binding','tests/fixtures/growth-creative-pg.ts',
       'bca81963c7b77e18b57d239e9d03b40dd3a229cc','73d9e7bd19a432ce7dc865f607d88d2113b01dc7'],
     ]:actions||talk||reorder||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
@@ -240,7 +240,7 @@ try{
     if(factory)checks.push(['factory-screen','src/lib/product/quality.ts',
       '631149e28b086b138d2735319d2a367f7d69eebe','53d7b2bf9c8c94860effcdff838da4affbd60b06'])
     if(factory)checks.push(['spec-source','src/lib/product/purchase-spec.tsx',
-      '33d589b4664cf32c5d68a1a11bbd73f3422e6009','34ad1484e86a81356ce4521024110e2d6f6d6354'])
+      '304e737f785dc81cdfa7393d08edcc064d5aa53c','97158adecb675006e02fbd28cd3d68291385cae2'])
     if(supplier)checks.push(['supplier-screen','src/lib/finance/settlement-check.tsx',
       '431b01d2c2ee8fd009c07f309ea27211fc3d7699','1cfb12385b872d8e247d2c885dd06f969d5ab37c'])
     if(recheck){
@@ -250,7 +250,7 @@ try{
       checks.push(['creative-material','tests/fixtures/growth-creative-pg.ts',
       'bca81963c7b77e18b57d239e9d03b40dd3a229cc','66b61582775d0423cb6ffe147487a9e9c60ad319'])
       checks.push(['creative-auth','tests/growth-postgres.integration.mjs',
-        '4c3623c8ca83db2f62d35b8aa18c4dbf53c9c049','59f17402070decda4c2b50668312528e74876d1c'])
+        'e8a44dd75e922a848da4bda9b97817d9dc6b8d0b','a7f38a7f69301356351fb1c2460fd72c51a947cf'])
       const verifier=git(['show',tree+':tests/hq-creative-screen.mjs'])
       for(const [name,path,,hash] of checks){
         if(name==='creative-auth'||name==='creative-entry'||name==='creative-issuer')

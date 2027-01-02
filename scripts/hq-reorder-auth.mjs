@@ -16,7 +16,7 @@ const cupStudio=process.argv.length===3 && process.argv[2]==='--print-studio'
 const printing=cupStudio||factoryScreen||process.argv.length===3 && process.argv[2]==='--print-purchase'
 const approved=printing||purchaseRecovery||process.argv.length===3 && process.argv[2]==='--purchase'
 const screens=[
-  ['src/lib/product/purchase-spec.tsx',factoryScreen?'34ad1484e86a81356ce4521024110e2d6f6d6354':'33d589b4664cf32c5d68a1a11bbd73f3422e6009'],
+  ['src/lib/product/purchase-spec.tsx',factoryScreen?'97158adecb675006e02fbd28cd3d68291385cae2':'304e737f785dc81cdfa7393d08edcc064d5aa53c'],
   ['src/lib/product/quality.ts',factoryScreen?'53d7b2bf9c8c94860effcdff838da4affbd60b06':'631149e28b086b138d2735319d2a367f7d69eebe'],
   ['src/components/portal/client-portal.tsx','c4ecdc222bfff38d4997c6fbb79d293a2a29f12f'],
   ['src/lib/growth/case-publications.ts','e3ec61ce240510c4b99d282a51b6e00a1ee2dd85'],
@@ -281,7 +281,7 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
   const workdir=process.cwd()
   try{
     process.chdir(resolve(testInfo.file,'../../..'))
-    await verifyReorder({${factoryScreen?'showQuality,purchase:printer.purchase,':''}${printing?'retainedFactory,':''}staff,colleague,company,dealId,leadId,contactId,foreign,loginAgain,showPortal,purchaseRecovery:${purchaseRecovery},proofId:finalProof.id,original:${original},business:${business},approved:${approved},
+    await verifyReorder({${factoryScreen?'showQuality,purchase:printer.purchase,issuedMaterial,':''}${printing?'retainedFactory,':''}staff,colleague,company,dealId,leadId,contactId,foreign,loginAgain,showPortal,purchaseRecovery:${purchaseRecovery},proofId:finalProof.id,original:${original},business:${business},approved:${approved},
       asOf:date(),factoryDate:days.start,
       agreementId:contract.id,offerId:offer.id,orderId,quoteId:quote.id})
   }finally{process.chdir(workdir)}`)
@@ -384,12 +384,11 @@ ${first}
   await view('/portal/shipments/'+orderId)
 ${second}
   const {verifyMaterials}=await loadPrint(resolve(testInfo.file,'../../hq-materials.mjs'),testInfo.file)
-  let materialsChecked=false
+  let issuedMaterial:(()=>Promise<unknown>)|undefined
   await printer.verify('V2',finalProof.id,async(...args:unknown[])=>{
-    await verifyMaterials(staff,client,...args)
-    materialsChecked=true
+    issuedMaterial=await verifyMaterials(staff,client,...args)
   })
-  expect(materialsChecked).toBe(true)
+  expect(typeof issuedMaterial).toBe('function')
 ${cupStudio?`
   const priorSize=page.viewportSize()!
   const openStudio=(id:string)=>view('/portal/shipments/'+orderId+'?quote='+encodeURIComponent(id))

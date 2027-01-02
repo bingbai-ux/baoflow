@@ -67,10 +67,12 @@ export const specExercise=async({actorId,orderId,key,agreementRevision})=>{
   const path=file()
   if(!lstatSync(path,{throwIfNoEntry:false}))return null
   const body=load(path)
-  const {scope,spec,withdrawn}=JSON.parse(body)
+  const {scope,spec,withdrawn,material}=JSON.parse(body)
   valid(spec&&same({actorId,dealId:key.dealId,orderId},scope)&&spec.actorId===actorId&&
     spec.orderId===orderId&&spec.agreementRevision===agreementRevision&&same(spec.link.key,key))
   const {original,decision,link,product,packing}=spec
+  valid(material?.key?.actorId===actorId&&material.key.orderId===orderId&&
+    material.key.agreementRevision===agreementRevision&&material.key.dealId===key.dealId)
   const guard=new AbortController()
   if(withdrawn)guard.abort()
   function current(){
@@ -78,6 +80,9 @@ export const specExercise=async({actorId,orderId,key,agreementRevision})=>{
     return !guard.signal.aborted
   }
   return {actorId,orderId,agreementRevision,link,product,packing,invalidated:guard.signal,
+    async materials(request){
+      return current()&&same(request,material.key)?{...structuredClone(material),invalidated:guard.signal}:null
+    },
     catalog:{
       async forQuote(request){return current()&&same(request,key)?[link]:null},
       async read(id){

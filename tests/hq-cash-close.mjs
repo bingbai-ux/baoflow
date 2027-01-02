@@ -3,6 +3,8 @@
 // disjoint from the two actual fixture advances. No database writes.
 import {createHash} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
+import {renderToStaticMarkup} from 'react-dom/server'
+import {SettlementCheck} from '../src/lib/finance/settlement-check.tsx'
 import {CashPositionReader,cashDetailDigest,cashPostingDigest} from '../src/lib/finance/cash-position.ts'
 import {accountingReview,mockAccounting} from '../src/lib/finance/accounting.ts'
 import {bindCaseCashReview,collectionInvoice,readCurrentCaseFinance} from '../src/lib/finance/customer-receipts.ts'
@@ -269,7 +271,8 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     const dayInJapan=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo'}).format(Date.parse(row.observedAt))
     check(dayInJapan===asOf,'current Japan date')
     const before=[paymentReads,bankReads,journalReads,selectedBooks,lookups,dayReads]
-    const finance=bindAssignedInvoiceReview(staff,ref.dealId,session,{...ledgers(deposit),costs})
+    const publications={...ledgers(deposit),costs}
+    const finance=bindAssignedInvoiceReview(staff,ref.dealId,session,publications)
     const payment=await finance.collections(),position=await finance.cash()
     if(row.databaseDay===asOf){
       check(payment.state==='read'&&payment.invoice?.netJpy===5573&&same(payment.finance,settled.finance)&&
@@ -280,10 +283,23 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
         same(lines.map(l=>l.costJpy).sort(),[1620,1680])&&storage?.scope==='company'&&
         storage.matchedInvoiceJpy===407&&storage.orderShareJpy===null&&payment.finance.statement.profitJpy===null,
         'same administrator and invoice for both posted costs, one company bill and no inferred shares')
-      const missing=bindCurrentCaseCollections(staff,{calendar:clock,...ledgers(deposit),costs:null})
+      const missing=bindCurrentCaseCollections(staff,{calendar:clock,...publications,costs:null})
       const reread=await missing(ref.dealId)
       check(!reread.orderCosts&&same(reread.invoice,payment.invoice)&&same(reread.payment?.bank,payment.payment?.bank)&&
         reread.next==='発注ごとの原価と訂正履歴を確認してください','missing cost issuer keeps the independently reconciled invoice')
+      // Render the existing panel here, after both PO corrections exist.
+      // No private cost publication crosses into the browser fixture.
+      const panel=async issuedCosts=>renderToStaticMarkup(await SettlementCheck({
+        db:staff,dealId:ref.dealId,resolveSupplier:null,
+        resolve:(selected,day,db)=>db===staff&&day===asOf&&same(selected,key)?
+          {calendar:clock,...publications,costs:issuedCosts}:null,
+      }))
+      const beforeCosts=await panel(null),afterCosts=await panel(costs)
+      const prompt='<p class="hub-note">経理担当　'+reread.next+'</p>'
+      check(payment.next===null&&beforeCosts.includes(prompt)&&afterCosts===beforeCosts.replace(prompt,'')&&
+        afterCosts.includes('銀行明細と仕訳の照合額 5,573円')&&!/経理担当|1,?620|1,?680|407円|synthetic-/.test(afterCosts),
+        'only the cost prompt clears on the assigned panel, without disclosing purchase or storage costs')
+      console.log('PASS HQ assigned settlement panel / same bank receipt and close. Two corrected private costs remove only the existing prompt.')
       console.log('PASS HQ invoice costs / one invoice 5573, separate assigned costs 1620 and 1680, one corrected company record 407, no allocation or inferred profit.')
     }else{
       check(payment.state==='held'&&!payment.payment&&!('finance' in payment)&&!payment.orderCosts&&same(position,excluded)&&

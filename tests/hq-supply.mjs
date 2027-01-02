@@ -237,20 +237,30 @@ export async function trialComparison(scope,master,issued,open,reenter){
     const twenty=await next.statement(0,{kind:'share',version:seen.version,usage:{period:'day',text:'20'},agreed:true})
     check(twenty.state==='read'&&twenty.version!==ten.version&&held(await selected(ten.version)),
       'a separate login invalidates the selected rate only')
-    const latest=await initial.readStatement(0)
+    // Bind the live comparison to the already displayed 100-unit offer.
+    // The user chooses a statement, not another purchase or delivery plan.
+    let visible=null
+    const display=initial.openComparison(0,value=>{visible=value})
+    const latest=await display.readStatement()
+    const choice={months:selection.months,payment:selection.payment,planId:selection.planId,usage:{savedVersion:latest.version}}
     const usage=await publication()
-    check(same(latest,twenty)&&unchanged(await selected(latest.version),1200,5)&&trial.writes===5&&
+    check(same(latest,twenty)&&(await display.compare(choice)).state==='shown'&&
+      unchanged(visible,1200,5)&&trial.writes===5&&
       usage?.statement.period==='day'&&usage.statement.quantity===20*usage.statement.scale,
       'same approved quantity, packing, storage and price after the correction')
-    return {initial,terms,usage,async verifyWithdrawal(){
+    return {initial,terms,usage,checkClosed(){
+      check(visible===null&&!usage.invalidated.aborted&&trial.writes===5,
+        'purchasing closes the suggestion without withdrawing the declaration')
+    },async verifyWithdrawal(){
       // This purchase has already been issued. Its comparison must stay
       // closed, while the declaration owner publishes the withdrawn revision.
       const {readComparisonUsage}=await import('../src/lib/commerce/usage.ts')
       const after=await readComparisonUsage(scope,master,trial.originals)
       check(after&&after.current()&&after.view.version!==latest.version&&after.view.usage===null&&
-        held(await selected(latest.version))&&(await initial.readStatement(0)).state==='held'&&trial.writes===6,
+        visible===null&&(await display.compare(choice)).state==='held'&&held(await selected(latest.version))&&
+        (await initial.readStatement(0)).state==='held'&&trial.writes===6,
         'withdrawal retires the rate without reopening an issued checkout')
-      console.log('PASS HQ read-only comparison / Two buyer logins. 600 then 1200 units, then withdrawn. One accepted carton, original quantity 100, bulk 2787, optional storage 4877. No write capability on the purchase.')
+      console.log('PASS HQ read-only comparison / Two buyer logins. 600 then 1200 units. Display closed on acceptance, then withdrawn. One accepted carton, original quantity 100, bulk 2787, optional storage 4877. No write capability on the purchase.')
     }}
   })
 }
