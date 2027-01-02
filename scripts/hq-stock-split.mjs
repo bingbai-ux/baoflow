@@ -5,13 +5,15 @@ import {existsSync,readFileSync,realpathSync,unlinkSync,writeFileSync} from 'nod
 import {tmpdir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
 import {buildSync,transformSync} from 'esbuild'
+import {cupForms,shippingForms} from './hq-five.mjs'
 
 const root=realpathSync(process.cwd())
 const base='tests/local/phase1-paper-cup.spec.ts',flow='tests/local/phase1-fulfillment-flow.ts'
 const file='tests/local/hq-stock-split.spec.ts',delivery='tests/local/hq-stock-delivery.ts'
 const clock='tests/local/hq-stock-close.mjs'
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
-const usage=process.argv.length===3 && process.argv[2]==='--usage'
+const five=process.argv.length===3 && process.argv[2]==='--five'
+const usage=five||process.argv.length===3 && process.argv[2]==='--usage'
 const trial=process.argv.length===3 && process.argv[2]==='--trial'
 const business=usage||trial||process.argv.length===3 && process.argv[2]==='--business'
 const screens=[
@@ -146,6 +148,10 @@ export function readAtClose(asOf){
   return financeReader.readPurchaseSupply
 }
 `
+if(five){
+  example=cupForms(example,true)
+  partial=shippingForms(partial)
+}
 const generated=[[delivery,partial],[file,example],[clock,closedReader]]
 for(const [path,content] of generated)transformSync(content,{sourcefile:path,loader:'ts',logLevel:'silent'})
 const created=[]

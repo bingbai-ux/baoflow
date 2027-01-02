@@ -1,0 +1,76 @@
+// Compose only the two disposable, pinned paper-cup exercises. No runtime
+// code, session injection, product records or upstream fixtures are edited.
+function replace(text,anchor,next){
+  if(text.split(anchor).length!==2)throw Error('Review five-party anchor '+anchor.slice(0,50))
+  return text.replace(anchor,()=>next)
+}
+
+function instrument(input){
+  let source=replace(input,'  const role=localRole(page,sessions)',`  const access=fiveLogin(page)
+  const {role}=access
+  await observeDesk(page)`)
+  source=replace(source,'    sessions.set(name,login.data.session)',`    sessions.set(name,login.data.session)
+    if(name!=='colleague')access.remember(name,email,password)`)
+  source=replace(source,'  test.setTimeout(300000)','  test.setTimeout(480000)')
+  source=replace(source,"  await btn('この版を承認').click()",`  const signProof=measureTask(page,'client-approve-v2')
+  await btn('この版を承認').click()`)
+  source=replace(source,"  await image('cup-signed-mobile')","  await signProof()\n  await image('cup-signed-mobile')")
+  return "import {fiveLogin} from '../hq-five-login'\nimport {observeDesk,measureTask} from '../hq-five-counts'\n"+source
+}
+
+export function cupForms(input,stock){
+  let source=instrument(input)
+  if(stock){
+    source=replace(source,'  const {verifyOrderStock}=await import',`  const {fiveWarehouse}=await import('../hq-five-warehouse')
+  const warehouse=await fiveWarehouse({admin,staff,company,dealId,orderId,page,access})
+  const {verifyOrderStock}=await import`)
+    source=replace(source,'    await verifyOrderStock({staff,','    await verifyOrderStock({warehouse,staff,')
+  }else{
+    source=replace(source,"from './phase1-fulfillment-flow'","from './hq-five-fulfillment'")
+    source=replace(source,"      await localRole(review,new Map([['client',data.session]]))('client')",
+      "      await access.role('client',review)")
+    source=replace(source,"      await localRole(review,sessions)('staff')","      await access.role('staff',review)")
+    source=replace(source,"new URL(r.request().url()).hostname==='127.0.0.1'?r.continue():r.abort()",
+      "['http://127.0.0.1:3200','http://127.0.0.1:56081'].includes(new URL(r.request().url()).origin)?r.continue():r.abort()")
+  }
+  if(/localRole\s*\(|addCookies\(/.test(source))throw Error('Expected the existing login form for every page')
+  return source
+}
+
+export function shippingForms(input){
+  let flow=replace(input,"import { localRole } from './local-session'",`import {fiveLogin} from '../hq-five-login'
+import {measureTask} from '../hq-five-counts'
+import {qualityFlow} from '../hq-five-quality'
+import {recordShipment} from '../hq-five-shipment'`)
+  flow=replace(flow,'  const role=localRole(page,sessions)','  const {role,remember}=fiveLogin(page)')
+  flow=replace(flow,'    sessions.set(part,auth.data.session)',`    sessions.set(part,auth.data.session)
+    remember(part,email,password)`)
+  flow=replace(flow,`  const qcInfo=await checked(factory.rpc('factory_qc_context',{p_order_id:orderId}))
+  const submission=await checked(qc(factory,'submit_qc',{
+    asset_ids:[overall,packed,video],quantity:100,completed_on:qcInfo.today,note:'Synthetic production',completion_confirmed:true,
+  }))`,`  const quality=qualityFlow(page,role,orderId,deal,[overall,packed,video],
+    ()=>checked(factory.rpc('factory_qc_context',{p_order_id:orderId})))
+  const submission=await quality.submit()`)
+  flow=replace(flow,"  await checked(qc(staff,'review_qc',review))","  await quality.approve(review)")
+  // Exactly one carton for twenty units on this order.
+  if(flow.includes("release(60,60)"))
+    flow=replace(flow,'cartons:2,shipping_ref','cartons:quantity/20,shipping_ref')
+  const saved=/^    await checked\(event\(p,'([a-z]+)','([a-z_]+)'\)\)$/gm
+  const expected=['import.food_filed','export.china_received','export.export_cleared',
+    'international.international_departed','international.japan_arrived','import.food_cleared','import.import_permit',
+    'domestic.out_for_delivery','domestic.carrier_delivered']
+  if([...flow.matchAll(saved)].map(([,role,kind])=>role+'.'+kind).join()!==expected.join())
+    throw Error('Review shipment responsibilities')
+  // Keep the original rejection and replay checks, and use the ordinary
+  // assigned screen for each transfer of custody on the first consignment.
+  flow=flow.replace(saved,(call,actor,kind)=>
+    "    if(index===0)await recordShipment(page,role,orderId,p,'"+actor+"','"+kind+"')\n    else "+call.trim())
+  if(flow.includes("const customerView=page.getByRole")){
+    flow=replace(flow,"      await next.press('Enter')",`      const inspectFirst=measureTask(page,'client-inspect-first')
+      await next.press('Enter')`)
+    flow=replace(flow,'      const held=(await context(client))',`      await inspectFirst()
+      const held=(await context(client))`)
+  }
+  if(/localRole\s*\(|addCookies\(/.test(flow))throw Error('Expected the logistics login form')
+  return flow
+}

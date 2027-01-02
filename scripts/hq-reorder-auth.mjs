@@ -2,6 +2,7 @@
 // dedicated reorder candidate uses matching 20-unit cartons from the start.
 // Neither generated example edits the original customer or sales flow.
 import {transformSync} from 'esbuild'
+import {cupForms,shippingForms} from './hq-five.mjs'
 import {execFileSync,spawnSync} from 'node:child_process'
 import {existsSync,readFileSync,realpathSync,unlinkSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -11,7 +12,9 @@ const root=realpathSync(process.cwd())
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8'}).trim()
 const base='tests/local/phase1-paper-cup.spec.ts',file='tests/local/hq-reorder-auth.spec.ts'
 const purchaseRecovery=process.argv.length===3 && process.argv[2]==='--purchase-recovery'
-const factoryScreen=process.argv.length===3 && process.argv[2]==='--factory-screen'
+const five=process.argv.length===3 && process.argv[2]==='--five'
+const flow='tests/local/phase1-fulfillment-flow.ts',delivery='tests/local/hq-five-fulfillment.ts'
+const factoryScreen=five||process.argv.length===3 && process.argv[2]==='--factory-screen'
 const cupStudio=process.argv.length===3 && process.argv[2]==='--print-studio'
 const printing=cupStudio||factoryScreen||process.argv.length===3 && process.argv[2]==='--print-purchase'
 const approved=printing||purchaseRecovery||process.argv.length===3 && process.argv[2]==='--purchase'
@@ -41,7 +44,8 @@ if((!original && !business && process.argv.length!==2) || process.env.BAO_TEST_S
   (business?screens.some(([path,hash])=>git('hash-object',path)!==hash):
     git('hash-object','src/components/portal/client-portal.tsx')!==portal) ||
   git('log','-1','--format=%s')!=='Ephemeral offline BAO review only' || git('diff','--name-only','HEAD') ||
-  [file,'.next',...(cupStudio?['cup-quote-wide.png','cup-quote-mobile.png']:[]),...(factoryScreen?['factory.png','purchase-spec.png','purchase-before.png']:[]),...(business?['history-line.png']:[]),...(approved?['history-cart.png','history-confirm.png','history-saved.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
+  (five&&git('hash-object',flow)!=='5268fb4d5a8a478cba828f70a8860e075037c0b4')||
+  [file,'.next',...(five?[delivery]:[]),...(cupStudio?['cup-quote-wide.png','cup-quote-mobile.png']:[]),...(factoryScreen?['factory.png','purchase-spec.png','purchase-before.png']:[]),...(business?['history-line.png']:[]),...(approved?['history-cart.png','history-confirm.png','history-saved.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Use the pinned isolated workspace for the original carton, or the reorder candidate for matching cartons')
 
 let contents=readFileSync(base,'utf8')
@@ -460,14 +464,21 @@ ${cupStudio?`
 // No imported credentials. The temporary composition is pinned above. The
 // existing runner performs all stack guards, build, providers and teardown.
 // Check the generated names against the original fixture before building a database.
-transformSync(contents,{sourcefile:file,loader:'ts',logLevel:'silent'})
-writeFileSync(file,contents,{flag:'wx',mode:0o600})
+const generated=five?[[delivery,shippingForms(readFileSync(flow,'utf8'))],[file,cupForms(contents,false)]]:[[file,contents]]
+for(const [name,text] of generated)transformSync(text,{sourcefile:name,loader:'ts',logLevel:'silent'})
+const created=[]
 try{
+  for(const [name,text] of generated){
+    writeFileSync(name,text,{flag:'wx',mode:0o600})
+    created.push([name,text])
+  }
   const run=spawnSync(process.execPath,['scripts/run-local-supabase-e2e.mjs',
     '--isolated','--built','--review-fixture','--observe-actions','--reporter=list','hq-reorder-auth.spec.ts'],
     {stdio:'inherit'})
   if(run.error || run.status!==0)process.exitCode=1
 }finally{
-  if(readFileSync(file,'utf8')!==contents)throw Error('Unexpected change in temporary test input')
-  unlinkSync(file)
+  for(const [name,text] of created){
+    if(readFileSync(name,'utf8')!==text)throw Error('Unexpected change in temporary test input')
+    unlinkSync(name)
+  }
 }

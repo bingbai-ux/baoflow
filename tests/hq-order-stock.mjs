@@ -65,7 +65,7 @@ async function isolatedStock({staff,colleague,client,foreign,company,dealId,agre
   return {ref,actors,plus,through,cutoff}
 }
 
-export async function verifyOrderStock({staff,colleague,client,foreign,orderId,company,dealId,agreementId,today,uuid,inspect,
+export async function verifyOrderStock({warehouse,staff,colleague,client,foreign,orderId,company,dealId,agreementId,today,uuid,inspect,
   order,other,readAtClose,inspectUsage,inspectTrial}){
   const {ref,actors,plus,through,cutoff}=await isolatedStock({staff,colleague,client,foreign,company,dealId,agreementId,today})
   const verifySupply=verifyPurchaseSupply({staff,colleague,client,foreign,ref,orderId,order,other,
@@ -133,6 +133,9 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
       await consignment([{quantity:20,eta:cutoff}],plus(cutoff,1))
       held(await selected(staff,orderId,cutoff,today))
     }
+    // The warehouse must have recorded this exact delivery before the
+    // office replays it. A failed floor action never falls through.
+    if(warehouse)await warehouse.receive(shipmentId)
     const post=()=>read(staff.rpc('receive_inbound_shipment_atomic',{p_shipment_id:shipmentId,
       p_received:[{line_id:line.id,quantity_unit:'個',received_quantity:20,received_cartons:1}]}),'book inbound')
     check((await post()).success && (await post()).success,'idempotent inbound confirmation')
@@ -216,6 +219,7 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
       'stock movement must agree with the unextended receipt')
   }
   await dispatch(opened,cutoff,today,0,10)
+  if(warehouse)await warehouse.ship(header.id)
   for(let attempt=0;attempt<2;attempt++){
     await read(staff.rpc('ship_shipment_request_atomic',{p_request_id:header.id}),'ship or recover')
     const next=await snapshot()
