@@ -657,8 +657,7 @@ async function partialSource(db:SupabaseClient,actor:string,deal:string,order:st
   const p=input.partial
   check(p,reason)
   const {data,error,count}=await db.from('inbound_shipments').select(
-    'id,shipment_no,source_request_key,source_input_digest,status,received_by,received_at,updated_at,'+
-    'inbound_shipment_items(id,shipment_id,item_id,item_name,quantity_unit,expected_quantity,expected_cartons,received_quantity,received_cartons)',
+    'id,shipment_no,source_request_key,source_input_digest,status,received_by,received_at,updated_at,inbound_shipment_items(id,shipment_id,item_id,item_name,quantity_unit,expected_quantity,expected_cartons,received_quantity,received_cartons)',
     {count:'exact'}).eq('purchase_order_id',order).eq('deal_id',deal).eq('client_id',input.client)
     .eq('created_by',actor).order('id').limit(2)
   check(!error && data && count===data.length && count>=1 && count<=2,reason)

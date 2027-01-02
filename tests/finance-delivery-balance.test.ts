@@ -522,7 +522,8 @@ test('版付き分納受付 | 初便の元明細と次の同一品目を区別�
     return {input,plan,expected}
   }
   const first=booking(false),second=booking(true)
-  const run=async(input:Input,plans:typeof first.plan[],hook?:Hook)=>{
+  type Saved=Omit<typeof first.plan,'source_input_digest'>&{source_input_digest:string|null}
+  const run=async(input:Input,plans:Saved[],hook?:Hook)=>{
     const source={...data,inbound_shipments:plans}
     const {db,requests}=local(source,hook,actor)
     const result=await readSubmittedInboundReceipt(db,ref.dealId,orderId,input)
