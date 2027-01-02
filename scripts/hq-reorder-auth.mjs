@@ -16,6 +16,7 @@ const cupStudio=process.argv.length===3 && process.argv[2]==='--print-studio'
 const printing=cupStudio||factoryScreen||process.argv.length===3 && process.argv[2]==='--print-purchase'
 const approved=printing||purchaseRecovery||process.argv.length===3 && process.argv[2]==='--purchase'
 const screens=[
+  ['src/lib/product/purchase-spec.tsx',factoryScreen?'34ad1484e86a81356ce4521024110e2d6f6d6354':'33d589b4664cf32c5d68a1a11bbd73f3422e6009'],
   ['src/lib/product/quality.ts',factoryScreen?'53d7b2bf9c8c94860effcdff838da4affbd60b06':'631149e28b086b138d2735319d2a367f7d69eebe'],
   ['src/components/portal/client-portal.tsx','c4ecdc222bfff38d4997c6fbb79d293a2a29f12f'],
   ['src/lib/growth/case-publications.ts','e3ec61ce240510c4b99d282a51b6e00a1ee2dd85'],
@@ -40,7 +41,7 @@ if((!original && !business && process.argv.length!==2) || process.env.BAO_TEST_S
   (business?screens.some(([path,hash])=>git('hash-object',path)!==hash):
     git('hash-object','src/components/portal/client-portal.tsx')!==portal) ||
   git('log','-1','--format=%s')!=='Ephemeral offline BAO review only' || git('diff','--name-only','HEAD') ||
-  [file,'.next',...(cupStudio?['cup-quote-wide.png','cup-quote-mobile.png']:[]),...(factoryScreen?['factory.png']:[]),...(business?['history-line.png']:[]),...(approved?['history-cart.png','history-confirm.png','history-saved.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
+  [file,'.next',...(cupStudio?['cup-quote-wide.png','cup-quote-mobile.png']:[]),...(factoryScreen?['factory.png','purchase-spec.png']:[]),...(business?['history-line.png']:[]),...(approved?['history-cart.png','history-confirm.png','history-saved.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Use the pinned isolated workspace for the original carton, or the reorder candidate for matching cartons')
 
 let contents=readFileSync(base,'utf8')
@@ -252,18 +253,24 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
     }finally{await authContext.close()}
   }
   const {tsImport}=await import('tsx/esm/api')
-  ${factoryScreen?`const showQuality=async (phase:'stopped'|'cleared'|'approved')=>{
+  ${factoryScreen?`const showQuality=async (phase:'stopped'|'cleared'|'approved'|'withdrawn')=>{
     const authContext=await browser.newContext({baseURL:'http://127.0.0.1:3200',serviceWorkers:'block'})
     try{
       await authContext.route('**/*',r=>['http://127.0.0.1:3200','http://127.0.0.1:56081'].includes(new URL(r.request().url()).origin)?r.continue():r.abort())
       const review=await authContext.newPage()
       await localRole(review,sessions)('staff')
-      const response=await review.goto('/deals/'+dealId+'/production?order='+orderId+'&check=quality')
+      const response=await review.goto('/deals/'+dealId+'/production?order='+orderId)
       expect(response?.status()).toBe(200)
+      const receipt=review.locator('details').filter({has:review.getByText('紙カップの梱包・校正を確認',{exact:true})})
+      await receipt.locator('summary').click()
+      await expect(receipt).toContainText('1箱 20個　規格・工場回答・発注が一致')
+      await expect(receipt).toContainText(phase==='withdrawn'?'発注の規格と担当を確認してください。':'製造を開始しています。')
+      if(phase==='approved')await receipt.screenshot({path:${JSON.stringify(join(root,'purchase-spec.png'))}})
+      await receipt.locator('summary').click()
       const panel=review.locator('details').filter({has:review.getByText('検品と製造ロットを確認',{exact:true})})
       await panel.locator('summary').click()
       await expect(panel).toContainText('検品承認 100個 ／ 発注 100個')
-      await expect(panel).toContainText('この発注の工場技術審査　'+(phase==='approved'?'全1ロット・3便を照合済み':'再審査待ち'))
+      await expect(panel).toContainText('この発注の工場技術審査　'+(phase==='approved'||phase==='withdrawn'?'全1ロット・3便を照合済み':'再審査待ち'))
       if(phase==='stopped')await expect(panel).toContainText('工場全体で新規発注を停止中')
       await expect(panel).toContainText('製造・出荷には別途許可が必要です。')
       await expect(panel.getByRole('button')).toHaveCount(0)
@@ -274,7 +281,7 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
   const workdir=process.cwd()
   try{
     process.chdir(resolve(testInfo.file,'../../..'))
-    await verifyReorder({${factoryScreen?'showQuality,':''}${printing?'retainedFactory,':''}staff,colleague,company,dealId,leadId,contactId,foreign,loginAgain,showPortal,purchaseRecovery:${purchaseRecovery},proofId:finalProof.id,original:${original},business:${business},approved:${approved},
+    await verifyReorder({${factoryScreen?'showQuality,purchase:printer.purchase,':''}${printing?'retainedFactory,':''}staff,colleague,company,dealId,leadId,contactId,foreign,loginAgain,showPortal,purchaseRecovery:${purchaseRecovery},proofId:finalProof.id,original:${original},business:${business},approved:${approved},
       asOf:date(),factoryDate:days.start,
       agreementId:contract.id,offerId:offer.id,orderId,quoteId:quote.id})
   }finally{process.chdir(workdir)}`)

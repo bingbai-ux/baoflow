@@ -60,6 +60,33 @@ export async function withQualityScreen(records,show){
   }
 }
 
+// Factory-screen only. Hold the exact supplier sheet used for V1 and V2,
+// independent of technical approval of the manufacturing lot.
+/** @type {import('../src/lib/product/purchase-spec.tsx').ResolvePurchaseSpec} */
+export const specExercise=async({actorId,orderId,key,agreementRevision})=>{
+  const path=file()
+  if(!lstatSync(path,{throwIfNoEntry:false}))return null
+  const body=load(path)
+  const {scope,spec,withdrawn}=JSON.parse(body)
+  valid(spec&&same({actorId,dealId:key.dealId,orderId},scope)&&spec.actorId===actorId&&
+    spec.orderId===orderId&&spec.agreementRevision===agreementRevision&&same(spec.link.key,key))
+  const {original,decision,link,product,packing}=spec
+  const guard=new AbortController()
+  if(withdrawn)guard.abort()
+  function current(){
+    if(!guard.signal.aborted&&load(path)!==body)guard.abort()
+    return !guard.signal.aborted
+  }
+  return {actorId,orderId,agreementRevision,link,product,packing,invalidated:guard.signal,
+    catalog:{
+      async forQuote(request){return current()&&same(request,key)?[link]:null},
+      async read(id){
+        return current()&&id===original.id?
+          {original:{...original,pdf:Uint8Array.from(Buffer.from(original.pdf,'base64'))},decision}:null
+      },
+    }}
+}
+
 /** @returns {{originals:import('../src/lib/product/quality.ts').ReadQualityOriginals,
  * source:import('../src/lib/product/quality.ts').CupQualitySource}} */
 export function qualityExercise(actorId,dealId,orderId){

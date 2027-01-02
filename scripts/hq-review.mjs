@@ -239,6 +239,8 @@ try{
     if(operations)checks.push(['operations-entry','src/lib/growth/case-operations.ts','ba66da694ed3bb7af70a5b4bda039ee4deea3502','b755ab9b54da4399713131969ceb42eda2c258a1'])
     if(factory)checks.push(['factory-screen','src/lib/product/quality.ts',
       '631149e28b086b138d2735319d2a367f7d69eebe','53d7b2bf9c8c94860effcdff838da4affbd60b06'])
+    if(factory)checks.push(['spec-source','src/lib/product/purchase-spec.tsx',
+      '33d589b4664cf32c5d68a1a11bbd73f3422e6009','34ad1484e86a81356ce4521024110e2d6f6d6354'])
     if(supplier)checks.push(['supplier-screen','src/lib/finance/settlement-check.tsx',
       'ae476c77f28c48bad2fd6159dedc6487d85ce78c','3a82263f9017dbf1c16f030ba370a90be9830559'])
     if(recheck){

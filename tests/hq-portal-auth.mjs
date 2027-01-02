@@ -343,7 +343,11 @@ async function checkQuality(ctx,{a,q,f,v}){
       if(!Object.hasOwn(ctx,'showQuality'))return
       const {orderId,reviewId,factoryId,revision,kind,unit,decision}=allocation
       const link={orderId,reviewId,factoryId,revision,kind,unit,decision}
-      await withQualityScreen({scope,allocation:link,selected,current:assessment,originals:await supplied(),renewal,authority},
+      const spec=ctx.purchase
+      verify(spec?.actorId===scope.actorId&&spec.orderId===orderId&&spec.link.key.dealId===dealId&&
+        spec.packing.unitsPerCarton===20&&spec.link.originalId===spec.original.id,'original sheet and purchase')
+      await withQualityScreen({scope,allocation:link,selected,current:assessment,originals:await supplied(),renewal,authority,
+        spec,withdrawn:phase==='withdrawn'},
         ()=>ctx.showQuality(phase))
     }
     verify(held(await readPurchaseQuality(staff,{id:randomUUID(),order:orderId},supplied,simulated))&&reads===2,
@@ -403,6 +407,8 @@ async function checkQuality(ctx,{a,q,f,v}){
       same(matched.inspection,actual.inspection)&&same(matched.received,actual.received)&&
       !matched.ship&&!matched.manufacture&&!matched.purchase,'order reapproval covers all inspected lots without altering acceptance')
     await checkScreen('approved',updated,renewal,authority)
+    await checkScreen('withdrawn',updated,renewal,authority)
+    if(ctx.showQuality)console.log('PASS HQ purchase edition / assigned sales checked the same V2 catalogue. Withdrawal held the use, packing and approved lot retained.')
     const reread=await readPurchaseQuality(staff,key)
     verify(reread.state==='read'&&!reread.factoryTrace&&reread.factory.equipmentOriginal==='unknown'&&
       same(reread.shipments,actual.shipments)&&same(reread.received,actual.received),'no private evidence retained after release')
