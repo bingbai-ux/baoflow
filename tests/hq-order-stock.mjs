@@ -13,7 +13,7 @@ import {storageInvoiceAmounts} from '../src/lib/utils/storage-invoice.ts'
 import {paperCup} from './fixtures/standard-cup.ts'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {readOrderStock,readOrderStockByPurchase,readOrderSupplyByPurchase,readCurrentOrderSupply,readPurchaseDeliveryReview,readPurchaseInboundAllocation,
-  readPurchaseInboundReceipt,preparePurchaseInboundInput} from '../src/lib/finance/delivery-balance.ts'
+  readPurchaseInboundReceipt,readSubmittedInboundReceipt,preparePurchaseInboundInput} from '../src/lib/finance/delivery-balance.ts'
 import {readCompanyStorageBill,readCurrentStorageEstimateByPurchase,readStorageAccounting,
   readStorageBillByPurchase} from '../src/lib/finance/storage-bill.ts'
 import {stockVersion} from '../src/lib/warehouse/stock-ledger.ts'
@@ -678,12 +678,12 @@ export async function verifyPairStock({staff,colleague,client,foreign,company,de
   const verify=verifyPairSupply({staff,colleague,client,foreign,ref,salesId,buyerId,from:today,through,cutoff,
     orders:issued,readCaseAtClose})
   async function schedule(order,quantity,itemId=null){
+    const input={purchase_order_id:order.id,deal_id:dealId,client_id:company,request_key:uuid(),
+      ...(itemId?{shipped_on:today,eta_date:cutoff}:{}),
+      lines:[{item_name:'合成カップ '+order.snapshot.specification.fields.capacity,quantity_unit:'個',
+        item_id:itemId,expected_quantity:quantity,expected_cartons:quantity/20}]}
     const {shipmentId}=await read(staff.rpc('create_inbound_shipment_atomic',{
-      p_input:{purchase_order_id:order.id,deal_id:dealId,client_id:company,request_key:uuid(),
-        ...(itemId?{shipped_on:today,eta_date:cutoff}:{}),
-        lines:[{item_name:'合成カップ '+order.snapshot.specification.fields.capacity,quantity_unit:'個',
-          item_id:itemId,expected_quantity:quantity,expected_cartons:quantity/20}]},
-      p_shipment_no:'TEST-'+uuid()}),'book stock for this order')
+      p_input:input,p_shipment_no:'TEST-'+uuid()}),'book stock for this order')
     const line=()=>read(staff.from('inbound_shipment_items').select(
       'id,item_id,expected_quantity,quantity_unit,received_quantity,received_cartons')
       .eq('shipment_id',shipmentId).single(),'inbound line')
@@ -702,7 +702,24 @@ export async function verifyPairStock({staff,colleague,client,foreign,company,de
         received.received_cartons===quantity/20,'posted receipt quantity')
       return received.item_id
     }
-    return {post,arrival:{shipmentId,lineId:planned.id,updatedAt:plan.updated_at}}
+    // Retain the submitted fields only in this isolated caller. A lost
+    // response is checked by the assigned reader, not by resubmitting.
+    async function checkOriginal(status,changes={}){
+      if(status==='received'){
+        const posted=await read(staff.from('inbound_shipments').select('updated_at').eq('id',shipmentId)
+          .eq('purchase_order_id',order.id).eq('status','received').single(),'recorded receipt time')
+        await afterRecord(posted.updated_at)
+      }
+      const result=await readSubmittedInboundReceipt(staff,dealId,order.id,{...input,...changes})
+      if(status==='held'){
+        check(same(result,{state:'held',canResend:false}),'no match for a changed or cancelled booking')
+        return
+      }
+      check(same(result,{state:'read',original:'matched',orderId:order.id,shipmentId,lineId:planned.id,
+        unit:'個',expectedQuantity:quantity,receivedQuantity:status==='received'?quantity:null,
+        canResend:false,status}),'same '+quantity+' units with the original contents while '+status)
+    }
+    return {post,checkOriginal,arrival:{shipmentId,lineId:planned.id,updatedAt:plan.updated_at}}
   }
   const fullKey=issued[1].id+':full'
   async function wholeBooking(){
@@ -746,7 +763,9 @@ export async function verifyPairStock({staff,colleague,client,foreign,company,de
     check(line.item_id && line.received_cartons===5,'one receipt for five cartons')
     return line.item_id
   }
-  const first=await (await schedule(issued[0],80)).post()
+  const opening=await schedule(issued[0],80)
+  const first=await opening.post()
+  await opening.checkOriginal('received')
   const second=await wholeBooking()
   check(first!==second,'one dedicated stock item for each PO')
   async function byOrder(index,booked){
@@ -776,6 +795,8 @@ export async function verifyPairStock({staff,colleague,client,foreign,company,de
   console.log('PASS HQ paired warehouse / synthetic full booking and receipt 100. Owner lookup, selected balances 0 / 20 / 0.')
   const original=await schedule(issued[0],20,first)
   await afterRecord(original.arrival.updatedAt)
+  await original.checkOriginal('in_transit')
+  await original.checkOriginal('held',{shipped_on:null})
   await byOrder(0,100)
   const inventory=()=>Promise.all([first,second].map(async id=>stockVersion(await read(staff.from('inventory_items')
     .select('id,client_id,deal_id,unit,quantity_on_hand,cartons_on_hand,cartons_verified,updated_at')
@@ -792,6 +813,9 @@ export async function verifyPairStock({staff,colleague,client,foreign,company,de
       .select('updated_at,status,eta_date,received_at').single(),'revise open consignment')
     check(row.updated_at && row.updated_at!==arrival.updatedAt && row.received_at===null &&
       (eta===null?row.status==='cancelled':row.status==='in_transit' && row.eta_date===eta),'updated plan only')
+    await afterRecord(row.updated_at)
+    await original.checkOriginal(eta===null?'held':'in_transit')
+    if(eta && eta!==cutoff)await original.checkOriginal('held',{eta_date:eta})
     return {...arrival,updatedAt:row.updated_at}
   }
   await verify(pending,original.arrival,revise)
@@ -802,6 +826,9 @@ export async function verifyPairStock({staff,colleague,client,foreign,company,de
   check(remaining.arrival.shipmentId!==original.arrival.shipmentId && same(await inventory(),pending),
     'new replacement plan without posting')
   check(await remaining.post()===first && await remaining.post()===first,'same receipt retry')
+  await original.checkOriginal('held')
+  await remaining.checkOriginal('received')
+  console.log('PASS HQ original receipt / first 80, same 20 with ETA change, cancellation held after replacement, no booking retry')
   const posted=await inventory()
   check(same(posted[1],pending[1]),'second PO untouched by first receipt')
   const current=await verify(posted,null)
