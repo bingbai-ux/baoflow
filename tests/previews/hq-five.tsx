@@ -137,7 +137,7 @@ function Detail({state,cup}:{state:Exercise;cup:Cup}){
     {id==='handover'&&<div className="five-evidence">
       <b>引き継ぎ先</b><span>国内の配送担当</span><b>到着予定</b><span>配送担当の回答待ち</span>
     </div>}
-    {id==='inbound'&&<Numbers data={[['入庫予定','40','個'],['入庫数','40','個'],['実箱数','2','箱']]}/>}
+    {id==='inbound'&&<Numbers data={[['入庫済み','20','個'],['今回','20','個'],['記録後の在庫','40','個']]}/>}
     {activeStock&&<><Numbers data={[['帳簿在庫',String(stock[0]),'個'],['確保済み',String(stock[1]),'個'],['追加依頼可',String(stock[2]),'個']]}/>
       {state.index===terminal&&<p className="five-note">出庫記録 1件　−10個　／　出庫後の実箱数は未確認</p>}</>}
     {partial&&customerOrOffice&&<details className="five-spec"
@@ -155,17 +155,17 @@ function Detail({state,cup}:{state:Exercise;cup:Cup}){
       <p>直送60個（3箱）と倉庫分40個（入庫時2箱）です。</p>
       {id==='handover'&&operator&&<>
         <table className="five-bookings" aria-label="入庫予定を登録した時点ごとの数量">
-          <thead><tr><th scope="col">倉庫分の内訳</th><th scope="col">予定累計</th><th scope="col">未割当</th></tr></thead>
+          <thead><tr><th scope="col">発注 PO-35</th><th scope="col">予定累計</th><th scope="col">入庫済み</th><th scope="col">未割当</th></tr></thead>
           <tbody>{warehousePlan.map(row=><tr key={row.label}>
-            <th scope="row">{row.label}</th><td>{row.booked}個</td><td>{row.unallocated}個</td>
+            <th scope="row">{row.label}</th><td>{row.booked}個</td><td>{row.received}個</td><td>{row.unallocated}個</td>
           </tr>)}</tbody>
         </table>
-        <small>入庫予定だけでは在庫は増えません。第2便を引き継いでも、倉庫の予定は変わりません。</small>
+        <small>入庫予定だけでは在庫は増えません。W-01 の入庫記録を待ち、同じ品目と分かってから、営業が残り20個の予定を確認します。</small>
       </>}
       {scope.amount===10&&<p>今回の10個は倉庫分の一部です。注文数には加算しません。</p>}
     </details>}
     {warehouse&&id==='release'&&<details className="five-spec"><summary>入庫時の記録</summary>
-      <p>W-01・02の入庫時は計40個、20個入り × 2箱。出庫後の箱数は未確認です。</p>
+      <p>W-01 と W-02 で各20個、計40個・2箱。出庫後の箱数は未確認です。</p>
     </details>}
     {ownFullOrder&&!partial&&!showPacking&&id!=='case'&&<details className="five-spec"><summary>寸法と印刷仕様</summary>
       <p>口径90 mm・底径55 mm・高さ110 mm。紙、片面PE、単色印刷。</p>
@@ -259,7 +259,7 @@ const incoming:Record<string,string>={
   export:'第2便を現地で受領しました',
   handover:'第2便の輸出許可と輸入側の記録が届きました',
   direct:'直送の3便すべてに配達の連絡が届きました',
-  inbound:'入庫予定 W-01・W-02 が届きました',
+  inbound:'W-01 は入庫済み　／　今回の予定は W-02',
   request:'日本ロジに40個が入庫されました',
   hold:'顧客から出荷依頼 R-10 が届きました',
   release:'運営が依頼 R-10 の10個を確保しました',
@@ -427,8 +427,8 @@ export default function Five({cup}:{cup:Cup}){
               onChange={e=>interrupt(e.target.checked)}/>出庫直後の通信切れを試す</label>}
             {end&&<div role="status" className="five-stop">
               <b><AlertCircle size={17}/> 顧客の検収待ち</b>
-              <p>運営が出庫依頼と配送先の受領控えを照合するまで、検収・精算・再注文は保留です。</p>
-              {help&&<p>依頼 R-10、出庫10個の記録、納品先と便の番号を確認します。直送した60個の受領記録は使えません。</p>}
+              <p>検収済みは直送の60個です。出庫した10個の配達と顧客の検収を確認するまで、精算・再注文は保留です。</p>
+              {help&&<p>依頼 R-10 の明細から出庫、配達、顧客本人の検収をたどります。数量が同じだけでは結び付けません。</p>}
             </div>}
             <div className="five-command">
               {inlineCheck&&!already&&<label className="five-attest">

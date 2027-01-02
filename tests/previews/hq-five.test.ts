@@ -43,13 +43,20 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
       if(['工場','輸出業者','日本ロジ'].includes(s.owner))assert.doesNotMatch(await job.innerText(),/青葉珈琲|2,787|1,394/)
       await assertFit()
       const doc=job.locator('.five-doc')
-      const quantity=s.id==='direct'?60:['depart','pickup','export','handover'].includes(s.id)?20:s.id==='inbound'?40:index>=point('request')?10:100
+      const quantity=s.id==='direct'?60:['depart','pickup','export','handover','inbound'].includes(s.id)?20:index>=point('request')?10:100
       assert.equal((await doc.locator('strong').innerText()).replace(/\s+/g,''),quantity+'個')
       if(quantity!==100)assert.doesNotMatch(await doc.innerText(),/100\s*個|5箱/)
       if(quantity===10)assert.doesNotMatch(await doc.innerText(),/2箱|40\s*個/)
       if(index>=point('inbound')&&index<terminal){
         assert.match(await page.locator('.five-stage').innerText(),/案件 9 \/ 9/)
         assert.match(await page.locator('.five-operation').innerText(),/工程8 発送/)
+      }
+      if(s.id==='inbound'){
+        assert.match(await doc.innerText(),/入庫 W-02/)
+        assert.doesNotMatch(await doc.innerText(),/W-01|40\s*個|2箱/)
+        assert.match(await job.innerText(),/W-01 の20個は入庫済み/)
+        assert.deepEqual(await job.locator('.five-numbers dd').allTextContents(),['20個','20個','40個'])
+        assert.equal(await job.getByRole('checkbox').count(),1)
       }
       if(s.id==='direct'){
         assert.match(await page.locator('.five-handoff').innerText(),/別便の作業例/)
@@ -186,7 +193,10 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
         const detail=job.locator('summary').filter({hasText:'注文全体と倉庫の入庫予定'})
         await detail.click()
         const table=job.getByRole('table',{name:'入庫予定を登録した時点ごとの数量'})
-        assert.deepEqual(await table.locator('td').allTextContents(),['0個','40個','20個','20個','40個','0個'])
+        assert.deepEqual(await table.locator('tbody th').allTextContents(),['登録前','W-01 予定','W-01 入庫','W-02 予定','W-02 入庫'])
+        assert.deepEqual(await table.locator('td').allTextContents(),[
+          '0個','0個','40個','20個','0個','20個','20個','20個','20個','40個','20個','0個','40個','40個','0個',
+        ])
         assert.ok(await button(s.action).isDisabled())
         await assertFit()
         await page.waitForFunction(()=>{
@@ -259,6 +269,7 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
     await inspect(terminal)
     assert.deepEqual(await page.locator('.five-numbers dd').allTextContents(),['30個','0個','30個'])
     await click('確認方法を見る')
+    assert.match(await job.innerText(),/検収済みは直送の60個です/)
     assert.match(await job.innerText(),/再注文は保留/)
     await click('確認の履歴')
     assert.equal(await page.getByText('10個を出庫',{exact:true}).count(),1)
