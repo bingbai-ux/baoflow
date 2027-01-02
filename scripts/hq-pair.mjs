@@ -22,13 +22,15 @@ const supply=supplyScreen||process.argv.length===3 && process.argv[2]==='--suppl
 const clock='tests/local/hq-pair-close.mjs'
 const integrated=business||supply
 const screens=[
+  ['src/lib/finance/purchase-stock.tsx',supplyScreen?'5a30e67d810ca9525ced3d585133a9dc54ebccd4':'d2c7ee71ba69ac2835de22f1db4d2508c456dcb6'],
   ['src/lib/growth/case-operations.ts',operationsScreen?'b755ab9b54da4399713131969ceb42eda2c258a1':'ba66da694ed3bb7af70a5b4bda039ee4deea3502'],
-  ['src/lib/finance/settlement-check.tsx',collectionsScreen?'292257496d50c352830fc5f67e0c8da6255941ab':'c98337b757a5f6a3ee820789e3985745aa9a7ce7'],
+  ['src/lib/finance/settlement-check.tsx',collectionsScreen?'1c9a063d29e7481f8c6f39b047a15f76156bc471':
+    supplierScreen?'3a82263f9017dbf1c16f030ba370a90be9830559':'ae476c77f28c48bad2fd6159dedc6487d85ce78c'],
   ['src/components/portal/client-portal.tsx','c4ecdc222bfff38d4997c6fbb79d293a2a29f12f'],
   ['src/lib/growth/case-publications.ts','e3ec61ce240510c4b99d282a51b6e00a1ee2dd85'],
-  ['src/app/(main)/deals/[id]/page.tsx','9c333078a2421d47bdce1497f933b69063867a38'],
-  ['src/app/(main)/deals/[id]/production/page.tsx',supplyScreen?'9c1afa957f3161852c854c08a624e0b8a3648fc4':'38672732de30e48d1db9ebdbed85a3189eb60a93'],
-  ['src/app/(main)/deals/[id]/settlement/page.tsx',supplierScreen?'378759287f563847d1a7de7798b02dc1f33b4549':'057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
+  ['src/app/(main)/deals/[id]/page.tsx','7dd6982597d9fcb3fd608506d2aed1d4901f72ce'],
+  ['src/app/(main)/deals/[id]/production/page.tsx','38672732de30e48d1db9ebdbed85a3189eb60a93'],
+  ['src/app/(main)/deals/[id]/settlement/page.tsx','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
 ]
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
 if((process.argv.length!==2 && !film && !integrated) || process.env.BAO_TEST_STACK!=='isolated' ||

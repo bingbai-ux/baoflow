@@ -81,7 +81,8 @@ async function screenCase(config,dealId,reviewer,manager,sales,desk,campaign){
   assert.ok(campaign?tested.has(config)&&adopt:!existsSync('.next'))
   const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
   assert.ok(root===git('rev-parse','--show-toplevel')&&git('log','-1','--format=%s')==='Ephemeral offline BAO review only'&&
-    !git('diff','--name-only','HEAD')&&git('hash-object','src/app/(main)/deals/[id]/page.tsx')==='9c333078a2421d47bdce1497f933b69063867a38'&&
+    !git('diff','--name-only','HEAD')&&git('hash-object','src/app/(main)/deals/[id]/page.tsx')==='7dd6982597d9fcb3fd608506d2aed1d4901f72ce'&&
+    git('hash-object','src/lib/growth/case-publication-panels.tsx')==='825f2aaff36dfd6e0b16de0cb780f2ad6aa73874'&&
     git('hash-object','src/lib/growth/case-publications.ts')==='fd32558e224088e2ad4133a81ccbdbb72c63ed2f'&&
     git('hash-object','tests/growth-postgres.integration.mjs')==='27f160b111e095dcd620933f2138842f6d2e1b8e')
   const runtime={

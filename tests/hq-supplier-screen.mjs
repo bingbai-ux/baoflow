@@ -2,7 +2,6 @@
 // or browser parameter can select an owner, journal or approval.
 import {closeSync,constants,fstatSync,lstatSync,openSync,readFileSync,unlinkSync,writeFileSync} from 'node:fs'
 import {issuerPath} from './hq-portal-issuer.mjs'
-import {SettlementCheck as OwnerCheck} from '../src/lib/finance/settlement-check.tsx'
 import {stableSnapshot} from '../src/lib/finance/check.ts'
 import {todayInJapan} from '../src/lib/process/stages.ts'
 
@@ -91,25 +90,21 @@ export async function withSupplierScreen({ref,asOf,owners},inspect){
   }
 }
 
-export async function SettlementCheck({db,dealId}){
+// Resolve only for the already assigned company's current invoice.
+export function supplierExercise({actorId,companyId,dealId,clientId,agreementId,seq},asOf){
   const file=path(),stat=lstatSync(file,{throwIfNoEntry:false})
-  if(!stat)return OwnerCheck({db,dealId})
+  if(!stat)return null
   const guard=new AbortController()
-  let body,sample
-  // The owner resolves order IDs only after its normal administrator,
-  // assignment, invoice and agreement checks. No pre-login sample read.
+  const body=content(file,stat),sample=JSON.parse(body)
+  check(sample.asOf===asOf&&same(sample.ref,{actorId,companyId,dealId,clientId,agreementId,seq})&&
+    JSON.stringify(sample)===body)
+  validate(sample)
   function current(){
     try{if(content(file,stat)!==body)guard.abort()}catch{guard.abort()}
     return !guard.signal.aborted
   }
   /** @returns {import('../src/lib/finance/case-accounting.ts').SupplierRecords|null} */
   function supplierRecords(orderId){
-    if(!body){
-      body=content(file,stat)
-      sample=JSON.parse(body)
-      check(sample.ref.dealId===dealId&&JSON.stringify(sample)===body)
-      validate(sample)
-    }
     const row=sample.rows.find(r=>r.settlement.file.key.orderId===orderId)
     if(!row||!current())return null
     const {settlement:s,closing:c}=row
@@ -132,7 +127,5 @@ export async function SettlementCheck({db,dealId}){
       },
     }
   }
-  const result=await OwnerCheck({db,dealId,supplierRecords})
-  if(body)check(current())
-  return result
+  return current()?supplierRecords:null
 }

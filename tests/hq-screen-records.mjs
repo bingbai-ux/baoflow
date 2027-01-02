@@ -63,7 +63,9 @@ export async function withQualityScreen(records,show){
 /** @returns {{originals:import('../src/lib/product/quality.ts').ReadQualityOriginals,
  * source:import('../src/lib/product/quality.ts').CupQualitySource}} */
 export function qualityExercise(actorId,dealId,orderId){
-  const path=file(),body=load(path)
+  const path=file()
+  if(!lstatSync(path,{throwIfNoEntry:false}))return null
+  const body=load(path)
   const {scope,allocation,selected,current,originals,renewal,authority}=JSON.parse(body)
   valid(same({actorId,dealId,orderId},scope)&&allocation.orderId===orderId&&
     selected.target.key.dealId===dealId&&current.target.key.dealId===dealId)

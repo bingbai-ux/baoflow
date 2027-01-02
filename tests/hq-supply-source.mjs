@@ -13,12 +13,15 @@ function localSample(file){
 }
 
 /** @returns {{from:string,forOrder:(id:string)=>import('../src/lib/finance/supply-records.ts').PurchaseSupplyRecords|null}} */
-export function stockExercise(actorId,dealId,orderId){
+export function stockExercise(actorId,dealId,orderId,assigned){
   const file=stockPath(),body=localSample(file)
   const rows=JSON.parse(body).filter(({purchase:p})=>p.salesId===actorId&&p.dealId===dealId)
   const selection=rows.filter(({purchase:p})=>p.orderId===orderId)
   if(selection.length!==1)throw Error('Expected the signed-in exercise order')
-  const {from}=selection[0].purchase,guard=new AbortController()
+  const {purchase}=selection[0]
+  if(assigned&&!['salesId','dealId','orderId','clientId','seq','agreementId','agreementRevision']
+    .every(key=>purchase[key]===assigned[key]))throw Error('Expected the current approved stock assignment')
+  const {from}=purchase,guard=new AbortController()
   // The selected PO tells the page which result to show. The assigned
   // agreement, not the selection, determines the complete set to read.
   return issuedCaseSupply({salesId:actorId,dealId,from},async(name,requested)=>{

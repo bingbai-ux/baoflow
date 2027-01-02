@@ -1,15 +1,12 @@
-diff --git a/src/app/(main)/deals/[id]/production/page.tsx b/src/app/(main)/deals/[id]/production/page.tsx
---- a/src/app/(main)/deals/[id]/production/page.tsx
-+++ b/src/app/(main)/deals/[id]/production/page.tsx
-@@ -10,3 +10,4 @@
- import {FactoryQcPanel} from '@/components/deals/factory-qc-panel'
--import { PurchaseSpec } from '@/lib/product/purchase-spec'
-+import { PurchaseSpec } from '@/lib/product/purchase-spec'
-+import { qualityExercise } from '../../../../../../tests/hq-screen-records.mjs'
- import { PurchaseStock } from '@/lib/finance/purchase-stock'
-@@ -50,3 +51,4 @@
-       {!error&&selected?.snapshot.spec_revision&&selected.status==='ordered'&&(order||orders.length===1)?<>
--        <PurchaseSpec db={db} selection={{id,order:selected.id}} template={selected.snapshot.specification?.template}/>
-+        <PurchaseSpec db={db} selection={{id,order:selected.id}} template={selected.snapshot.specification?.template}
-+          quality={check==='quality'?qualityExercise(user.id,id,selected.id):undefined}/>
-         {context?.production&&selected.snapshot.specification?.template==='cup'&&
+diff --git a/src/lib/product/quality.ts b/src/lib/product/quality.ts
+--- a/src/lib/product/quality.ts
++++ b/src/lib/product/quality.ts
+@@ -25,5 +25,7 @@
+
+ // A missing issuer leaves the existing inspection and lot history readable.
+-export const purchaseQualitySource: ResolvePurchaseQuality | null = null
++import { qualityExercise } from '../../../tests/hq-screen-records.mjs'
++export const purchaseQualitySource: ResolvePurchaseQuality = ({actorId,purchase}) =>
++  qualityExercise(actorId,purchase.dealId,purchase.orderId)
+
+ const restrictions = { purchase: false, manufacture: false, ship: false } as const

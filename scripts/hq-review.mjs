@@ -186,7 +186,8 @@ try{
     const reorder=mode==='--reorder-candidate'||business
     const checks=mode==='--assigned-candidate'?[
       ['worker-login','tests/growth-postgres.integration.mjs','84e0f9a8fdd6bdfaf449e5bddf7d5fb08c4e4dd9','4b7fa631f5f6477dd58f24dbd2d2cd4635b98687'],
-      ['worker-binding','tests/fixtures/growth-creative-pg.ts','764ddecfa84e6975cc7f9f7c4917e75f224cc9af','fd5a2b1eb1dd04a58d4828acec1d0dc4a63a963d'],
+      ['worker-binding','tests/fixtures/growth-creative-pg.ts',
+      'bca81963c7b77e18b57d239e9d03b40dd3a229cc','73d9e7bd19a432ce7dc865f607d88d2113b01dc7'],
     ]:actions||talk||reorder||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
       ['intake','tests/e2e/process-stage6.spec.ts','d1df640f261188598ccce9637a6a79d18236e899'],
     ]:[
@@ -222,27 +223,30 @@ try{
       // Approved R100 and R105 entries are independent. No fixture or
       // private source can be selected by a query or a browser action.
       assert.equal(git(['rev-parse',tree+':src/lib/growth/case-publications.ts']),'e3ec61ce240510c4b99d282a51b6e00a1ee2dd85')
+      assert.equal(git(['rev-parse',tree+':src/lib/growth/case-publication-panels.tsx']),'825f2aaff36dfd6e0b16de0cb780f2ad6aa73874')
+      assert.equal(git(['rev-parse',tree+':src/lib/product/quality.ts']),'631149e28b086b138d2735319d2a367f7d69eebe')
+      assert.equal(git(['rev-parse',tree+':src/lib/finance/purchase-stock.tsx']),'d2c7ee71ba69ac2835de22f1db4d2508c456dcb6')
       // The normal pages resolve the staff appointment and invoice provider
       // themselves. Only an isolated selection can supply a test publication.
       assert.equal(git(['rev-parse',tree+':src/lib/growth/case-operations.ts']),'ba66da694ed3bb7af70a5b4bda039ee4deea3502')
-      assert.equal(git(['rev-parse',tree+':src/lib/finance/settlement-check.tsx']),'c98337b757a5f6a3ee820789e3985745aa9a7ce7')
+      assert.equal(git(['rev-parse',tree+':src/lib/finance/settlement-check.tsx']),'ae476c77f28c48bad2fd6159dedc6487d85ce78c')
       assert.equal(git(['rev-parse',tree+':src/lib/product/print-upload.ts']),'a2b21af6f0b8516a4bef1f2ca8ae5925694b3e6c')
       checks.push(['creative-entry','src/app/(main)/deals/[id]/page.tsx',
-        '239211d86c88036ef43351a4efc5034706a2d895','9c333078a2421d47bdce1497f933b69063867a38'])
+        '239211d86c88036ef43351a4efc5034706a2d895','7dd6982597d9fcb3fd608506d2aed1d4901f72ce'])
       checks.push(['purchase-check','src/app/(main)/deals/[id]/production/page.tsx','1d01cb6bb8032601ace613bf54619153a5626d8e','38672732de30e48d1db9ebdbed85a3189eb60a93'])
       checks.push(['payment-status','src/app/(main)/deals/[id]/settlement/page.tsx','aa9581dd55f1f3adce8cabfda266bac9a9cd0006','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'])
     }
     if(operations)checks.push(['operations-entry','src/lib/growth/case-operations.ts','ba66da694ed3bb7af70a5b4bda039ee4deea3502','b755ab9b54da4399713131969ceb42eda2c258a1'])
-    if(factory)checks.push(['factory-screen','src/app/(main)/deals/[id]/production/page.tsx',
-      '38672732de30e48d1db9ebdbed85a3189eb60a93','538f84a1f49e1121b366cc1bc79786fe09c6d11e'])
-    if(supplier)checks.push(['supplier-screen','src/app/(main)/deals/[id]/settlement/page.tsx',
-      '057c5bef236fa6dd9b0dcc9ecc0e3a108e274988','378759287f563847d1a7de7798b02dc1f33b4549'])
+    if(factory)checks.push(['factory-screen','src/lib/product/quality.ts',
+      '631149e28b086b138d2735319d2a367f7d69eebe','53d7b2bf9c8c94860effcdff838da4affbd60b06'])
+    if(supplier)checks.push(['supplier-screen','src/lib/finance/settlement-check.tsx',
+      'ae476c77f28c48bad2fd6159dedc6487d85ce78c','3a82263f9017dbf1c16f030ba370a90be9830559'])
     if(recheck){
       // Only this disposable server has the synthetic appointments.
       checks.push(['creative-issuer','src/lib/growth/case-publications.ts',
         'e3ec61ce240510c4b99d282a51b6e00a1ee2dd85','fd32558e224088e2ad4133a81ccbdbb72c63ed2f'])
       checks.push(['creative-material','tests/fixtures/growth-creative-pg.ts',
-        '764ddecfa84e6975cc7f9f7c4917e75f224cc9af','f384b9db422211dfe2f2c33b80abe11edf0feb21'])
+      'bca81963c7b77e18b57d239e9d03b40dd3a229cc','66b61582775d0423cb6ffe147487a9e9c60ad319'])
       checks.push(['creative-auth','tests/growth-postgres.integration.mjs',
         '84e0f9a8fdd6bdfaf449e5bddf7d5fb08c4e4dd9','27f160b111e095dcd620933f2138842f6d2e1b8e'])
       const verifier=git(['show',tree+':tests/hq-creative-screen.mjs'])
@@ -251,7 +255,8 @@ try{
           assert.ok(verifier.includes("git('hash-object','"+path+"')==='"+hash+"'"),'Mismatched case reader pin')
       }
     }
-    if(collections)checks.push(['payment-source','src/lib/finance/settlement-check.tsx','c98337b757a5f6a3ee820789e3985745aa9a7ce7','292257496d50c352830fc5f67e0c8da6255941ab'])
+    if(collections)checks.push(['payment-source','src/lib/finance/settlement-check.tsx',
+      'ae476c77f28c48bad2fd6159dedc6487d85ce78c','1c9a063d29e7481f8c6f39b047a15f76156bc471'])
     if(trial)checks.push(['usage-trial','src/lib/commerce/stock-action.ts',
       '22fc7376f1dfa4ca92fb6b01528274e0bc1a626c','78c9184736a08f84be8f04614f67ee1461c71918'])
     if(usage){
@@ -263,8 +268,8 @@ try{
     if(stock){
       // Disposable authenticated browser exercise only. No data provider
       // is installed on the production, business or purchase paths.
-      checks.push(['purchase-supply','src/app/(main)/deals/[id]/production/page.tsx',
-        '38672732de30e48d1db9ebdbed85a3189eb60a93','9c1afa957f3161852c854c08a624e0b8a3648fc4'])
+      checks.push(['purchase-supply','src/lib/finance/purchase-stock.tsx',
+      'd2c7ee71ba69ac2835de22f1db4d2508c456dcb6','5a30e67d810ca9525ced3d585133a9dc54ebccd4'])
     }
     if(studio)checks.push(['studio-issuer','src/lib/product/print-studio.ts',
       '04d245e649853d6ef2e032afbc7b9e2ad140373c','d333328200c108018008b5ab95f317c425651c76'])

@@ -1,11 +1,10 @@
 diff --git a/src/lib/finance/settlement-check.tsx b/src/lib/finance/settlement-check.tsx
 --- a/src/lib/finance/settlement-check.tsx
 +++ b/src/lib/finance/settlement-check.tsx
-@@ -13,5 +13,6 @@
+@@ -14,4 +14,5 @@
  // Server configuration only. Never resolve by deal alone or share a previous
  // invoice's sources across requests. No production owner is configured yet.
 -const settlementOwners:SettlementResolver|null=null
 +import {exercise} from '../../../tests/hq-collection-screen.mjs'
 +const settlementOwners:SettlementResolver=exercise
-
- function mixed(owners:Owners|null|undefined){
+ const supplierOwners:SupplierResolver|null=null

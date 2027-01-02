@@ -1,58 +1,36 @@
 diff --git a/src/app/(main)/deals/[id]/page.tsx b/src/app/(main)/deals/[id]/page.tsx
 --- a/src/app/(main)/deals/[id]/page.tsx
 +++ b/src/app/(main)/deals/[id]/page.tsx
-@@ -23,4 +23,10 @@
+@@ -23,4 +23,5 @@
  import { conversationRow } from '@/lib/process/talk-content'
  import type { DealCommunication } from '@/lib/types'
-+import { CreativeRecheck } from '@/components/growth/creative-recheck'
-+import { caseCampaign } from '@/lib/growth/campaign-case'
-+import { caseRecheck } from '@/lib/growth/creative-recheck'
-+import type { Review } from '@/lib/growth/review'
-+import { CampaignLedger } from '@/components/growth/campaign-summary'
-+import { casePublications } from '@/lib/growth/case-publications'
++import { casePublicationPanels } from '@/lib/growth/case-publication-panels'
  import { CaseIntake } from '@/lib/growth/case-intake'
  import { approvedAmount, waitingLabel } from '@/lib/deals/case-workspace'
-@@ -37,4 +43,5 @@
+@@ -37,4 +38,5 @@
  interface Props {
    params: Promise<{ id: string }>
 +  searchParams: Promise<{check?:string}>
  }
 
-@@ -43,5 +50,5 @@
+@@ -43,5 +45,5 @@
  }
 
 -async function content({ params }: Props) {
 +async function content({ params, searchParams }: Props) {
    const { id } = await params
    const supabase = await createClient()
-@@ -79,4 +86,23 @@
+@@ -79,4 +81,6 @@
    if (dealError && dealError.code !== 'PGRST116') throw new Error('Deal could not be loaded')
    if (!deal) notFound()
-+  const actor=user.id
-+  if (!deal.archived_at&&casePublications.review&&(await searchParams).check==='creative') {
-+    async function lookupAction(){
-+      'use server'
-+      if (!casePublications.review) return {state:'blocked'} as const
-+      return caseRecheck(id,actor,casePublications.review).lookup()
-+    }
-+    async function submitAction(stamp:string,version:string,review:Review){
-+      'use server'
-+      if (!casePublications.review) return {state:'blocked'} as const
-+      return caseRecheck(id,actor,casePublications.review).submit(stamp,version,review)
-+    }
-+    return <CreativeRecheck key={id} lookupAction={lookupAction} submitAction={submitAction}/>
-+  }
-+  async function campaignAction(){
-+    'use server'
-+    if (!casePublications.campaign) return {state:'hidden'} as const
-+    return caseCampaign(id,actor,casePublications.campaign)
-+  }
++  const {review,ledger}=casePublicationPanels(id,user.id,!!deal.archived_at,(await searchParams).check)
++  if(review)return review
 
    // 認証と案件へのアクセスを確認してから、互いに依存しない読み込みを同時に開始する。
-@@ -226,5 +252,6 @@
+@@ -226,5 +230,6 @@
                <Link href={`/deals/${id}/production`}>工場条件・支払・製造開始を確認</Link>
                <Link href={`/deals/${id}/documents`}>帳票履歴を開く</Link>
              </nav>
-+            {!deal.archived_at&&casePublications.campaign&&<CampaignLedger key={id} lookupAction={campaignAction}/>}
++            {ledger}
            </details>
          </div>
