@@ -619,7 +619,7 @@
 
 ### 版と再現方法
 
-**R133　5者の通常ログインと受渡しは[末尾](#5者と9工程の現在地)。[見本と版の固定](#5者の案件を引き継ぐ操作見本)は別判定。** **履歴 R129　既存案件で原稿を再審査し、担当交代中も独立した納期確認を保持。発注規格と経理の確認先を通常画面で照合**　[開発指令](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8297146428)と[R123の画面承認](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8293036186)の範囲。下記は台帳更新前の6版。保存版は #14、常設前の判断は[通常入口と担当判断](#通常の業務経路へつなぐ順序)を参照。
+**R134　5者の通常ログインと受渡しは[末尾](#5者と9工程の現在地)。[見本と版の固定](#5者の案件を引き継ぐ操作見本)は別判定。** **履歴 R129　既存案件で原稿を再審査し、担当交代中も独立した納期確認を保持。発注規格と経理の確認先を通常画面で照合**　[開発指令](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8297146428)と[R123の画面承認](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8293036186)の範囲。下記は台帳更新前の6版。保存版は #14、常設前の判断は[通常入口と担当判断](#通常の業務経路へつなぐ順序)を参照。
 
 - #15 `37ca99bbeb3abd7404d1a310c91d5a90d4bdc0ca`、#16 `a6531908a147306368254a2b8ec46d44916e0036`、#17 `622ab6a5952ee52a0e8c384dffb8560596e6339b`
 - #18 `ff5fe83974e925800a2f4d16c2cc68f8c9ce6dd4`、#19 `b23eeeb83b1fe7c5f3b190091d49ce92766f3e54`、#20 `9d8b03655533f44af29ecbdef0001feeecb46329`
@@ -1087,10 +1087,10 @@ R125　[指令と確認条件](https://github.com/bingbai-ux/baoflow/issues/14#i
 
 ### 5者の案件を引き継ぐ操作見本
 
-[HQの優先順位](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8297861710)・[最初の区間](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8298138973)・[企画015](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8298170138)・[企画016](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8299764766)・[R130レビュー](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8300126566)・[企画017](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8300583492)・[R131レビュー](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8301145028)。白さんは確認の往復をなるべく減らしたい意向。旧版の場面集は承認対象から外した。今回は案件 BA-0350 の受渡しを先頭から追う。細分化した再承認を求めず、重要な画面の本実装は明示判断まで保留。R112も未承認。R100・R105・R123と再注文の同じ範囲は維持。
+[HQの優先順位](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8297861710)・[最初の区間](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8298138973)・[企画015](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8298170138)・[企画016](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8299764766)・[R130レビュー](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8300126566)・[企画017](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8300583492)・[R131レビュー](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8301145028)・[企画018](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8301672010)（見積の再開案）。白さんは確認の往復をなるべく減らしたい意向。旧版の場面集は承認対象から外した。今回は案件 BA-0350 の受渡しを先頭から追う。細分化した再承認を求めず、重要な画面の本実装は明示判断まで保留。R112も未承認。R100・R105・R123と再注文の同じ範囲は維持。
 
 1. オフラインの `BAO-One-Case.html` を開き、紙カップ350 mL・100個の相談から紫のボタンで進む。運営が相談を登録し、仕様 S-03 と図面 D1 を送る。顧客が一度回答すると運営側にその結果が表示される。工場は同じ20個入り5箱で回答する。前の画面に戻っても同じ依頼は送れない。
-2. 3画面目で「修正を依頼」から2点をまとめて返すと、工場への依頼を止める。16画面目で希望日に届く数量の未定理由、23画面目で第2便の20個と「注文全体と倉庫の入庫予定」、24画面目で直送3便の合計60個、25画面目で別便の入庫40個を確認。28画面目で出庫直後の通信切れを試し、同じ依頼10個を照会する。
+2. 3画面目で「修正を依頼」から2点をまとめて返すと、工場への依頼を止める。9画面目の請求 I-07 とログイン後に確認する見積 I-07-Q を照合。10画面目は本人承認後の例。16画面目で希望日に届く数量の未定理由、23画面目で第2便の20個と「注文全体と倉庫の入庫予定」、24画面目で直送3便の合計60個、25画面目で別便の入庫40個を確認。28画面目で出庫直後の通信切れを試し、同じ依頼10個を照会する。
 3. 前後・画面一覧か左右キーは閲覧用。先を試した後も「今の作業に戻る」で最初の未完了作業へ戻れる。別の担当に切り替えても同じ案件。ログイン、実際の送信と保存は行わない。
 
 | 受渡しと例外 | ファイルの SHA256 |
@@ -1103,26 +1103,27 @@ R125　[指令と確認条件](https://github.com/bingbai-ux/baoflow/issues/14#i
 | [工場が同じ20個×5箱で回答](hq-five/factory-phone.png) | `d8312ce243993127024ccd6459565a83665a231d8fec33e80de51469f547803d` |
 | [回答後の運営の見積（PC）](hq-five/quote-wide.png) | `844394a43d8dbca2435ffe85ead6d0e7fd731e1aa9fccc85ec157d80fddb4bd4` |
 | [回答後の運営の見積](hq-five/quote-phone.png) | `76e8c1a62661a1af62a8ff32f80a5d3bbb487a5f6826fd192f7d07e07276af70` |
-| [前受分と申告額（幅320）](hq-five/report-small.png) | `3bd47ec595efab7ec4fcc7195dea0a9309f5bd542a96ef51994393a09d04022e` |
+| [発注後に照合する番号と手順](hq-five/contract-phone.png) | `5a29a3de84d7cc19ae160bb573c8164e3379377680d5ee4d4d21f99f3220ef5f` |
+| [前受分と申告額（幅320）](hq-five/report-small.png) | `f13cc4fe3dd12c451a6ba33eb047e478de0495f65eacd6cf36ccac2087401a7a` |
 | [校正後の納期回答待ち](hq-five/sign-phone.png) | `ef0eb05ce65eebe2934c83fceefd5577bfb34043b5abc35f3c6846cd437bf7e2` |
 | [輸出業者の担当便](hq-five/export-phone.png) | `77b9033064921c3b7a938337e01ea87de95bb9d7a6ea8f5566ce3cc892531306` |
 | [第2便の20個と、必要時だけ開く倉庫予定](hq-five/handover-phone.png) | `4334bec743458c12550f9b7c3e530c71bf010fba5b8bb61728f65907c92706f4` |
 | [顧客が直送60個を検収](hq-five/direct-phone.png) | `f0c0539f406520aba2c618ff28ac2583f0da7d0ffe09d6dd225e4ebb0e51d2a1` |
 | [日本ロジの10個出庫](hq-five/release-phone.png) | `037d65dd3e0a9f08f9600451584b06a6ab63ccafacc8b4716ff621c3b0d22af1` |
-| [応答不明から同じ依頼へ](hq-five/recover-phone.png) | `55c975c478573d678c5d9039ed9303d4758a49ba628f04e38b22aec8f30f1c46` |
+| [応答不明から同じ依頼へ](hq-five/recover-phone.png) | `a7f2124bffce194509fb87aa5e8e4bd859a8724298022bfc5e198d093422a4db` |
 
-**差分と限界**　初版は古い配色を指定していた。[現行 Work hub](WORKSPACE.md#L4) の黒い運営メニュー、白地、紫の主操作、共通のダイアログと紙カップの参考図を使用。MobbinのClickUp・Frontと[21st.devの進行表示](https://21st.dev/@ibrandify/components/delivery-progress)を参照。外部コードなし。PC 1280×900 とスマホ幅 390×844、320×640 で29画面を順番に操作。R131は主操作28回・別画面の確認19回・確認項目16個の計63操作。R132から主操作28回と確認項目16個を保ち、別画面での確認を10回にまとめて54操作。初期見本で工場回答までに必要だった9操作は5操作。今回は数量内訳を開く選択肢だけ追加。通信切れなどを選ぶ操作、入力やスクロールは含めない。初回の見本から一貫して、これは入力済みの合成例。実際の業務の所要時間、実機での見やすさと人の往復数の減少は未確認。
+**差分と限界**　初版は古い配色を指定していた。[現行 Work hub](WORKSPACE.md#L4) の黒い運営メニュー、白地、紫の主操作、共通のダイアログと紙カップの参考図を使用。MobbinのClickUp・Frontと[21st.devの進行表示](https://21st.dev/@ibrandify/components/delivery-progress)を参照。外部コードなし。PC 1280×900 とスマホ幅 390×844、320×640 で29画面を順番に操作。R131は主操作28回・別画面の確認19回・確認項目16個の計63操作。R132から主操作28回と確認項目16個を保ち、別画面での確認を10回にまとめて54操作。初期見本で工場回答までに必要だった9操作は5操作。9〜10画面目で省略した本人ログインと見積の最終承認を明記。54操作にはこの2手順を含めない。通信切れなどを選ぶ操作、入力やスクロールは含めない。初回の見本から一貫して、これは入力済みの合成例。実際の業務の所要時間、実機での見やすさと人の往復数の減少は未確認。
 
-**固定版**　#15 `4fb059f8ce4d197fa6080e2d9d6f03a73acb2af0`。#9 `9d8286f785f0e4cae0bb58938da84f7b5b62a05b`、#11 `d777b73a9f762aa892c054898a509faaea4190ba` の履歴も必要。次の順に #17、#18、#19、#16、#20 を指定。基本結合版 `46e7076302ff9d416413afa32ec4d252f9ab2919`。既存依存と空の出力先を使う。
+**固定版**　#15 `b3a2243fc9d1c8511e0f86734e9d1a2d42b38479`。#9 `9d8286f785f0e4cae0bb58938da84f7b5b62a05b`、#11 `d777b73a9f762aa892c054898a509faaea4190ba` の履歴も必要。次の順に #17、#18、#19、#16、#20 を指定。基本結合版 `7cc905ae03396cdceb094b0add6adcec00cfbf6a`。既存依存と空の出力先を使う。
 
 ```sh
 set -eu
-test "$(git rev-parse HEAD)" = 4fb059f8ce4d197fa6080e2d9d6f03a73acb2af0
-set -- 23d7e452b73adad8e871c01b1ad64f5a9929c925 73b2027546e450b77dd7c60003f0b0ff4c68fa3e 352ef9b4f2aca84aa18845f26250ae1e8426e6be 1a12ae71b55fc5d9e6e6edf4aacdcde77a01f944 9d8b03655533f44af29ecbdef0001feeecb46329
+test "$(git rev-parse HEAD)" = b3a2243fc9d1c8511e0f86734e9d1a2d42b38479
+set -- 244908021c1837f6c4218840a9a38f1ac8df128a ed89b913386026fffe1ac232c2575a83b8382eb2 de486fa521ee0febab312a0f6a4fe7a0879eefbe 1a12ae71b55fc5d9e6e6edf4aacdcde77a01f944 9d8b03655533f44af29ecbdef0001feeecb46329
 out=$(mktemp -d)
 export BAO_HQ_FIVE_HTML="$out/BAO-One-Case.html"
 node scripts/hq-review.mjs --five "$@" "$BAO_HQ_FIVE_HTML"
-test "$(shasum -a 256 "$BAO_HQ_FIVE_HTML" | cut -d " " -f 1)" = ad537ce832eeb5378b7f5d702ca058e1c7d2406920ddbb5cef5615fbe6f36529
+test "$(shasum -a 256 "$BAO_HQ_FIVE_HTML" | cut -d " " -f 1)" = 648fb2ebe98ac450cc9612fdfebcc9ca8f7c59204133703de245196383fdc9b3
 ```
 
 基本結合版の中で上記の `BAO_HQ_FIVE_HTML` を指定し、`BAO_PREVIEW_OUTPUT="$out/screens" node --import tsx --test tests/previews/hq-five.test.ts`。別の配布物や合成の期限は承認原本に使わない。
@@ -1131,12 +1132,12 @@ test "$(shasum -a 256 "$BAO_HQ_FIVE_HTML" | cut -d " " -f 1)" = ad537ce832eeb537
 
 ### 5者と9工程の現在地
 
-**先頭から通常ログインで業務の主操作と受渡しを確認できたのは7/9。工程8〜9は部分確認。** 基準はR130と同じ。合成の顧客1社・工場1社・紙カップ350 mL・1発注100個・20個入り5箱で、業務の途中に試験用の直接更新や到達・復帰を未確認の回答リンクを挟まない区間を数えた。合成の取引先・初期アカウント・担当・書類の準備と、重複や権限違いを拒否する検査は別。発行会社とカップの種類は画面で登録。画面に入る前の一覧再読は区別。直送3便の操作まで確認。倉庫へ向かう便の出荷と、利用者が案内なしで操作できるかは未確認。実際の取引や正式受入を表す数値ではない。
+**先頭から通常ログインで業務の主操作と受渡しを確認できたのは7/9。工程8〜9は部分確認。** 基準はR130と同じ。分納例では合成の顧客1社・工場1社・紙カップ350 mL・1発注100個・20個入り5箱で、業務の途中に試験用の直接更新や到達・復帰を未確認の回答リンクを挟まない区間を数えた。合成の取引先・初期アカウント・担当・書類の準備と、重複や権限違いを拒否する検査は別。発行会社とカップの種類は画面で登録。画面に入る前の一覧再読は区別。直送3便の操作まで確認。倉庫へ向かう便の出荷と、利用者が案内なしで操作できるかは未確認。実際の取引や正式受入を表す数値ではない。
 
 | 入口・担当 | 実際に画面でできた業務 | 引継ぎ・未確認 |
 |---|---|---|
 | 運営　`/login` | スマホ幅でリードを開く1操作・入力変更0、相談から案件6・6、初回商品18・16、仕様依頼6・0、工場依頼7・0、初回価格7・4、見積発行2・0、回答後の再開1・0、契約書類の発行2・2 | 同じ案件に復帰。PCで前金照合4・2、発注準備へ1・0、工場評価8・5、条件照合5・2、工場への支払報告2・2、校正後の製造準備3・0。検品を開く2・0、審査2・1。ロット登録5・3、食品確認2・5、3便の承認2・9、3・9、3・9。発注から在庫へ2・0、確保2・0。追加の初期準備は発行会社6・11、商品マスター2・2 |
-| 顧客　`/portal/login` | スマホ幅で現行見積の承認3・1、請求を開く1・0、前金申告2・2、校正V2承認2・1。PCで直送3便を各4・3、不良1個の再検収3・1、在庫の出荷依頼2・2、出庫後の再開1・0 | 専用リンクの回答とログイン後の見積承認は別。営業の契約回答通知が示す入稿と、実際に残る見積承認がずれる。#9 と調整し、同意の自動省略はしない。倉庫出庫後の受領は未確認 |
+| 顧客　`/portal/login` | スマホ幅で現行見積の承認3・1、請求を開く1・0、前金申告2・2、校正V2承認2・1。PCで直送3便を各4・3、不良1個の再検収3・1、在庫の出荷依頼2・2、出庫後の再開1・0 | 別例の同額2件はログイン後の選択から承認まで4・1。リンク回答、本人の見積承認、申告は分ける。営業の契約回答通知が示す入稿と、実際に残る見積承認がずれる。#9 と調整し、同意の自動省略はしない。倉庫出庫後の受領は未確認 |
 | 工場　`/factory/login` | 担当の一覧から専用見積へ2・9、PCで条件提示2・2、支払の受領確認4・2、スマホ幅で校正V2承認4・1、PCで製造開始3・1。検品3点の登録4・0、提出2・2、ラベル追加3・0、3便の出荷記録7・9 | 同じ発注と改訂版の校正を確認。工場の原価と顧客売価は分け、工場から顧客の納品先を照会できない。招待フォームは別画面 |
 | 輸出業者　`/logistics/login` 配送 | スマホ幅の担当便一覧から第1〜3便の現地受領と輸出許可を各4・3 | 国際、輸入、国内は担当別にPCで同じ3便へ記録、各報告4・3。各便9報告の宛先を照合。他の担当への再割当は別確認 |
 | 日本ロジ　`/logistics/login` 倉庫 | 通常のタブから20個ずつ2回を各3・1（1回目はスマホ幅、2回目はPC）。スマホ幅の出庫1・0 | 顧客の依頼を営業が確保した後に、倉庫が同じ番号・商品で出庫。確保直後と出庫後の追加可能数は同じ30個 |
@@ -1149,7 +1150,7 @@ test "$(shasum -a 256 "$BAO_HQ_FIVE_HTML" | cut -d " " -f 1)" = ad537ce832eeb537
 | 2 商品登録 | 案件から紙カップを登録し図面を添付。変更のない分納例は仕様依頼1件のまま進行。別の直送例で営業画面から口径90→92→90を保存し旧版を拒否 | この例で通過。#9・#17。正式図面と利用権はD。直送例の旧依頼の直接作成はC。C01〜03・S01 |
 | 3 工場見積 | 営業が顧客に仕様書を発行。顧客が回答し営業が同一案件へ復帰。工場は担当一覧から見積に回答、20個入り5箱を照合 | Aで通過。#9・#15。仕様 S-03 は見本用の名前。宛先・到達は端末内に限る。S01〜03・O01 |
 | 4 価格提示 | 工場単価・諸費用・送料・為替・販売単価を保存。25.33円×100個、商品計2,533円・税254円・税込2,787円。見積発行→顧客回答→営業に戻り請求準備 | Aで通過。#9・#18。実価格・配送条件はD。C03・O01 |
-| 5 請求・契約 | 契約回答に続き本人ログインで現行見積を承認。請求から前金1,394円を申告し、営業が着金を照合。残1,393円を維持して発注準備へ | Aと担当の照合で通過。#9・#11・#19。正式な契約・着金・送金・仕訳はD。C05・C07・O06〜08 |
+| 5 請求・契約 | 契約回答に続き本人ログインで現行見積を承認。請求から前金1,394円を申告し、営業が着金を照合。残1,393円を維持して発注準備へ | 通常例の契約後はログイン画面まで到達し、同じ顧客に別の画面でログイン。下記の同額2件では同じタブで続行。#9・#11・#19。正式な契約・着金・送金・仕訳はD。C05・C07・O06〜08 |
 | 6 入稿 | 工場評価を確認し発注。工場の前払条件、営業の合意・支払報告、工場の受領確認を照合。顧客が初稿を差戻し、工場と顧客が同じ校正V2を承認し製造へ | この例で通過。#9・#17。正式な図面と利用権、実際の工場への支払はD。C02・C03・O02 |
 | 7 製造 | 工場が製造開始、運営が案件に反映。工場が[製品・梱包写真と動画を登録](../tests/hq-five-assets.ts)、検品提出、運営が100個を審査。承認後に別のラベル写真を登録し出荷準備へ | この例で通過。#9・#17。合成資料で、合意・開始・完工を同日に記録。20日間の製造実績や実際の検品に関する原本はD。O02・O03 |
 | 8 発送 | [ロットと食品](../tests/hq-five-lot.ts)→[3便を各20個で承認](../tests/hq-five-allocation.ts)→[工場が出荷報告](../tests/hq-five-dispatch.ts)→[全3便の輸出・国際・輸入・国内](../tests/hq-five-shipment.ts)。日本ロジは20個ずつ2回入庫。顧客が10個を依頼→営業が確保→倉庫が出庫 | #9・#19。[倉庫の予定2件](../tests/hq-order-stock.mjs)は登録と日程更新がC。直送と倉庫を合わせた完了条件・倉庫便の輸送原本・正式な通関と実配送はD。O04・O10 |
@@ -1157,33 +1158,36 @@ test "$(shasum -a 256 "$BAO_HQ_FIVE_HTML" | cut -d " " -f 1)" = ad537ce832eeb537
 
 **断点の扱い**　A は通常画面から発行・到達・回答・復帰まで確認した正規リンク、B は手動の仲介・照合、C は試験用の直接更新、D は正式原本・権限・業務契約の不足。仕様・見積・契約は[端末内の受信箱](../tests/hq-five-inbox.ts)に届く原文と添付、顧客のリンク操作、[営業の受信と同一案件への復帰](../tests/hq-five-receive.ts)を確認。3件とも回答の記録方式は `link`。一般のメールサービスへの配達、実在の本人による操作、着金は確認していない。顧客の再承認と[再開時の案内](../src/lib/process/reply-notices.ts#L41)は別問題。
 
-**数量の境界**　担当営業の[入庫前の照会](https://github.com/bingbai-ux/baoflow/blob/352ef9b4f2aca84aa18845f26250ae1e8426e6be/src/lib/finance/delivery-balance.ts#L583)では直送予定60、倉庫予定0→20→40、未割当40→20→0。実入庫20→40と分けて確認。保存時刻が照会より34・36ミリ秒先の記録は、時刻が追い付いた後に同じ版で照会した。帳簿40・確保10・追加可能30 → 出庫後は帳簿30・確保0・追加可能30。営業の[在庫・保管料](https://github.com/bingbai-ux/baoflow/blob/352ef9b4f2aca84aa18845f26250ae1e8426e6be/src/lib/finance/purchase-stock.tsx)で直送検収と倉庫出庫、顧客の未検収を区別する。[発注別照会](https://github.com/bingbai-ux/baoflow/blob/352ef9b4f2aca84aa18845f26250ae1e8426e6be/src/lib/finance/delivery-balance.ts)は同じ担当・案件・発注・入庫原本を照合し、担当営業の照会にだけ出庫依頼の番号・数量・状態を含める。番号は照会用で、受領の証明には使わない。倉庫の「納品完了」は顧客の検収を証明しない。入庫済みの40個のうち出庫10個を新たな直送に足さない。実棚と消費量は不明。新たな検収の記録方法は #9 と合意してから。
+**同額2案件での再開（工程5に限定）**　合成の顧客が契約Aの発注画面から番号を確認。専用の受信箱を閉じ、同じタブで認証前のログイン画面から顧客本人のホームへ。連絡先とログインアドレスの同一性は仮定しない。端末内の転送でアドレスが変わるため、受信後の同じタブの通信先を既知のアプリと認証先に限定した。営業もAの契約回答から同じ案件に戻れた。[同じ宛先の別案件B](../tests/hq-pair-agreement.mjs) は合成の呼出で用意したC。ともに100個・税込2,787円で、[通常メニューの帳票一覧](../tests/hq-five-quote.ts)では先頭がB。番号と案件名でAを開き、承認後に同じ見積を再読すると回答済み。Aの請求にだけ前金1,394円の申告が1件、着金0件。Bの見積は[再照合](../tests/hq-five-resume.ts)で元の版・未回答、請求も申告もなし。ログイン後の自動選択、実在の本人の識別や選びやすさ、同額の改訂版への案内は未確認。工程数には加算しない。
 
-**検証した版**　操作見本の版と業務操作の版を分ける。分納と直送の実行時の #15 は異なる。各々を別の空の作業先で開き、#17・#18・#19・#16・#20 の順で指定した同じ版を使う。各候補の生成先の `git rev-parse 'HEAD^{tree}'` と表を照合し、空の専用環境で順番に実行する。合成の取引先と担当・商品・書類、端末内での受信に限定。共用設定や実際の宛先は使わない。実行時の日本日付とUTC日付が違う場合や、原本、役割、保存結果が確認できない場合は停止する。
+**数量の境界**　担当営業の[入庫前の照会](https://github.com/bingbai-ux/baoflow/blob/de486fa521ee0febab312a0f6a4fe7a0879eefbe/src/lib/finance/delivery-balance.ts#L585)では直送予定60、倉庫予定0→20→40、未割当40→20→0。初回は発注の名称と単位を使い、入庫前に品目を作らない。1回目の予定だけがある間は次の準備を保留。20個を入庫後は同じ品目を指定し、予定が40個になれば準備を終了。登録とは別に実入庫20→40を確認。保存時刻が照会よりそれぞれ27ミリ秒先の記録は、時刻が追い付いた後に同じ版で照会した。帳簿40・確保10・追加可能30 → 出庫後は帳簿30・確保0・追加可能30。営業の[在庫・保管料](https://github.com/bingbai-ux/baoflow/blob/de486fa521ee0febab312a0f6a4fe7a0879eefbe/src/lib/finance/purchase-stock.tsx)で直送検収と倉庫出庫、顧客の未検収を区別する。[発注別照会](https://github.com/bingbai-ux/baoflow/blob/de486fa521ee0febab312a0f6a4fe7a0879eefbe/src/lib/finance/delivery-balance.ts)は同じ担当・案件・発注・入庫原本を照合し、担当営業の照会にだけ出庫依頼の番号・数量・状態を含める。番号は照会用で、受領の証明には使わない。倉庫の「納品完了」は顧客の検収を証明しない。入庫済みの40個のうち出庫10個を新たな直送に足さない。実棚と消費量は不明。新たな検収の記録方法は #9 と合意してから。
+
+**検証した版**　操作見本の版と業務操作の版を分ける。分納、全量直送、同額2案件の実行版は以下。各々を別の空の作業先で開き、#17・#18・#19・#16・#20 の順で指定した同じ版を使う。各候補の生成先の `git rev-parse 'HEAD^{tree}'` と表を照合し、空の専用環境で順番に実行する。合成の取引先と担当・商品・書類、端末内での受信に限定。共用設定や実際の宛先は使わない。実行時の日本日付とUTC日付が違う場合や、原本、役割、保存結果が確認できない場合は停止する。
 
 ```sh
 set -eu
-test "$(git rev-parse HEAD)" = a27eabe7099713499170bc65481b699b043893e9
-set -- 23d7e452b73adad8e871c01b1ad64f5a9929c925 73b2027546e450b77dd7c60003f0b0ff4c68fa3e 352ef9b4f2aca84aa18845f26250ae1e8426e6be 1a12ae71b55fc5d9e6e6edf4aacdcde77a01f944 9d8b03655533f44af29ecbdef0001feeecb46329
+test "$(git rev-parse HEAD)" = 8978f87100d56723c2756c1f3dfc17bba861c64b
+set -- 244908021c1837f6c4218840a9a38f1ac8df128a ed89b913386026fffe1ac232c2575a83b8382eb2 de486fa521ee0febab312a0f6a4fe7a0879eefbe 1a12ae71b55fc5d9e6e6edf4aacdcde77a01f944 9d8b03655533f44af29ecbdef0001feeecb46329
 export BAO_TEST_STACK=isolated NEXT_TELEMETRY_DISABLED=1 SUPABASE_TELEMETRY_DISABLED=1
 node scripts/hq-review.mjs --usage-candidate "$@"
 ```
 
-直送は次の版で別途実行。初回登録後の口径変更、初版への復元時の古い依頼の拒否、担当や証拠の変更、3便の検収と残金を確認。試験用の準備・直接更新を含み、分納例の連続工程には算入しない。
+全量直送と同額2案件は次の同じ #15 で別途実行。同額の例は最後の指定を `--usage-candidate` に変更する。初回登録後の口径変更、初版への復元時の古い依頼の拒否、担当や証拠の変更、3便の検収と残金を確認。試験用の準備・直接更新を含み、分納例の連続工程には算入しない。
 
 ```sh
 set -eu
-test "$(git rev-parse HEAD)" = 4fb059f8ce4d197fa6080e2d9d6f03a73acb2af0
-set -- 23d7e452b73adad8e871c01b1ad64f5a9929c925 73b2027546e450b77dd7c60003f0b0ff4c68fa3e 352ef9b4f2aca84aa18845f26250ae1e8426e6be 1a12ae71b55fc5d9e6e6edf4aacdcde77a01f944 9d8b03655533f44af29ecbdef0001feeecb46329
+test "$(git rev-parse HEAD)" = 23b2a9d6de3520a48855420fc0a167d9c57557f7
+set -- 244908021c1837f6c4218840a9a38f1ac8df128a ed89b913386026fffe1ac232c2575a83b8382eb2 de486fa521ee0febab312a0f6a4fe7a0879eefbe 1a12ae71b55fc5d9e6e6edf4aacdcde77a01f944 9d8b03655533f44af29ecbdef0001feeecb46329
 export BAO_TEST_STACK=isolated NEXT_TELEMETRY_DISABLED=1 SUPABASE_TELEMETRY_DISABLED=1
 node scripts/hq-review.mjs --factory-candidate "$@"
 ```
 
 | 区別して確認した業務 | 結合版と実行 | 事実と限界 |
 |---|---|---|
-| 5者の分納・出庫 | `817600c5aa9b0d70ff20bc715ab7c6bef4ee88e7`、`--usage-candidate` で `node scripts/hq-stock-split.mjs --five` | 仕様依頼1件、3つの回答原本と営業への復帰、製造・検品までの7工程。PC・スマホ幅の分担は上表。直送3便60個と入庫2回40個。営業は[案件から発注別の在庫を開く](../tests/hq-five-stock-entry.ts)。出庫後の顧客の受領・検収、残金の確定は保留 |
-| 別案件の全量直送 | `91375b70af48825611bff4a21b2b14fbdab41dc9`、`--factory-candidate` で `node scripts/hq-reorder-auth.mjs --five` | 20・20・60個。口径を変更し元へ戻しても初回依頼を拒否。不良の再確認と残金1,393円を含む。元の受付、再照会と取消を区別。分納の残りに足さない |
+| 5者の分納・出庫 | `9c6c140b02332117242f1637dbd06c54e51f27d8`、`--usage-candidate` で `node scripts/hq-stock-split.mjs --five` | 仕様依頼1件、3つの回答原本と営業への復帰、製造・検品までの7工程。PC・スマホ幅の分担は上表。直送3便60個と入庫2回40個。営業は[案件から発注別の在庫を開く](../tests/hq-five-stock-entry.ts)。出庫後の顧客の受領・検収、残金の確定は保留 |
+| 別案件の全量直送 | `f8532bfe91c949ae63ffa124d22fd29e77fe3b90`、`--factory-candidate` で `node scripts/hq-reorder-auth.mjs --five` | 20・20・60個。工場側の条件・送金、出荷と一部の検収はCを併用。口径を変更し元へ戻しても初回依頼を拒否。不良の再確認と残金1,393円を含む。元の受付、再照会と取消を区別。分納の残りに足さない |
+| 同額2案件 | `69afc7ba5dae21c09a6267bf41bbc498cff63872`、`--usage-candidate` で `node scripts/hq-stock-split.mjs --resume` | Aの発注から同じタブでログインし、現行見積へ。前金申告後の一覧再読まで。Bだけが未回答で残る。着金処理は行わない |
 
-**各担当の接続**　#16 は[担当営業の照会](https://github.com/bingbai-ux/baoflow/blob/1a12ae71b55fc5d9e6e6edf4aacdcde77a01f944/src/lib/growth/operations-sales.ts#L138)で予定保存前にも受付・連絡を照合。未定の期日は空のまま。別実行 `24462c050e38730a0a9248da4383f53343e9f794` は #15 `37e8af3bfb0a30ac0bd274daac7382432437b4c1`、#18 `4279b3ee86ac5546845e547fe1d0922a8c0cb862`、#19 `440e71029f7f2b6cc6dc7ac85dfe868b6e5aea57`、他は上記と共通。`--assigned-candidate` で `node --import tsx tests/growth-postgres.integration.mjs --sales-assigned`。#17 は[入稿の再利用](https://github.com/bingbai-ux/baoflow/blob/23d7e452b73adad8e871c01b1ad64f5a9929c925/src/lib/product/material-reuse.ts)で容量の矛盾を保留。#18 は[分納と全数検収](https://github.com/bingbai-ux/baoflow/blob/73b2027546e450b77dd7c60003f0b0ff4c68fa3e/src/lib/commerce/delivered-source.ts#L237)を区別。#19 は発注別の未割当・入庫・出庫を分ける。新しい照会は隔離した本人の権限で確認。常設の画面接続・正式な発行・実配信とは別。[R132の結果](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8301206938)。
+**各担当の接続**　#16 は[R133の担当本人の原本照会](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8301611718)を維持。正式な任命元・配信・返信は未接続。#17 は[輸送の案内](https://github.com/bingbai-ux/baoflow/blob/244908021c1837f6c4218840a9a38f1ac8df128a/src/lib/product/shipment.ts#L631)で担当作業を先に示し、不足、検収待ち、配送・入庫の未手配、入庫予定を分ける。この分納で優先されたのは担当作業。#18 は[本人の購入履歴](https://github.com/bingbai-ux/baoflow/blob/ed89b913386026fffe1ac232c2575a83b8382eb2/src/lib/commerce/customer-reorder.ts#L268)で直送の検収60/100と再注文保留を照会。全数検収後の画面を分納時に表示したわけではない。#19 は上記の入庫準備。担当の照会と試験用の準備は常設の画面・正式な原本とは別。
 
 [取引基準日と4関数](#取引の基準日と確定の境界)は所有者の回答と、既受付・取消・停止保持を含む確定時の保証が未確認。#9 と #11 の未合意の更新、共有DBへの適用、実送信・契約・決済・送金・在庫変更、追加費用、マージ・公開は行わない。外部の受領や実機の利用、包括検証、性能合格は未確認。
