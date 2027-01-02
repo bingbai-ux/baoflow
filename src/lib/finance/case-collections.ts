@@ -3,7 +3,7 @@ import { todayInJapan } from '../process/stages'
 import { requireAgreement } from '../contracts/operations'
 import { matchedVersions } from './accounting'
 import type { InvoiceCredits } from './cash-position'
-import { createCostCheckedAccounting, type CaseCostRecords } from './case-cost'
+import type { createCostCheckedAccounting } from './case-cost'
 import type { CostPeriod } from '../contracts/order-cost'
 import { amount, check, id, isoDay, stableSnapshot } from './check'
 import { cashReceipts, CollectionObservations, UnresolvedCollection, type CashCollections, type CollectionRevision } from './collections'
@@ -25,7 +25,7 @@ export type CollectionEvidence=Readonly<{
 }>
 // A missing customer bank statement need not suppress an independently
 // verified purchase cost. Neither publisher owns the other one's totals.
-export type InvoiceCosts=Readonly<{period:CostPeriod;records:CaseCostRecords}>
+type InvoiceCosts=Readonly<{period:CostPeriod;read:ReturnType<typeof createCostCheckedAccounting>['forInvoice']}>
 type Balance=Readonly<{
   key:Readonly<Selection>
   receipts:CollectionEvidence|null
@@ -196,11 +196,11 @@ async function financeForInvoice(db:SupabaseClient,target:string|FundingSelectio
 
 const blocked=Object.freeze({state:'held',invoice:null,payment:null,next:'担当管理者・発行請求・合意版を再確認してください',...restrictions} as const)
 
-async function costsForInvoice(db:SupabaseClient,key:Selection,day:string,balance:Balance){
+async function costsForInvoice(key:Selection,day:string,balance:Balance){
   try{
     const {costs}=balance
     if(!costs||!balance.current()||!same(balance.key,key)||costs.period.through!==day)return null
-    const read=await createCostCheckedAccounting(db,costs.records).forInvoice(key,costs.period)
+    const read=await costs.read(key,costs.period)
     return ()=>{
       try{return read&&balance.current()&&balance.costs===costs&&same(balance.key,key)?read():null}
       catch{return null}
@@ -244,7 +244,7 @@ export async function readCaseCollections(db:SupabaseClient,target:string|Fundin
       }else evidence=result
       if(evidence)payment=inspect(current,evidence,asOf)
     }catch(error){if(evidence&&error instanceof UnresolvedCollection)unresolved=error}
-    const costs=balance?await costsForInvoice(db,current.key,asOf,balance):null
+    const costs=balance?await costsForInvoice(current.key,asOf,balance):null
     const finance=evidence?.funding&&payment?.bank?await financeForInvoice(db,selection,current,asOf,evidence,payment):null
     if(!same(current,await readInvoice())||!same(target,selection))return blocked
     // A late clock mismatch withholds the reconciliation. Keep the

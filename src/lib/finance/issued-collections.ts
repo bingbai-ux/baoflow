@@ -3,7 +3,9 @@ import { amount, check, id, isoDay, stableSnapshot } from './check'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { todayInJapan } from '../process/stages'
 import { bindInvoiceClock, openBusinessDay, type BusinessClock, type InvoiceClockSession } from './business-date'
-import { readTodaysCaseCollections, type CaseCollectionSource, type CollectionEvidence, type InvoiceCosts } from './case-collections'
+import { readTodaysCaseCollections, type CaseCollectionSource, type CollectionEvidence } from './case-collections'
+import { createCostCheckedAccounting, type CaseCostRecords } from './case-cost'
+import type { CostPeriod } from '../contracts/order-cost'
 import { readCaseAccounting } from './case-accounting'
 import { bindCaseCashReview, type CaseFundingResolver, type FundingSelection } from './customer-receipts'
 import type { BankMatch } from './collections'
@@ -122,7 +124,7 @@ function bankReader(records:CollectionBankRecords|null,mode:'credit'|'history'):
 
 export type CurrentCollectionRecords=CollectionBankRecords & Pick<CollectionOwners,'provider'|'funding'> & Readonly<{
   calendar:BusinessClock<Key>
-  costs?:InvoiceCosts|null
+  costs?:Readonly<{period:CostPeriod;records:CaseCostRecords}>|null
 }>
 const japan=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo'})
 
@@ -152,7 +154,7 @@ export function readIssuedCustomerAccounting(staff:SupabaseClient,dealId:string,
 // Shared by the case and settlement readers after the same assigned
 // administrator and invoice check. Never accept a second, combined bank
 // projection in place of either of the independent publications.
-export function currentCollectionSource(records:CurrentCollectionRecords|null):CaseCollectionSource{
+export function currentCollectionSource(records:CurrentCollectionRecords|null,db?:SupabaseClient):CaseCollectionSource{
   return {async read(key,day){
     if(typeof window!=='undefined'||!records||!isoDay(day)||!separate(records))return null
     const {provider,bank,accounting,closing,funding,calendar,costs}=records
@@ -173,14 +175,17 @@ export function currentCollectionSource(records:CurrentCollectionRecords|null):C
     // single customer invoice or the company's storage closing across them.
     const active=()=>!!costs&&!!owner&&!!period&&records.costs===costs&&
       costs.records===owner&&same(costs.period,period)&&records.calendar===calendar&&pinned.current()
-    return {key,receipts,current:active,recheckDay:pinned.recheck,costs:period&&owner?{records:owner,period}:null}
+    // Bind to the authenticated reader here. A cost owner never receives
+    // the user's database connection or a different invoice's permissions.
+    const read=db&&owner?createCostCheckedAccounting(db,owner).forInvoice:null
+    return {key,receipts,current:active,recheckDay:pinned.recheck,costs:period&&read?{read,period}:null}
   }}
 }
 
 // Select the deal or its single verified purchase. The calendar belongs
 // to the invoice owner. This lookup never issues a payment command.
 export function bindCurrentCaseCollections(db:SupabaseClient,records:CurrentCollectionRecords|null){
-  const source=currentCollectionSource(records)
+  const source=currentCollectionSource(records,db)
   return (target:string|FundingSelection)=>readTodaysCaseCollections(db,target,source)
 }
 

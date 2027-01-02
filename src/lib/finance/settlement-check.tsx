@@ -20,8 +20,8 @@ function mixed(owners:Owners|null|undefined){
   return owners?.bank&&'statements' in owners.bank&&
     ('credits' in owners.bank||'accounting' in owners||'closing' in owners)
 }
-function collectionSource(owners:Owners|null){
-  return owners&&'accounting' in owners?currentCollectionSource(owners):issuedCaseCollections(owners)
+function collectionSource(owners:Owners|null,db:SupabaseClient){
+  return owners&&'accounting' in owners?currentCollectionSource(owners,db):issuedCaseCollections(owners)
 }
 
 function supplierStatus({orders}:Awaited<ReturnType<typeof readSupplierAccounting>>){
@@ -57,8 +57,8 @@ export async function SettlementCheck({db,dealId,source=null,provider=null,owner
     const selected=await resolve(Object.freeze({...key}),day,db)
     if(!selected)return null
     if(mixed(selected)){ambiguous=true;return null}
-    return collectionSource(selected).read(key,day)
-  }}:owners!==undefined?collectionSource(owners):provider?bindProviderCollections(provider):source
+    return collectionSource(selected,db).read(key,day)
+  }}:owners!==undefined?collectionSource(owners,db):provider?bindProviderCollections(provider):source
   const supplier:{authorized:boolean;guard?:AbortSignal;status:string}={authorized:false,status:'未確認'}
   const checkSupplier=!!(supplierRecords||resolveSupplier)
   // Read both sides inside the same invoice check. Only a summary of
