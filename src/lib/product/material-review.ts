@@ -3,7 +3,7 @@ import { sameProduct, type Product, type ProductKey } from '../contracts/catalog
 import type { StaffScope } from '../contracts/work'
 import { artworkDigest, artworkId, type Drawing } from '../process/artwork'
 import { checkAdoptedMaster, productTimestamp } from './catalog'
-import { readAdoptedCup, type PrintAdoption, type PrintCatalog } from './catalog-adoption'
+import { readAdoptedCup, type AdoptionCatalog, type PrintAdoption } from './catalog-adoption'
 
 // Keep the entire assigned subject (including brand and medium) when comparing
 // the two originals. Only these fields are interpreted by the product reader.
@@ -30,7 +30,7 @@ type Use=Readonly<{
   adoption:PrintAdoption;drawing:Drawing;materialRevision:string;materialReference?:string
 }>
 export type CupReviewSource=Readonly<{
-  catalog:Pick<PrintCatalog,'read'>
+  catalog:AdoptionCatalog
   // Independent record of which files used this drawing and paper edition.
   // Invalidate on any source change, including an undo or a catalogue change.
   current(actor:StaffScope,dealId:string,campaignId:string):
@@ -134,7 +134,9 @@ async function reviewPermissions<S extends Subject>(actor:StaffScope,dealId:stri
       !(productTimestamp(pin.validFrom)<=now&&now<until))return null
     // The library checks these limits again against its own clock while
     // reading the bytes. A later advertising decision is independent.
-    return {subject,actorId,invalidated:AbortSignal.any([invalidated,withdrawn]),
+    const guards=[invalidated,withdrawn]
+    if(adopted.invalidated)guards.push(adopted.invalidated)
+    return {subject,actorId,invalidated:AbortSignal.any(guards),
       materials:materials.map(({reference,kind,revision,sha256,permissionRevision,use,approved,validUntil})=>
         ({reference,kind,revision,sha256,permissionRevision,use,approved,
           validUntil:productTimestamp(validUntil)<=until?validUntil:new Date(Math.floor(until/1000)).toISOString()}))}

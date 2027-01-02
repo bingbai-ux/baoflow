@@ -93,6 +93,11 @@ export interface CupCatalogStore extends CatalogDecisions<CupCatalogOriginal>, C
 
 export type PrintCatalog=Pick<CupCatalogStore,'read'|'forQuote'>
 export type PrintAdoption=Readonly<{decision:Decision;shapeRevision:string}>
+// A live owner can attach one signal per edition, including the earlier
+// registration. It is not part of the signed decision or stored evidence.
+export type AdoptionCatalog=Readonly<{
+  read(id:string):Promise<(Entry<CupCatalogOriginal>&{readonly invalidated?:AbortSignal})|null>
+}>
 
 const id = (x:unknown):x is string => typeof x==='string' && artworkId.test(x)
 const restricted = { purchase:false, manufacture:false, publish:false } as const
@@ -342,15 +347,33 @@ async function adoptedEdition(store:Pick<PrintCatalog,'read'>,pin:PrintAdoption)
 
 // Common supplier original for an initial proof and an existing order.
 // This checks the administrator's adoption only, never a customer grant.
-export async function readAdoptedCup(store:Pick<PrintCatalog,'read'>,pin:PrintAdoption){
-  const current=await adoptedEdition(store,pin)
+export async function readAdoptedCup(store:AdoptionCatalog,pin:PrintAdoption){
+  const lookup=store.read
+  const pins=new Map<string,AbortSignal|undefined>()
+  // Keep live signals outside the cloned originals. A reissue with identical
+  // contents cannot replace either owner during the final read.
+  const catalog:Pick<PrintCatalog,'read'>={async read(id){
+    if(store.read!==lookup)return null
+    const row=await lookup.call(store,id)
+    if(!row||store.read!==lookup)return null
+    const {invalidated,...entry}=row
+    if(('invalidated' in row&&(!(invalidated instanceof AbortSignal)||invalidated.aborted))||
+      (pins.has(id)&&pins.get(id)!==invalidated))return null
+    pins.set(id,invalidated)
+    return entry
+  }}
+  const current=await adoptedEdition(catalog,pin)
   if(!current)return null
+  const signals=[...pins.values()].filter((s):s is AbortSignal=>s!==undefined)
+  const invalidated=signals.length?AbortSignal.any(signals):null
   const o=current.entry.original
+  const active=()=>store.read===lookup&&!invalidated?.aborted&&currentCatalog(o)
+  if(!active())return null
   const {detail}=current.studio
   const master:CupRevision={product:o.product,detail,diagram:o.drawing,minimumUnits:o.minimumUnits,
     carton:{...o.carton,materialRevision:detail.material.revision}}
-  return {master,current:()=>currentCatalog(o),validFrom:productTimestamp(o.validFrom),expiresAt:o.expiresAt,async recheck(){
-    return await unchangedCup(current.entry,store)&&currentCatalog(o)
+  return {master,current:active,invalidated,validFrom:productTimestamp(o.validFrom),expiresAt:o.expiresAt,async recheck(){
+    return active()&&await unchangedCup(current.entry,catalog)&&active()
   }}
 }
 

@@ -67,6 +67,29 @@ test('登録写真は同じ採用原稿・紙材・図面に限定し、前の�
   assert.equal(await open(),null)
 })
 
+test('図面・紙材の採用期限と早期撤回は、閲覧許可と利用記録が有効でも社内審査に反映する',async t=>{
+  const end=Date.parse('2100-01-01T00:00:00Z')
+  t.mock.timers.enable({apis:['Date'],now:end-60_000})
+  const {source,read,grant,use}=await sample()
+  const owner=new AbortController()
+  const live=(signal:()=>AbortSignal)=>({...source,catalog:{async read(id:string){
+    const entry=await source.catalog.read(id)
+    return entry&&{...entry,invalidated:signal()}
+  }}})
+  const catalog=live(()=>owner.signal)
+  const checked=await read(catalog)
+  assert.ok(checked)
+  assert.ok(checked.materials.every(file=>Date.parse(file.validUntil)===end))
+  assert.equal(checked.invalidated.aborted,false)
+  assert.equal(await read(live(()=>new AbortController().signal)),null)
+  owner.abort()
+  assert.equal(checked.invalidated.aborted,true)
+  assert.equal(grant.invalidated.aborted||use.invalidated.aborted,false)
+  assert.equal(await read(catalog),null)
+  t.mock.timers.setTime(end)
+  assert.equal(await read(),null)
+})
+
 test('紙カップの図面・紙材に紐づく採用原稿と3点の社内権限を照合。掲載許可や原本を渡さず各期限を短い側に制限',async()=>{
   const {read,use,grant,revoke}=await sample()
   const current=await read()

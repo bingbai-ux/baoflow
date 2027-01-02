@@ -451,7 +451,11 @@ test('登録済み紙カップの図面と許可は別版に追加し、採用�
     validUntil:next.expiresAt,subject:structuredClone(subject),materials:[structuredClone(file)],
     adoption:structuredClone(pin),drawing:structuredClone(next.drawing),materialRevision:material.revision,
     materialReference:material.basis.reference,invalidated:new AbortController().signal}
-  const source={catalog:store,current:async()=>[use]}
+  const registration=new AbortController()
+  const source={catalog:{async read(originalId:string){
+    const entry=await store.read(originalId)
+    return entry&&originalId===base.id?{...entry,invalidated:registration.signal}:entry
+  }},current:async()=>[use]}
   const reviewUse=bindCupReviewUse(paperCup,source)
   const checkUse=()=>reviewUse(viewer,dealId,campaignId,grant)
   const permitted=await checkUse()
@@ -464,6 +468,10 @@ test('登録済み紙カップの図面と許可は別版に追加し、採用�
   records.set(base.id,{original:{...base,pdf:null},decision:null})
   assert.equal((await checkReply()).state,'held')
   assert.equal(await proof.recheck(),false)
+  assert.equal(await checkUse(),null)
+  records.set(base.id,{original:base,decision:null})
+  registration.abort()
+  assert.equal(permitted.invalidated.aborted,true)
   assert.equal(await checkUse(),null)
   records.set(base.id,{original:{...base,current:false},decision:null})
   assert.equal(await readPrintAdoption(store,line,pin),null)
