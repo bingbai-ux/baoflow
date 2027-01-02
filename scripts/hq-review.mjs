@@ -229,7 +229,7 @@ try{
       // The normal pages resolve the staff appointment and invoice provider
       // themselves. Only an isolated selection can supply a test publication.
       assert.equal(git(['rev-parse',tree+':src/lib/growth/case-operations.ts']),'ba66da694ed3bb7af70a5b4bda039ee4deea3502')
-      assert.equal(git(['rev-parse',tree+':src/lib/finance/settlement-check.tsx']),'ae476c77f28c48bad2fd6159dedc6487d85ce78c')
+      assert.equal(git(['rev-parse',tree+':src/lib/finance/settlement-check.tsx']),'431b01d2c2ee8fd009c07f309ea27211fc3d7699')
       assert.equal(git(['rev-parse',tree+':src/lib/product/print-upload.ts']),'a2b21af6f0b8516a4bef1f2ca8ae5925694b3e6c')
       checks.push(['creative-entry','src/app/(main)/deals/[id]/page.tsx',
         '239211d86c88036ef43351a4efc5034706a2d895','85bc887a2bca8be7e3fa64f0fade72e81d65bb48'])
@@ -242,7 +242,7 @@ try{
     if(factory)checks.push(['spec-source','src/lib/product/purchase-spec.tsx',
       '33d589b4664cf32c5d68a1a11bbd73f3422e6009','34ad1484e86a81356ce4521024110e2d6f6d6354'])
     if(supplier)checks.push(['supplier-screen','src/lib/finance/settlement-check.tsx',
-      'ae476c77f28c48bad2fd6159dedc6487d85ce78c','3a82263f9017dbf1c16f030ba370a90be9830559'])
+      '431b01d2c2ee8fd009c07f309ea27211fc3d7699','1cfb12385b872d8e247d2c885dd06f969d5ab37c'])
     if(recheck){
       // Only this disposable server has the synthetic appointments.
       checks.push(['creative-issuer','src/lib/growth/case-publications.ts',
@@ -258,7 +258,7 @@ try{
       }
     }
     if(collections)checks.push(['payment-source','src/lib/finance/settlement-check.tsx',
-      'ae476c77f28c48bad2fd6159dedc6487d85ce78c','1c9a063d29e7481f8c6f39b047a15f76156bc471'])
+      '431b01d2c2ee8fd009c07f309ea27211fc3d7699','81f38c842b787264549c5e8df3edc36b3dffe4ce'])
     if(trial)checks.push(['usage-trial','src/lib/commerce/stock-action.ts',
       '22fc7376f1dfa4ca92fb6b01528274e0bc1a626c','78c9184736a08f84be8f04614f67ee1461c71918'])
     if(usage){

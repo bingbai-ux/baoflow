@@ -24,8 +24,8 @@ const integrated=business||supply
 const screens=[
   ['src/lib/finance/purchase-stock.tsx',supplyScreen?'5a30e67d810ca9525ced3d585133a9dc54ebccd4':'d2c7ee71ba69ac2835de22f1db4d2508c456dcb6'],
   ['src/lib/growth/case-operations.ts',operationsScreen?'b755ab9b54da4399713131969ceb42eda2c258a1':'ba66da694ed3bb7af70a5b4bda039ee4deea3502'],
-  ['src/lib/finance/settlement-check.tsx',collectionsScreen?'1c9a063d29e7481f8c6f39b047a15f76156bc471':
-    supplierScreen?'3a82263f9017dbf1c16f030ba370a90be9830559':'ae476c77f28c48bad2fd6159dedc6487d85ce78c'],
+  ['src/lib/finance/settlement-check.tsx',collectionsScreen?'81f38c842b787264549c5e8df3edc36b3dffe4ce':
+    supplierScreen?'1cfb12385b872d8e247d2c885dd06f969d5ab37c':'431b01d2c2ee8fd009c07f309ea27211fc3d7699'],
   ['src/components/portal/client-portal.tsx','c4ecdc222bfff38d4997c6fbb79d293a2a29f12f'],
   ['src/lib/growth/case-publications.ts','e3ec61ce240510c4b99d282a51b6e00a1ee2dd85'],
   ['src/app/(main)/deals/[id]/page.tsx','85bc887a2bca8be7e3fa64f0fade72e81d65bb48'],
