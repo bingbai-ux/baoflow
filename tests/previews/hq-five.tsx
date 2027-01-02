@@ -82,8 +82,8 @@ function Detail({state,cup}:{state:Exercise;cup:Cup}){
       <div className="five-title">
         <span className="five-caption">{quoteRef}</span>
         <h2>紙カップ 350 mL</h2>
-        <p>{shipment?'第2便　20個入り × 1箱':warehouse?'倉庫分　20個入り × 2箱':state.index>0&&state.index<=point('customerSpec')?'温かい飲み物用':order}</p>
-        <small>{id==='case'?'納品希望日　1月31日':state.index<=point('customerSpec')?'紙製・容量 350 mL':showPo?'発注 PO-35　／　仕様 S-03':shipment?'集荷予定 1月18日　中国側':warehouse?'倉庫 W-01　／　W-02':'仕様 S-03　／　図面 D1'}</small>
+        <p>{shipment?'第2便　20個入り × 1箱':warehouse?'倉庫分　20個入り × 2箱':showPacking?'温かい飲み物用':order}</p>
+        <small>{id==='case'?'納品希望日　1月31日':showPacking?'納品希望日　1月31日':showPo?'発注 PO-35　／　仕様 S-03':shipment?'集荷予定 1月18日　中国側':warehouse?'倉庫 W-01　／　W-02':'仕様 S-03　／　図面 D1'}</small>
       </div>
       {ownFullOrder&&!shipment&&<div className="five-qty"><small>合計数量</small><strong>100<span> 個</span></strong></div>}
     </div>
@@ -153,7 +153,7 @@ function Confirm({state,submit,cancel}:{state:Exercise;submit:(id:string,checked
   const {step,next,showPo}=display(state)
   const [checked,check]=useState(false)
   const count=['export','depart','pickup'].includes(step.id)?'第2便 D-02　20個・1箱':step.id==='inbound'?'入庫 40個・2箱':
-    step.id==='direct'?'直送 60個・3便':state.index>=point('request')?'4個 ＋ 6個　合計10個':
+    step.id==='direct'?'直送 60個・3便':state.index>=point('request')?'店舗向け　10個':
     state.index<point('rfq')?'100個・入数は確認前':'20個入り × 5箱　合計100個'
   return <WorkDialog title={step.action} close={cancel}><div className="five-confirm">
     <span className="five-caption">操作見本　／　{roleName(step.owner)}</span>

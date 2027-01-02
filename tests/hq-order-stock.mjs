@@ -216,9 +216,10 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
     const p_lines=r.shipment_request_items.map(l=>[l.id,l.item_id,l.quantity])
     await read(staff.rpc('phase1_confirm_shipment',{p_id:r.id,p_lines}),'confirm shipment')
   }
-  const header=await requestUnits(null,4,6)
+  const header=warehouse?await warehouse.requestUnits(actors.get(client),item):await requestUnits(null,4,6)
   check(header.status==='requested' && same(await paired(),expected(0)),'request is not a hold')
-  await reserve(header)
+  if(warehouse)await warehouse.reserve(header)
+  else await reserve(header)
   if(inspect)await inspect('reserved',40,'250円')
   if(warehouse)await handoff(10,0)
   check(same(opened,await snapshot()) && same(await paired(),expected(10)),'reserve exactly once')

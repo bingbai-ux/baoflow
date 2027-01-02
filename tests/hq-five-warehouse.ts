@@ -108,15 +108,97 @@ export async function fiveWarehouse({admin, staff, company, dealId, orderId, pag
     item = after.inbound_shipment_items[0].item_id
     receipts.add(shipmentId)
   }
+  // The customer form has one quantity per item. The separate API journey
+  // keeps its two lines (4 + 6) and the same single ten-unit movement.
+  const requestRecord = () => read(staff.from('shipment_requests')
+    .select('id,request_no,requested_by,status,confirmed_by,shipped_by,shipped_at,destination_name,destination_address,desired_date,note,shipment_request_items(id,item_id,quantity)')
+    .eq('client_id', company).single(), 'one customer request')
+  type Header = Awaited<ReturnType<typeof requestRecord>>
+  let submitted = false, confirming = false
+  let original: Header | undefined, confirmed: string | undefined
+  async function requestUnits(buyerId: string, itemId: string) {
+    if (submitted || !buyerId || buyerId === sales?.id || !item || item !== itemId || receipts.size !== 2)
+      throw Error('Expected one buyer request after two verified receipts')
+    submitted = true
+    const inventory = await read(staff.from('inventory_items').select('item_name,unit,quantity_on_hand')
+      .eq('id', itemId).eq('client_id', company).eq('deal_id', dealId).single(), 'cup stock')
+    expect(inventory).toEqual({item_name:'合成カップ', unit:'個', quantity_on_hand:40})
+    expect(await read(staff.from('shipment_requests').select('id').eq('client_id', company).limit(1),
+      'empty customer queue')).toEqual([])
+    await access.role('client')
+    await expect(page).toHaveURL(app + '/portal')
+    await expect(page.getByRole('heading', {name:customer.company_name + ' さま', exact:true})).toBeVisible()
+    const finish = measureTask(page, 'client-request-stock')
+    const stock = page.getByRole('navigation', {name:'お客様の表示'}).getByRole('button', {name:/^在庫 \(1\)$/})
+    if (await stock.getAttribute('aria-pressed') !== 'true') await stock.click()
+    const list = page.getByRole('list', {name:'お預かり中の在庫'})
+    await expect(list).toContainText(/40\s*個/)
+    await list.getByRole('button', {name:'合成カップ の出荷を依頼', exact:true}).click()
+    const units = page.getByRole('spinbutton', {name:'合成カップ の出荷数', exact:true})
+    await expect(units).toHaveAttribute('id', 'order-' + itemId)
+    await expect(units).toHaveAttribute('max', '40')
+    await units.fill('10')
+    const submit = page.getByRole('button', {name:'1品目をこの内容で出荷を依頼', exact:true})
+    await expect(submit).toBeDisabled()
+    await page.getByLabel('お届け先(店舗名・宛名)').fill('合成店舗')
+    await expect(page.locator('#shipment-requirement')).toHaveText('営業の承認で在庫を確保し、倉庫が出荷します。')
+    await submit.click()
+    const number = page.getByText(/^SR-[0-9a-f]{32}$/)
+    await expect(number).toBeVisible()
+    const saved = await requestRecord()
+    expect(saved).toMatchObject({request_no:await number.innerText(), requested_by:buyerId, status:'requested',
+      confirmed_by:null, shipped_by:null, shipped_at:null, destination_name:'合成店舗', destination_address:null,
+      desired_date:null, note:null, shipment_request_items:[{id:expect.any(String), item_id:itemId, quantity:10}]})
+    const history = number.locator('../..')
+    await expect(history).toContainText('依頼受付')
+    await expect(history).toContainText('合成店舗')
+    await expect(history).toContainText(/合成カップ\s*×10\s*個/)
+    await finish()
+    original = structuredClone(saved)
+    return saved
+  }
+
+  async function reserve(header: Header) {
+    if (confirming || !original || !isDeepStrictEqual(header, original))
+      throw Error('Expected the buyer’s unchanged request')
+    confirming = true
+    await access.role('staff')
+    await expect(page).toHaveURL(app + '/')
+    const finish = measureTask(page, 'staff-reserve-stock')
+    const menu = page.getByRole('navigation', {name:'スマホメニュー'})
+    if (await menu.isVisible()) await menu.getByRole('button', {name:'その他'}).click()
+    else if (await page.getByRole('button', {name:'ナビを開く'}).isVisible())
+      await page.getByRole('button', {name:'ナビを開く'}).click()
+    await page.locator('.work-shortcuts').getByRole('link', {name:'出荷依頼', exact:true}).click()
+    await expect(page).toHaveURL(app + '/inventory?tab=requests')
+    const card = page.getByText(original.request_no, {exact:true}).locator('../..')
+    await expect(card).toContainText(customer.company_name)
+    await expect(card).toContainText('合成店舗')
+    await expect(card).toContainText('依頼受付')
+    const line = card.getByRole('list', {name:'出荷明細'}).getByRole('listitem')
+    await expect(line).toContainText('合成カップ')
+    await expect(line).toContainText(/出荷数\s*10\s*個/)
+    await expect(line).toContainText(/現在庫\s*40\s*個/)
+    expect(await requestRecord()).toEqual(original)
+    await card.getByRole('button', {name:'内容OK → 確認済みにする', exact:true}).click()
+    await expect(card.getByRole('button', {name:'出荷した → 在庫から引き落とす'})).toBeVisible()
+    await expect(card.getByRole('link', {name:'出荷指示書 →'})).toHaveAttribute('href', '/print/request/' + original.id)
+    expect(await requestRecord()).toEqual({...original, status:'confirmed', confirmed_by:sales?.id})
+    await finish()
+    confirmed = original.id
+  }
+
   async function ship(requestId: string) {
-    if (!item || receipts.size !== 2) throw Error('Two verified receipts required')
+    if (!item || receipts.size !== 2 || !original || !confirmed || confirmed !== requestId)
+      throw Error('Two verified receipts and the confirmed buyer request required')
     const request = () => shared(db => read(db.from('shipment_requests')
       .select('id,request_no,status,shipped_by,shipment_request_items(id,item_id,quantity)')
       .eq('id', requestId).eq('client_id', company).order('id', {referencedTable:'shipment_request_items'})
       .single(), 'assigned dispatch'))
     const before = await request()
-    expect(before).toMatchObject({status:'confirmed', shipped_by:null})
+    expect(before).toMatchObject({status:'confirmed', shipped_by:null, request_no:original.request_no})
     const lines = before.shipment_request_items
+    expect(lines).toEqual(original.shipment_request_items)
     expect(lines.length && lines.every(line => line.item_id === item && line.quantity > 0)).toBe(true)
     expect(lines.reduce((n, line) => n + line.quantity, 0)).toBe(10)
     await open('requests')
@@ -129,5 +211,5 @@ export async function fiveWarehouse({admin, staff, company, dealId, orderId, pag
     expect(await request()).toEqual({...before, status:'shipped', shipped_by:worker.id})
     await finish()
   }
-  return {receive, ship}
+  return {receive, requestUnits, reserve, ship}
 }

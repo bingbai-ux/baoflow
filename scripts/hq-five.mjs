@@ -101,10 +101,11 @@ function instrument(input){
   source=replace(source,"  const invoice=await packet('invoice')","  const invoice=await packet('invoice')\n  expect(invoice.id).toBe(createdInvoice)")
   source=replace(source,"  const report=await ok(finance(client,'report_payment',{...inv,amount_jpy:1394,paid_on:date(),reference:'TEST-'+uuid()}))",`  const pay=paymentFlow(page,role,dealId,invoice.id,
     ()=>ok(client.rpc('client_finance_context',{p_packet_id:invoice.id})),
-    id=>ok(staff.from('client_payment_receipts').select('id,packet_id,report_id,amount_jpy,received_on').eq('report_id',id).single()))
+    id=>ok(staff.from('client_payment_receipts').select('id,packet_id,report_id,amount_jpy,received_on,confirmed_by').eq('report_id',id).single()),staff)
   const report=await pay.report(1394)`)
   source=replace(source,"  await ok(finance(staff,'confirm_receipt',{...inv,report_id:report.report_id,amount_jpy:1394,received_on:date(),bank_reference:'TEST-'+uuid(),bank_confirmed:true}))",
     "  await pay.confirm(report.report_id)")
+  source=replace(source,"  await ok(finance(staff,'advance_paid',inv))","  await pay.advance()")
   return "import {factoryRfq} from '../hq-five-rfq'\nimport {registerFiveCup,editFiveCup} from '../hq-five-item'\nimport {approveQuote} from '../hq-five-quote'\nimport {paymentFlow} from '../hq-five-payment'\nimport {approveFactoryProof,startFactoryProduction} from '../hq-five-proof'\nimport {fiveLogin,limitDesk} from '../hq-five-login'\nimport {observeDesk,measureTask} from '../hq-five-counts'\n"+source
 }
 
