@@ -83,6 +83,7 @@ export async function openLotDesk(page:Page,deal:string,orderId:string,lot:Input
     // The caller checks release rejection and prepares the synthetic carriers
     // between these forms. The food record must still be absent afterwards.
     async function food(){
+      let step='案件と未登録の原本'
       try{
         await limitDesk(page.context())
         await sameOrder()
@@ -91,21 +92,30 @@ export async function openLotDesk(page:Page,deal:string,orderId:string,lot:Input
         expect(before).toMatchObject(registered)
         const check={examiner:'Synthetic examiner',manufacturer:'Synthetic manufacturer',
           material_scope:'Cup and coating',certificate:'Synthetic food cert 1'}
+        // The #9 reader can return a composite with null attributes. The
+        // form derives its caption from the object, not the record ID.
+        const action=before.food===null?'確認結果を記録':'新しい確認結果を記録'
+        step='食品判定と原本の入力'
         const done=measureTask(page,'staff-food-check')
         await choice('確認結果').selectOption('clear')
         await field('確認者と所属').fill(check.examiner)
         await field('製造所').fill(check.manufacturer)
         await field('対象素材・色・使用条件').fill(check.material_scope)
         await field('証明書の管理番号・版').fill(check.certificate)
+        step='検査と届出の要否'
         await choice('食品検査').selectOption('yes')
         await choice('正式な食品届出').selectOption('yes')
         await field('検査結果または不要の根拠と届出判断の記録').fill(evidence)
         await field('担当者の判断と証拠を照合しました。変更後、未出荷の便は再承認が必要です。').check()
-        await button('確認結果を記録').click()
+        step='初回登録ボタン'
+        await button(action).click()
+        step='食品確認の保存'
         await expect(button('食品確認済み')).toBeVisible({timeout:20000})
+        step='出荷可能数'
         await sameOrder()
         await expect(button('出荷承認')).toHaveAttribute('aria-pressed','true')
         await expect(panel).toContainText('検品 第1版・食品確認 第1版。倉庫分を除いた出荷可能数 100個。')
+        step='保存内容と発注・仕様版'
         const saved=await current()
         expect(saved).toMatchObject({...registered,food:{...check,evidence,order_id:orderId,
           spec_revision:first.spec_revision,approved_by:expect.stringMatching(uuid),revision:1,
@@ -113,8 +123,9 @@ export async function openLotDesk(page:Page,deal:string,orderId:string,lot:Input
         const id=saved.food?.id
         if(!id||!uuid.test(id)||ids.includes(id)||id===lotId)throw Error()
         await done()
+        console.log('PASS HQ food first record /',action, 'revision 1')
         return id
-      }catch{throw Error('合成食品確認の初版と検査・届出の要否を照合できません')}
+      }catch{throw Error('合成食品確認の初版と検査・届出の要否を照合できません。'+step)}
     }
     return {lotId,food}
   }catch{throw Error('合成製造ロットを確認できません。'+stage)}

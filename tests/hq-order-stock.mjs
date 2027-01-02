@@ -8,7 +8,7 @@ import {accountingReview,mockAccounting} from '../src/lib/finance/accounting.ts'
 import {storageInvoiceAmounts} from '../src/lib/utils/storage-invoice.ts'
 import {paperCup} from './fixtures/standard-cup.ts'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
-import {readOrderStock,readOrderStockByPurchase,readOrderSupplyByPurchase,readCurrentOrderSupply,readPurchaseDeliveryReview} from '../src/lib/finance/delivery-balance.ts'
+import {readOrderStock,readOrderStockByPurchase,readOrderSupplyByPurchase,readCurrentOrderSupply,readPurchaseDeliveryReview,readPurchaseInboundAllocation} from '../src/lib/finance/delivery-balance.ts'
 import {readCompanyStorageBill,readCurrentStorageEstimateByPurchase,readStorageAccounting,
   readStorageBillByPurchase} from '../src/lib/finance/storage-bill.ts'
 import {stockVersion} from '../src/lib/warehouse/stock-ledger.ts'
@@ -75,6 +75,11 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
       ...(item_id?{shipped_on:today}:{}),
       lines:[{item_name:'合成カップ',quantity_unit:'個',item_id,expected_quantity:q,expected_cartons:q===20?1:2}]},
     p_shipment_no:'TEST-'+uuid()})
+  async function assignment(booked){
+    const result=await readPurchaseInboundAllocation(staff,dealId,orderId)
+    check(same(result,{state:'read',orderId,unit:'個',ordered:100,directPlanned:60,
+      inboundBooked:booked,unallocated:40-booked}),'signed order remainder before a receipt at '+booked)
+  }
   // Direct plans already consume 60 approved units. A second allocation
   // to stock must fit the remaining 40, including concurrent receipts.
   const rejected=await inbound(41)
@@ -106,10 +111,18 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
       review.next.role==='sales' && review.next.record===(inTransit.length?'入庫予定':'顧客の利用同意'),
       'an inbound plan is not confirmed stock, consumption or a reorder')
   }
+  if(warehouse){
+    await assignment(0)
+    for(const db of [client,colleague,foreign])held(await readPurchaseInboundAllocation(db,dealId,orderId))
+    held(await readPurchaseInboundAllocation(staff,dealId,uuid()))
+  }
   // #9 may book the second consignment against an item created by the
   // first receipt. Neither a missing plan nor a booked plan is an arrival.
   async function receive(itemId){
+    // No quantity or existing item selector on #9's versioned shipping desk.
+    // This setup remains a synthetic booking, never a staff UI confirmation.
     const {shipmentId}=await read(inbound(20,itemId),'book consignment')
+    if(warehouse)await assignment(itemId?40:20)
     const receipt=()=>read(staff.from('inbound_shipment_items')
       .select('id,item_id,expected_quantity,quantity_unit,received_quantity,received_cartons').eq('shipment_id',shipmentId).single(),'receive line')
     const line=await receipt()
@@ -162,6 +175,10 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
   held(await supply())
   check(await receive(item)===item,'both receipts use the dedicated item')
   await consignment([])
+  if(warehouse){
+    await assignment(40)
+    console.log('PASS HQ allocation / sales owner PO 100, direct 60, booked 0 to 20 to 40. Remainder 40 to 20 to 0. Bookings synthetic.')
+  }
   await reference(2)
   if(inspect)await inspect('received',40,'250円')
   async function handoff(reserved,outbound,requestNo){
