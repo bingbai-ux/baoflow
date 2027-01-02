@@ -713,10 +713,20 @@ test('O07/O08 | 同じ管理者の照合欄で2発注の訂正・欠測・失効
   t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T12:00:00+09:00')})
   const a=supplierSources('a'),b=supplierSources('b')
   const owners=new Map<string,SupplierRecords>([['po-a',a],['po-b',b]])
-  let reads=0
+  let reads=0,resolutions=0
   const supplierRecords=(orderId:string)=>{reads++;return owners.get(orderId)??null}
-  const render=async(x=a.x,visit?:Parameters<typeof local>[1])=>renderToStaticMarkup(await SettlementCheck({
-    db:local(x,visit).db,dealId:'deal',supplierRecords}))
+  const render=async(x=a.x,visit?:Parameters<typeof local>[1])=>{
+    const {db}=local(x,visit)
+    return renderToStaticMarkup(await SettlementCheck({db,dealId:'deal',async resolveSupplier(key,day,session){
+      resolutions++
+      assert.ok(Object.isFrozen(key))
+      assert.deepEqual(key,{...ref,actorId:'staff',companyId:'issuer',agreementRevision:'rev',
+        approvalId:'quote',invoiceId:'doc'})
+      assert.equal(day,today)
+      assert.equal(session,db)
+      return supplierRecords
+    }}))
+  }
   const plain=renderToStaticMarkup(await SettlementCheck({db:local(a.x).db,dealId:'deal'}))
   assert.doesNotMatch(plain,/工場への支払い/)
   for(const role of ['sales','client']){
@@ -727,14 +737,28 @@ test('O07/O08 | 同じ管理者の照合欄で2発注の訂正・欠測・失効
   const other=structuredClone(a.x)
   other.deals[0].sales_user_id='someone-else'
   assert.doesNotMatch(await render(other),/工場への支払い|入金記録/)
-  assert.equal(reads,0)
+  assert.deepEqual([resolutions,reads],[0,0])
   const page=await render()
-  assert.equal(reads,2)
+  assert.deepEqual([resolutions,reads],[1,2])
   assert.match(page,/工場への支払い・仕訳　2件照合済み（訂正反映 2件）/)
   assert.match(page,/顧客の差引入金記録 1,394円/)
   assert.equal(page.match(/経理担当/g)?.length,1)
   assert.doesNotMatch(page,/1,550|1550|USD|po-a|journal-|statement|transfer|destination|original|approval|adjustment/)
   assert.equal(await render(),page)
+  assert.deepEqual([resolutions,reads],[2,4])
+  const direct={db:local(a.x).db,dealId:'deal',supplierRecords}
+  assert.equal(renderToStaticMarkup(await SettlementCheck(direct)),page)
+  const before=reads
+  for(const source of [
+    {resolveSupplier:()=>null},
+    {resolveSupplier:async()=>{throw Error('withdrawn')}},
+    {supplierRecords,resolveSupplier:()=>{resolutions++;return supplierRecords}},
+  ]){
+    const missing=renderToStaticMarkup(await SettlementCheck({db:local(a.x).db,dealId:'deal',...source}))
+    assert.match(missing,/工場への支払い・仕訳　未確認/)
+    assert.match(missing,/顧客の差引入金記録 1,394円/)
+  }
+  assert.deepEqual([resolutions,reads],[2,before])
   owners.set('po-b',{...b,closing:null})
   const partial=await render()
   assert.match(partial,/工場への支払い・仕訳　1件照合済み（訂正反映 1件）　未確認 1件/)

@@ -3,7 +3,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { stockId } from '../warehouse/stock-ledger'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
-import { readCaseStockItem, readCurrentCaseSupply, readCurrentOrderSupply, readItemInflows } from './delivery-balance'
+import { readCaseStockItem, readCurrentCaseSupply, readCurrentOrderSupply, readItemInflows, type AssignedStock } from './delivery-balance'
 import { matchesPurchaseMaster, type PurchaseReplenishmentReader } from './replenishment'
 import type { UsageStatement } from './usage'
 import { matchesStockMaster, sameHolding } from './warehouse'
@@ -372,12 +372,27 @@ export function readPurchaseSupply(db:SupabaseClient,dealId:string,orderId:strin
   return readCurrentOrderSupply(db,dealId,orderId,purchaseReader(db,dealId,orderId,from,records))
 }
 
+type Sources=ReturnType<typeof issuedCaseSupply>
+export type StockResolver=(actorId:string,dealId:string,orderId:string,key:AssignedStock)=>
+  Sources|null|Promise<Sources|null>
+
 // The server resolves owners only for approved POs on the assigned deal.
 // Never accept an item list or a production/usage snapshot from the browser.
-export function readCaseSupply(db:SupabaseClient,dealId:string,from:string,
-  forOrder:(orderId:string)=>PurchaseSupplyRecords|null){
-  return readCurrentCaseSupply(db,dealId,from,orderId=>{
+export function readCaseSupply(db:SupabaseClient,dealId:string,
+  ...selection:[from:string,forOrder:Sources['forOrder']]|[selected:{orderId:string;resolve:StockResolver}]){
+  const reader=(from:string,forOrder:Sources['forOrder'])=>(orderId:string)=>{
     const records=forOrder(orderId)
     return records && purchaseReader(db,dealId,orderId,from,records)
-  })
+  }
+  if(selection.length===2){
+    const [from,forOrder]=selection
+    return readCurrentCaseSupply(db,dealId,from,reader(from,forOrder))
+  }
+  const {orderId,resolve}=selection[0]
+  return readCurrentCaseSupply(db,dealId,{orderId,async resolve(key){
+    const sources=await resolve(key.salesId,key.dealId,key.orderId,key)
+    if(!sources||'records' in sources||typeof sources.forOrder!=='function')return null
+    const {from,forOrder}=sources
+    return {from,forOrder:reader(from,forOrder)}
+  }})
 }

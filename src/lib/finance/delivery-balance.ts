@@ -449,17 +449,23 @@ function orderStock(db:SupabaseClient,reference:OrderRef,today:string,choice:Sto
 }
 
 // Both the stock selector and the forecast start at the same signed order.
-async function assignedCase<T>(db:SupabaseClient,dealId:string,from:string,
-  read:(ref:OrderRef,rows:StockLine[],period:NonNullable<Period>,recheck:()=>Promise<void>)=>Promise<T>){
+// A configured record owner can choose its reporting period only after the
+// agreement and selected purchase have been identified.
+async function assignedCase<T>(db:SupabaseClient,dealId:string,
+  read:(ref:OrderRef,rows:StockLine[],periodFor:(from:string)=>NonNullable<Period>,recheck:()=>Promise<void>,
+    companyId:string)=>Promise<T>){
   try{
     const observedAt=new Date().toISOString(),asOf=todayInJapan()
-    check(typeof window==='undefined' && isoDay(from) && from<asOf,reason)
+    check(typeof window==='undefined',reason)
+    const periodFor=(from:string)=>{
+      check(isoDay(from) && from<asOf && todayInJapan()===asOf,reason)
+      return {from,asOf,observedAt,arrivals:true}
+    }
     const assignment=await salesAgreement(db,dealId)
-    const period={from,asOf,observedAt,arrivals:true}
     return await checkDelivery(db,assignment.ref,asOf,async(view,{first,scope,ref,recheck})=>{
       check(scope.role==='sales' && scope.actorId===assignment.actor && scope.revision===assignment.revision,reason)
       const rows=view.lines.map((_,i)=>stockLine(view,first,scope,i))
-      return read(ref,rows,period,recheck)
+      return read(ref,rows,periodFor,recheck,scope.issuerId)
     },true)
   }catch{return {state:'held'} as const}
 }
@@ -468,7 +474,8 @@ async function assignedCase<T>(db:SupabaseClient,dealId:string,from:string,
 // before consent. Never resolve it from a SKU, position or latest receipt.
 export function readCaseStockItem<T>(db:SupabaseClient,dealId:string,from:string,clientId:string,itemId:string,
   lookup:(purchase:StockPurchase)=>Promise<T|null>){
-  return assignedCase(db,dealId,from,async(ref,rows,period,recheck)=>{
+  return assignedCase(db,dealId,async(ref,rows,periodFor,recheck)=>{
+    const period=periodFor(from)
     check(ref.clientId===clientId && stockId.test(itemId),reason)
     const pending=[]
     for(const row of rows){
@@ -488,12 +495,31 @@ export function readCaseStockItem<T>(db:SupabaseClient,dealId:string,from:string
   })
 }
 
+export type AssignedStock=Readonly<OrderRef & {
+  salesId:string;companyId:string;orderId:string;agreementRevision:string
+}>
+type ReaderForOrder=(orderId:string)=>PurchaseReplenishmentReader|null
+type SelectedStock=Readonly<{
+  orderId:string;resolve:(key:AssignedStock)=>Promise<{from:string;forOrder:ReaderForOrder}|null>
+}>
+
 // Server only. All first observations precede the common agreement recheck.
 // Publish nothing until every receipt and usage record has been reread. The
 // final projections run together without awaiting between consent checks.
-export function readCurrentCaseSupply(db:SupabaseClient,dealId:string,from:string,
-  forOrder:(orderId:string)=>PurchaseReplenishmentReader|null){
-  return assignedCase(db,dealId,from,async(ref,rows,period,recheck)=>{
+export function readCurrentCaseSupply(db:SupabaseClient,dealId:string,
+  ...selection:[from:string,forOrder:ReaderForOrder]|[selected:SelectedStock]){
+  return assignedCase(db,dealId,async(ref,rows,periodFor,recheck,companyId)=>{
+    let owners
+    if(selection.length===1){
+      const {orderId,resolve}=selection[0]
+      const selected=rows.filter(row=>row.order.id===orderId)
+      check(selected.length===1 && amount(selected[0].link.due,1),reason)
+      const {link,order}=selected[0]
+      owners=await resolve(Object.freeze({...ref,salesId:link.actor,companyId,orderId,agreementRevision:order.revision}))
+      check(owners,reason)
+    }else owners={from:selection[0],forOrder:selection[1]}
+    const {from,forOrder}=owners
+    const period=periodFor(from)
     const pending=[]
     for(const row of rows){
       const reader=forOrder(row.order.id)

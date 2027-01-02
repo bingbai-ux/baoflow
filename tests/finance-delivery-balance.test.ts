@@ -640,16 +640,34 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
       const display=async (supply:Parameters<typeof PurchaseStock>[0]['supply'],selected=orderId,
         data=twoOrders(),viewer=actor)=>renderToStaticMarkup(await PurchaseStock({db:local(data,undefined,viewer).db,
           dealId:ref.dealId,orderId:selected,open:true,supply}))
+      const resolved:string[]=[]
+      const showAssigned=async (source:ReturnType<typeof issuedCaseSupply>|null,selected=orderId,
+        data=twoOrders(),viewer=actor,change?:()=>void)=>renderToStaticMarkup(await PurchaseStock({
+          db:local(data,undefined,viewer).db,dealId:ref.dealId,orderId:selected,open:true,
+          async resolve(salesId,dealId,id,key){
+            resolved.push(id)
+            assert.deepEqual([salesId,dealId,id],[actor,ref.dealId,selected])
+            assert.deepEqual(key,{...ref,salesId,orderId:id,companyId:'issuer',agreementRevision:'rev'})
+            change?.()
+            return source
+          },
+        }))
       const hidden=/この発注に対応する在庫を確認できません/
       const page=await display(all)
       assert.match(page,/実棚 100個　推計消費 120個/)
       assert.doesNotMatch(page,/実棚 20個|00000000-|consentId|evidenceId/)
       assert.match(await display(all,uuid(4)),/実棚 20個　推計消費 120個/)
-      assert.match(await display(all,uuid(90)),hidden)
-      assert.match(await display(all,orderId,twoOrders(),uuid(92)),hidden)
+      assert.match(await showAssigned(all,uuid(90)),hidden)
+      assert.match(await showAssigned(all,orderId,twoOrders(),uuid(92)),hidden)
+      assert.deepEqual(resolved,[])
+      assert.equal(await showAssigned(all),page)
+      assert.match(await showAssigned(null),hidden)
+      const replaced=twoOrders()
+      assert.match(await showAssigned(all,orderId,replaced,actor,()=>{replaced.factory_purchase_orders[0].id=uuid(89)}),hidden)
+      assert.deepEqual(resolved,[orderId,orderId,orderId])
       assert.match(await display({...all,records:first},uuid(4)),hidden)
       assert.match(await display({from:received,records:first},uuid(4)),hidden)
-      assert.match(await display({from:received,forOrder:id=>id===uuid(4)?first:null},uuid(4)),hidden)
+      assert.match(await showAssigned({from:received,forOrder:id=>id===uuid(4)?first:null},uuid(4)),hidden)
       assert.match(await display({from:received,records:second}),/実棚 100個　実消費 5個/)
       // The same case has one declaration and an independently measured
       // item. Only each order's permission can select the respective owner.
@@ -744,16 +762,16 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
         assert.deepEqual([owner,selected],[buyer,{product,packing}])
         return declaration(owner,selected)
       })
-      assert.match(await display(mixed,uuid(4)),/実棚 20個　推計消費 120個/)
+      assert.match(await showAssigned(mixed,uuid(4)),/実棚 20個　推計消費 120個/)
       assert.deepEqual([lookups,usageOrders],[2,[orderId,orderId]])
       usageOrders.length=0
       assert.match(await display(issuedCaseSupply({...scope,salesId:uuid(98)},issue,declaration)),hidden)
       assert.match(await display(issuedCaseSupply(scope,issue)),hidden)
-      assert.match(await display(issuedCaseSupply(scope,issue,async()=>null)),hidden)
+      assert.match(await showAssigned(issuedCaseSupply(scope,issue,async()=>null)),hidden)
       assert.deepEqual(usageOrders,[])
       initial=a
       const pos=issuedCaseSupply(scope,issue)
-      assert.match(await display(pos,uuid(4)),/実棚 20個　実消費 8個/)
+      assert.match(await showAssigned(pos,uuid(4)),/実棚 20個　実消費 8個/)
       assert.deepEqual(usageOrders.sort(),[uuid(4),uuid(4),orderId,orderId].sort())
       const same=twoOrders()
       function select(sku:string,specRevision:string){
@@ -769,7 +787,7 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
         const single=await readPurchaseSupply(local(same,undefined,actor).db,ref.dealId,orderId,received,resolve(orderId))
         assert.ok(single.state==='read'&&single.replenishment?.usage.estimated===120)
         assert.deepEqual(await inspect(same,undefined,actor,resolve),held)
-        assert.match(await display(all,orderId,same),hidden)
+        assert.match(await showAssigned(all,orderId,same),hidden)
       }finally{select('CUP-2','spec2')}
       // The first order's stock has already been reread. A new owner
       // supplying the identical quantity and revision cannot take its place.
@@ -783,6 +801,7 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
         if(name==='inventory_transactions'&&n===4)stopped.abort()
       },actor,resolve),held)
       assert.equal(stopped.signal.aborted,true)
+      assert.match(await showAssigned(all),hidden)
     })
     await suite.test('O04/O11 2便の遅れ・日付未定・取消・受取不足・代替便を同一発注の残数だけに反映',async()=>{
       const s=twoOrders(),[posted,early]=s.inbound_shipments

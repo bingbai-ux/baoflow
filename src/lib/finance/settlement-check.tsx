@@ -9,10 +9,12 @@ type Suppliers=Parameters<typeof readSupplierAccounting>[3]
 type Owners=CollectionOwners|CurrentCollectionRecords
 type Invoice=Parameters<CaseCollectionSource['read']>[0]
 export type SettlementResolver=(key:Invoice,day:string,db:SupabaseClient)=>Owners|null|Promise<Owners|null>
+export type SupplierResolver=(key:Invoice,day:string,db:SupabaseClient)=>Suppliers|Promise<Suppliers>
 
 // Server configuration only. Never resolve by deal alone or share a previous
 // invoice's sources across requests. No production owner is configured yet.
 const settlementOwners:SettlementResolver|null=null
+const supplierOwners:SupplierResolver|null=null
 
 function mixed(owners:Owners|null|undefined){
   return owners?.bank&&'statements' in owners.bank&&
@@ -35,10 +37,11 @@ function supplierStatus({orders}:Awaited<ReturnType<typeof readSupplierAccountin
 // The customer invoice can precede the first factory order. Bind the
 // receiving-side evidence on the server only. An absent provider must
 // not turn a customer's payment report into a matching bank credit.
-export async function SettlementCheck({db,dealId,source=null,provider=null,owners,resolve=settlementOwners,supplierRecords=null}:{
+export async function SettlementCheck({db,dealId,source=null,provider=null,owners,resolve=settlementOwners,
+  supplierRecords,resolveSupplier=supplierOwners}:{
   db:SupabaseClient;dealId:string;source?:CaseCollectionSource|null;provider?:ProviderCollectionReader|null
   owners?:Owners|null;resolve?:SettlementResolver|null
-  supplierRecords?:Suppliers
+  supplierRecords?:Suppliers;resolveSupplier?:SupplierResolver|null
 }){
   if(typeof window!=='undefined')return null
   const {data,error}=await db.auth.getUser()
@@ -57,20 +60,29 @@ export async function SettlementCheck({db,dealId,source=null,provider=null,owner
     return collectionSource(selected).read(key,day)
   }}:owners!==undefined?collectionSource(owners):provider?bindProviderCollections(provider):source
   const supplier:{authorized:boolean;guard?:AbortSignal;status:string}={authorized:false,status:'未確認'}
+  const checkSupplier=!!(supplierRecords||resolveSupplier)
   // Read both sides inside the same invoice check. Only a summary of
   // approved order histories reaches the page, never supplier amounts.
-  const joined:CaseCollectionSource|null=supplierRecords?{async read(key,day){
-    if(key.actorId!==actorId)return null
+  const joined:CaseCollectionSource|null=checkSupplier?{async read(key,day){
+    if(key.actorId!==actorId||key.dealId!==dealId)return null
     supplier.authorized=true
     const received=await records?.read({...key},day).catch(()=>null)
-    const result=await readSupplierAccounting(db,dealId,day,supplierRecords,{
-      invoice:key,watch(signal){supplier.guard=signal},
-    })
-    supplier.status=supplierStatus(result)
+    // An ambiguous or unavailable factory source cannot erase an independently
+    // verified customer receipt. Never retry against the other source.
+    if(resolveSupplier&&supplierRecords!==undefined)return received??null
+    try{
+      const selected=resolveSupplier?await resolveSupplier(Object.freeze({...key}),day,db):supplierRecords
+      if(selected){
+        const result=await readSupplierAccounting(db,dealId,day,selected,{
+          invoice:key,watch(signal){supplier.guard=signal},
+        })
+        supplier.status=supplierStatus(result)
+      }
+    }catch{supplier.guard=undefined}
     return received??null
   }}:records
   const {invoice,payment,next}=await readTodaysCaseCollections(db,dealId,ambiguous?null:joined)
-  if(!invoice||ambiguous||(supplierRecords&&!supplier.authorized))
+  if(!invoice||ambiguous||(checkSupplier&&!supplier.authorized))
     return <p className="hub-note">経理確認には、担当と合意版・入出金記録の照合が必要です。</p>
   const yen=(amount:number)=>amount.toLocaleString('ja-JP')+'円'
   const receipt=payment?.checkoutReceipt
@@ -83,7 +95,7 @@ export async function SettlementCheck({db,dealId,source=null,provider=null,owner
       {adjustment&&<>　{payment?.adjustments?'決済元':'オンライン受付分'}の返金 {yen(adjustment.refundJpy)}　異議 {yen(adjustment.disputedJpy)}</>}</p>}
     <p>{((payment?.checkout??0)>0||(owners!==undefined||!!provider||!!resolve)&&!payment)&&(receipt?'オンライン決済の受付額 '+yen(receipt.paidJpy)+'　':'オンライン決済の受付は未確認です。')}
       {payment?.bank?'銀行明細と仕訳の照合額 '+yen(payment.bank.netJpy):'銀行明細と仕訳は未確認です。'}</p>
-    {supplierRecords&&<p>工場への支払い・仕訳　{supplier.guard&&!supplier.guard.aborted?supplier.status:'未確認'}</p>}
+    {checkSupplier&&<p>工場への支払い・仕訳　{supplier.guard&&!supplier.guard.aborted?supplier.status:'未確認'}</p>}
     {next&&<p className="hub-note">経理担当　{next}</p>}
   </details>
 }
