@@ -30,6 +30,8 @@ test('buyer decision is separate from dispatch and a lost local acknowledgement 
   assert.equal(payloads.length,1)
   assert.deepEqual(payloads[0].to,[letter.to])
   assert.match(payloads[0].text,/2,787/)
+  assert.match(payloads[0].text,/ご契約成立となります/)
+  assert.doesNotMatch(payloads[0].text,/支払条件/)
   assert.equal(payloads[0].text.includes('/deals/'),false)
   assert.equal(payloads[0].text.includes(letter.dealId),false)
   assert.equal(records.length,2)
@@ -52,7 +54,12 @@ test('uncertain or rejected notice is recorded once, and a stale claim never sen
     }} as unknown as Client
     const accepted=await deliverReplyNotice(db,'agreement',token,'team',{...provider,send:async(_,init)=>{
       calls++
-      assert.ok((JSON.parse(String(init?.body)) as Body).text.includes('/deals/'+letter.dealId+'?step=9'))
+      const mail=JSON.parse(String(init?.body)) as Body
+      assert.equal(mail.subject,'[bao] 契約成立　合成商店（紙カップ）')
+      assert.ok(mail.text.startsWith('契約の回答を受け付けました。案件で見積の承認状況と支払条件を確認してください。\n'))
+      assert.doesNotMatch(mail.text,/入稿に進めます/)
+      assert.match(mail.text,/SYNTHETIC[\s\S]*2,787/)
+      assert.ok(mail.text.includes('/deals/'+letter.dealId+'?step=9'))
       return new Response(null,{status:outcome==='unknown'?503:422})
     }})
     const attempted=['unknown','rejected'].includes(outcome)

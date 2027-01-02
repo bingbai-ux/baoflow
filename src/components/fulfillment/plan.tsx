@@ -1,6 +1,5 @@
 'use client'
 
-import { useState } from 'react'
 import {
   displayUnit, eventNames, eventNamesZh, inspectionTotals, isStaffOrder, planAction, priorityPlan,
   type Audience, type DeliveryPlan, type Order, type StaffOrder,
@@ -54,11 +53,10 @@ function Progress({ order, plan, save }: { order: StaffOrder; plan: DeliveryPlan
   </div>
 }
 
-export function PlanView({ order:o, actor, save, initialId, reload }: {
-  order: Order; actor: Audience; save: Save; initialId?: string; reload?: (planId:string)=>void
+export function PlanView({ order:o, actor, save, initialId, select, reload }: {
+  order: Order; actor: Audience; save: Save; initialId?: string; select:(id:string)=>void; reload?: (planId:string)=>void
 }) {
-  const [selected,setSelected]=useState(initialId)
-  const p=o.plans.find(item=>item.id===selected) ?? priorityPlan(actor,o.plans)
+  const p=initialId ? o.plans.find(item=>item.id===initialId) : priorityPlan(actor,o.plans)
   const cn=actor==='factory'
   if (!p) return <p className={note}>{cn ? '等待 BAO 确认发货条件。' : 'この発注に出荷承認済みの便はありません。'}</p>
   const unit=displayUnit(o.unit,cn)
@@ -67,7 +65,7 @@ export function PlanView({ order:o, actor, save, initialId, reload }: {
   const t=(ja:string,zh:string)=>cn?zh:ja
   return <div className="min-w-0 space-y-3">
     {o.plans.length>1 && <label className="grid gap-1 text-sm font-bold">{t('便を選択','选择批次')}
-      <select value={p.id} className="min-h-11 w-full min-w-0 rounded-input bg-[#EFEFEA] px-3 text-base" onChange={e=>setSelected(e.target.value)}>
+      <select value={p.id} className="min-h-11 w-full min-w-0 rounded-input bg-[#EFEFEA] px-3 text-base" onChange={e=>select(e.currentTarget.value)}>
         {o.plans.map(plan=><option key={plan.id} value={plan.id}>{plan.shipping_ref} ／ {plan.quantity.toLocaleString()}{unit} ／ {planAction(actor,plan)}</option>)}
       </select>
     </label>}

@@ -2,8 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { readFulfillment, saveFulfillment } from '@/lib/actions/fulfillment'
-import { isStaffOrder, readiness, type Queue, type ShipmentCommand, type StaffOrder, type Tab } from '@/lib/fulfillment/model'
+import { readFulfillment, readFulfillmentReceipt, saveFulfillment } from '@/lib/actions/fulfillment'
+import { isStaffOrder, priorityPlan, readiness, type Queue, type ShipmentCommand, type StaffOrder, type Tab } from '@/lib/fulfillment/model'
 import { Dispatch, FoodCheck, LotEntry } from './preparation'
 import { PlanView } from './plan'
 import { LabelUpload } from './portal'
@@ -11,10 +11,20 @@ import { alert, button, field, ghost, note, section, type Save } from './form'
 
 type Scope = { dealId?: string; orderId?: string; planId?: string }
 type ExternalScope = Scope & { audience?: Exclude<Queue['actor'],'staff'> }
-type Target = { id?: string; cursor?: string; plan?: string }
+type Target = { id?: string; cursor?: string; plan?: string; actor?: Queue['actor'] }
+type Receipt = Pick<ShipmentCommand,'id'|'orderId'|'op'> & { planId?: string }
+
+function receiptFor(command:ShipmentCommand,result:{outcome:string; planId?:string}):Receipt|undefined {
+  if (result.outcome!=='saved') return
+  const input=typeof command.input.plan_id==='string' ? command.input.plan_id : undefined
+  if (command.op==='release' ? !result.planId : result.planId!==undefined && result.planId!==input) return
+  return {id:command.id,orderId:command.orderId,op:command.op,planId:input ?? result.planId}
+}
 type Mode = 'loading' | 'editing' | 'saving' | 'unknown' | 'failed'
 
-function Steps({ order:o, save, initialId, reload }: { order: StaffOrder; save: Save; initialId?: string; reload: (planId:string)=>void }) {
+function Steps({ order:o, save, initialId, reload, select }: {
+  order: StaffOrder; save: Save; initialId?: string; reload: (planId:string)=>void; select:(plan?:string)=>void
+}) {
   const [tab,setTab] = useState<Tab>(initialId ? 'plans' : readiness(o).next)
   const tabs: Record<Tab,string> = {
     food: o.food?.approved ? '食品確認済み' : '食品確認',
@@ -24,12 +34,16 @@ function Steps({ order:o, save, initialId, reload }: { order: StaffOrder; save: 
     <p className="text-sm">発注 {o.quantity.toLocaleString()}{o.unit} ／ 検品承認 {o.approved.toLocaleString()}{o.unit} ／ 配送・倉庫への割当 {o.reserved.toLocaleString()}{o.unit}</p>
     <div role="group" aria-label="出荷までの確認と実績" className="flex flex-wrap gap-2">
       {(Object.keys(tabs) as Tab[]).map(key=><button key={key} type="button" aria-pressed={tab===key}
-        className={tab===key ? button : ghost} onClick={()=>setTab(key)}>{tabs[key]}</button>)}
+        className={tab===key ? button : ghost} onClick={()=>{
+          if (tab===key) return
+          select(key==='plans' ? initialId ?? priorityPlan('staff',o.plans)?.id : initialId)
+          setTab(key)
+        }}>{tabs[key]}</button>)}
     </div>
     {tab==='food' && <FoodCheck order={o} save={save}/>}
     {tab==='lot' && <LotEntry order={o} save={save}/>}
     {tab==='release' && <Dispatch order={o} save={save}/>}
-    {tab==='plans' && <PlanView order={o} actor="staff" save={save} initialId={initialId} reload={reload}/>}
+    {tab==='plans' && <PlanView order={o} actor="staff" save={save} initialId={initialId} select={select} reload={reload}/>}
   </>
 }
 
@@ -37,6 +51,9 @@ function QueuePanel({ dealId, orderId, planId, staff, audience }: ExternalScope 
   const router=useRouter()
   const [data,setData]=useState<Queue|null>(null)
   const [mode,setMode]=useState<Mode>('loading')
+  // The panel owns the current order and plan. A selector, a reload and a
+  // decision after a lost response must all refer to that same target.
+  const [view,setView]=useState(0)
   const [message,setMessage]=useState('')
   const [failure,setFailure]=useState('')
   const [refresh,setRefresh]=useState(0)
@@ -45,74 +62,138 @@ function QueuePanel({ dealId, orderId, planId, staff, audience }: ExternalScope 
   const writing=useRef(false)
   const revision=useRef(0)
   const feedback=useRef<HTMLDivElement>(null)
-  const load=useCallback(async (to:Target,success='')=>{
-    const seq=++revision.current
-    setTarget(to)
-    setMode('loading')
-    setMessage(success)
-    setFailure('')
-    try {
-      const response=await readFulfillment({dealId,orderId:to.id,cursor:to.cursor})
-      if (seq!==revision.current) return
-      if (!response.data) throw new Error(response.error)
-      if ((staff && response.data.actor!=='staff') || (!staff && response.data.actor==='staff')
-        || (audience && audience!==response.data.actor) || (to.id && response.data.order?.id!==to.id)) {
-        throw new Error('この画面では表示できません。担当する案件から開いてください。')
-      }
-      if (to.plan && !response.data.order?.plans.some(p=>p.id===to.plan)) {
-        throw new Error('指定された便は担当外か、閲覧期限が過ぎています。')
-      }
-      setData(response.data)
-      setRefresh(n=>n+1)
-      setMode('editing')
-    } catch (err) {
-      if (seq!==revision.current) return
-      setData(null)
-      setMode('failed')
-      setFailure(err instanceof Error && /^(この|便|発注|対象|指定)/.test(err.message) ? err.message : '便の記録を取得できません。再読込してください。')
-    }
-  },[dealId,staff,audience])
-
-  const invalidateReads=useCallback(()=>{ revision.current+=1 },[])
-  useEffect(()=>{
-    void load({id:orderId,plan:planId})
-    return invalidateReads
-  },[load,orderId,planId,invalidateReads])
-  const actor=data?.actor ?? audience
+  const actor=data?.actor ?? target.actor ?? audience
   const current=data?.order
   const cn=actor==='factory'
   const title=staff ? '製造ロット・出荷・検収' : cn ? '出货与交接' : actor==='client' ? 'お届けと検収' : '担当便の進み方'
 
+  const load=useCallback(async (to:Target,receipt?:Receipt,labelSaved=false)=>{
+    const seq=++revision.current
+    const request=pending.current
+    const chinese=(to.actor ?? audience)==='factory'
+    setTarget(to)
+    setMode('loading')
+    setMessage('')
+    setFailure('')
+    try {
+      // A history read can never issue a second shipment command. A visible
+      // milestone from a different request is not a receipt for this one.
+      if (request && staff) {
+        const result=await readFulfillmentReceipt(request)
+        if (seq!==revision.current || pending.current!==request) return
+        const match=receiptFor(request,result)
+        if (match) {
+          receipt=match
+          to={...to,id:match.orderId,plan:match.planId}
+          setTarget(to)
+        }
+      }
+      const response=await readFulfillment({dealId,orderId:to.id,cursor:to.cursor})
+      if (seq!==revision.current) return
+      if (!response.data) throw new Error(response.error)
+      const {order,actor:role}=response.data
+      if (staff!==(role==='staff') || (audience && audience!==role) || (to.actor && to.actor!==role)
+        || (to.id && order?.id!==to.id) || (staff && order && (!isStaffOrder(order) || order.deal_id!==dealId))) {
+        throw new Error('この画面では表示できません。担当する案件から開いてください。')
+      }
+      if (to.plan && order?.plans.filter(p=>p.id===to.plan).length!==1) {
+        throw new Error('指定された便は担当外か、閲覧期限が過ぎています。')
+      }
+      if (receipt && (receipt.orderId!==order?.id || receipt.planId!==to.plan ||
+        (request && (request.id!==receipt.id || request.op!==receipt.op)))) {
+        throw new Error('対象の発注と受付を確認できません。')
+      }
+      if (request && receipt) pending.current=null
+      const showPlans=order && (!staff || (isStaffOrder(order) && readiness(order).next==='plans'))
+      const plan=to.plan ?? (showPlans ? priorityPlan(role,order.plans)?.id : undefined)
+      setTarget({...to,id:order?.id,plan,actor:role})
+      setView(seq)
+      setData(response.data)
+      setRefresh(n=>n+1)
+      if (pending.current) {
+        setFailure(chinese ? '已刷新记录，仍无法确认原操作。请勿重复提交。' : '履歴を更新しました。元の受付を確認できないため、記録を保留しています。')
+        setMode('unknown')
+      } else {
+        if (receipt) setMessage(chinese?'已保存。':'記録しました。')
+        else if (labelSaved) setMessage('已登记贴标照片。')
+        setMode('editing')
+      }
+    } catch (err) {
+      if (seq!==revision.current) return
+      setData(null)
+      setMode('failed')
+      const reason=err instanceof Error && /^(この|便|発注|対象|指定)/.test(err.message) ? err.message : '便の記録を取得できません。再読込してください。'
+      setFailure(receipt || labelSaved
+        ? (chinese?'已保存，画面未更新。请重新读取记录。':'記録済みです。画面は未更新です。'+reason)
+        : pending.current
+          ? (chinese?'保存结果未知。请重新读取记录，不要重复提交。':'保存結果は未確認です。'+reason)
+          : reason)
+    }
+  },[dealId,staff,audience])
+
+  useEffect(()=>{
+    void load({id:orderId,plan:planId})
+    return ()=>{ revision.current+=1 }
+  },[load,orderId,planId])
+
+  function selectPlan(plan?:string) {
+    if (mode!=='editing'||!current||writing.current||pending.current) return
+    setView(++revision.current)
+    setFailure('')
+    setMessage('')
+    setTarget({...target,id:current.id,plan})
+  }
+
   async function execute(command:ShipmentCommand) {
-    if (writing.current) return
+    if (writing.current || pending.current) return
     writing.current=true
     pending.current=command
+    const seq=++revision.current
     setFailure('')
     setMessage('')
     setMode('saving')
+    const hold=()=>{
+      setMode('unknown')
+      setFailure(cn?'保存结果未知。请读取记录，暂时不能重复提交。':'保存結果は未確認です。履歴を読み直してください。再保存は停止中です。')
+    }
     try {
       const result=await saveFulfillment(command)
-      if (result.outcome==='saved') {
+      if (seq!==revision.current || pending.current!==command) return
+      const receipt=receiptFor(command,result)
+      if (receipt) {
         pending.current=null
-        const plan=result.planId ?? (typeof command.input.plan_id==='string' ? command.input.plan_id : undefined)
-        await load({id:command.orderId,cursor:target.cursor,plan},cn?'已保存。':'記録しました。')
+        await load({...target,id:receipt.orderId,plan:receipt.planId},receipt)
         if (command.op==='advance_shipped' || command.op==='advance_delivered' || (actor==='factory' && command.op==='report')) router.refresh()
-      } else {
-        if (result.outcome==='rejected') pending.current=null
-        setMode(result.outcome==='unknown'?'unknown':'editing')
-        setFailure(cn ? (result.outcome==='unknown' ? '保存结果不明，请用相同内容重试。' : '无法保存，请核对发货许可、实际时间和凭证。') : result.message)
-      }
+      } else if (result.outcome==='rejected') {
+        pending.current=null
+        setView(seq)
+        setMode('editing')
+        setFailure(cn ? '无法保存，请核对发货许可、实际时间和凭证。' : result.message)
+      } else hold()
     } catch {
-      setMode('unknown')
-      setFailure(cn?'保存结果不明，请用相同内容重试。':'保存結果が不明です。同じ内容で再確認してください。')
+      if (seq===revision.current && pending.current===command) hold()
     } finally {
       writing.current=false
       feedback.current?.focus()
     }
   }
 
+  // A delivery mail or label upload can finish after a different plan
+  // has been selected. Only the originating view may reload itself.
+  function refreshView(plan?:string,labelSaved=false) {
+    if (!current || view!==revision.current || plan!==target.plan ||
+        mode!=='editing' || writing.current || pending.current) return
+    void load({...target,id:current.id},undefined,labelSaved)
+    if (labelSaved) router.refresh()
+  }
+
   const save:Save=(op,input)=>{
-    if (!current || pending.current || writing.current || mode!=='editing') return
+    if (!current || view!==revision.current || pending.current || writing.current || mode!=='editing') return
+    if (input.plan_id!==undefined && (!target.plan || target.plan!==input.plan_id)) {
+      setMessage('')
+      setFailure(cn?'请核对批次。':'記録する便を確認してください。')
+      return
+    }
     void execute({id:crypto.randomUUID(),orderId:current.id,op,
       input:{...input,unit:current.unit,...(isStaffOrder(current)?{spec_revision:current.spec_revision}:{})}})
   }
@@ -126,12 +207,12 @@ function QueuePanel({ dealId, orderId, planId, staff, audience }: ExternalScope 
       {mode==='saving' && <p role="status">{cn?'正在保存…':'保存中…'}</p>}
       {message && <p role="status" className={note}>{message}</p>}
       {failure && <p role="alert" className={alert}>{failure}</p>}
-      {mode==='failed' && <button type="button" className={ghost} onClick={()=>void load(target)}>再読込</button>}
+      {mode==='failed' && <button type="button" className={ghost} onClick={()=>void load(target)}>{cn?'重新读取记录':'再読込'}</button>}
       {mode==='unknown' && <div className="mt-2 flex flex-wrap gap-2">
-        <button type="button" className={button} onClick={()=>{ if(pending.current) void execute(pending.current) }}>
-          {cn?'用相同内容重试':'同じ内容で再確認'}
+        <button type="button" className={button} disabled>
+          {cn?'用相同内容重试（暂停）':'同じ内容で再確認（再保存・停止中）'}
         </button>
-        <button type="button" className={ghost} onClick={()=>{ pending.current=null;void load({...target,id:current?.id}) }}>
+        <button type="button" className={ghost} onClick={()=>void load(target)}>
           {cn?'重新读取记录':'履歴を読み直す'}
         </button>
       </div>}
@@ -149,12 +230,9 @@ function QueuePanel({ dealId, orderId, planId, staff, audience }: ExternalScope 
       </div>}
       {current && <>
         <p className="text-base font-bold">{current.number && `${current.number}・`}{current.item_name}</p>
-        {staff && isStaffOrder(current) ? <Steps order={current} initialId={target.plan} save={save} reload={plan=>void load({...target,id:current.id,plan})}/> : <>
-          {actor==='factory' && current.production && <div id="factory-label" className="scroll-mt-20"><LabelUpload order={current} onComplete={()=>{
-            void load({...target,id:current.id},'已登记贴标照片。')
-            router.refresh()
-          }}/></div>}
-          <PlanView order={current} actor={data.actor} save={save} initialId={target.plan}/>
+        {staff && isStaffOrder(current) ? <Steps order={current} initialId={target.plan} save={save} select={selectPlan} reload={refreshView}/> : <>
+          {actor==='factory' && current.production && <div id="factory-label" className="scroll-mt-20"><LabelUpload order={current} onComplete={()=>refreshView(target.plan,true)}/></div>}
+          <PlanView order={current} actor={data.actor} save={save} initialId={target.plan} select={selectPlan}/>
         </>}
       </>}
     </fieldset>}

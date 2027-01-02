@@ -3,11 +3,12 @@
 import { createClient } from '@/lib/supabase/server'
 import { getQcAssetUrl } from '@/lib/actions/factory-qc'
 import type { Queue, ShipmentCommand } from '@/lib/fulfillment/model'
+import { lookupStaffReceipt, savedResponse } from '@/lib/fulfillment/receipt'
 
 const uuid = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const blocked = '対象の便または権限を確認できません。'
 const unavailable = '便の記録を取得できません。時間をおいて再読込してください。'
-const unknown = '保存結果が不明です。同じ内容で再確認してください。'
+const unknown = '保存結果が不明です。再送せず、対象の発注と便の記録を確認してください。'
 
 export async function readFulfillment(scope: { dealId?: string; orderId?: string; cursor?: string }):
 Promise<{ data: Queue; error?: never } | { error: string; data?: never }> {
@@ -30,6 +31,15 @@ Promise<{ data: Queue; error?: never } | { error: string; data?: never }> {
     return { data }
   } catch {
     return { error: unavailable }
+  }
+}
+
+export async function readFulfillmentReceipt(command: ShipmentCommand):
+Promise<{ outcome: 'saved'; planId?: string } | { outcome: 'held' }> {
+  try {
+    return await lookupStaffReceipt(await createClient(), command)
+  } catch {
+    return { outcome: 'held' }
   }
 }
 
@@ -68,8 +78,7 @@ export async function saveFulfillment(command: ShipmentCommand): Promise<Result>
       if (/^(22|23)/.test(error.code)) return { outcome: 'rejected', message: '数量・日付と担当者の指定を確認してください。' }
       return { outcome: 'unknown', message: unknown }
     }
-    if (!data || data.id !== command.id) return { outcome: 'unknown', message: unknown }
-    return { outcome: 'saved', planId: data.plan_id }
+    return savedResponse(command, data) ?? { outcome: 'unknown', message: unknown }
   } catch {
     return { outcome: 'unknown', message: unknown }
   }

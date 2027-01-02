@@ -38,7 +38,7 @@ function message(kind:ReplyKind, audience:Audience, row:Letter, origin:string) {
   }
   return {
     subject:`[bao] 契約成立　${company}（${deal}）`,
-    text:`${company} が「${deal}」の請求書を承認し、契約が成立しました。入稿に進めます。\n${summary}${link}`,
+    text:`契約の回答を受け付けました。案件で見積の承認状況と支払条件を確認してください。\n${summary}${link}`,
   }
 }
 
