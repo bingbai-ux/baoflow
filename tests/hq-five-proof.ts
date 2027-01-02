@@ -93,6 +93,7 @@ export async function startFactoryProduction(page: Page, orderId: string, day: s
     const terms=page.locator('details#factory-finance > summary')
     await expect(terms).toBeVisible()
     await terms.click()
+    await page.locator('#factory-finance details > summary').filter({hasText:/送金・着金履歴|汇款与到账记录/}).click()
     await expect(page.getByText(new RegExp('^(製造開始日|开工日期) ' + day + '$'))).toBeVisible()
     await expect(form).toHaveCount(0)
     await finish()
