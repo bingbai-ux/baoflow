@@ -641,7 +641,8 @@ function reconcile(orders:Orders,s:HandoffSummary){
   const signal=focus?.shipping
   if(signal)check(orders.some(o=>o.orderId===signal.orderId && (!signal.planId || o.plans.some(p=>p.id===signal.planId))))
   const arrival=arrivalMessage(s,Date.now())
-  const short=orders.some(o=>o.warehouse.some(w=>w.received!==null && w.received<w.expected))
+  const shortages=orders.filter(o=>o.warehouse.some(w=>w.received!==null && w.received<w.expected))
+  const short=shortages.length>0
   const waiting=plans.find(p=>p.deliveredAt && !p.acceptedOn)
   // A booking reserves units before the warehouse receives them. Check each
   // PO independently, without offsetting one order against another.
@@ -653,12 +654,19 @@ function reconcile(orders:Orders,s:HandoffSummary){
   const handoff=signal?{orderId:signal.orderId,planId:signal.planId,segment:signal.segment,dueOn:signal.dueOn}:
     !focus && s.next?{taskId:s.next.id,dueAt:s.next.dueAt}:
     !focus && !short && waiting?{planId:waiting.id}:null
-  return {state:'read',...restricted,orders,next,handoff,party:focus?.party??s.next?.party??(!short && waiting?'client':'us'),
+  const summary={state:'read',...restricted,orders,next,handoff,party:focus?.party??s.next?.party??(!short && waiting?'client':'us'),
     schedule:{desiredOn:s.desiredOn,firstForecastOn:s.firstForecastOn,originalOn:s.originalOn,
       agreedOn:s.agreedOn,proposedOn:s.proposedOn,etaFrom:s.etaFrom,etaOn:s.etaOn,
       nextUpdateAt:s.nextUpdateAt,issue:s.dateIssue??null,risk:s.risk,stale:arrival.stale,
       partial:s.partial,acceptedOn:s.actualOn,varianceDays:receiptVariance(s)},
     originals:{freight:'unverified',customs:'unverified',additionalCharges:'unverified'}} as const
+  // The case's priority may belong to a different purchase. Never attach
+  // an unscoped assignment or a shortage on several POs to the selected PO.
+  const task={party:summary.party,action:summary.next}
+  const priority=focus || s.next?{...task,kind:'assigned',orderId:signal?.orderId??null} as const:
+    short?{...task,kind:'shortage',orderId:shortages.length===1?shortages[0].orderId:null} as const:
+    waiting?{...task,kind:'inspection',orderId:orders.find(o=>o.plans.includes(waiting))?.orderId??null} as const:null
+  return {summary,priority}
 }
 
 /** Server-only, one assigned deal. No charges, dispatch or customer promise are changed. */
@@ -682,7 +690,7 @@ async function verifiedShipment(db:SupabaseClient,selection:Readonly<{id:string;
   const load=()=>snapshot(db,owner,mode,key.order,read,dates)
   const before=structuredClone(await load())
   check(same(before,await load()) && same(owner,await assigned(db,key.id)) && same(selection,key))
-  return {before,owner,summary:reconcile(before.orders,before.summary)}
+  return {before,owner,...reconcile(before.orders,before.summary)}
 }
 
 /** Assigned staff only. A current approved balance does not authorise dispatch. */
@@ -691,6 +699,15 @@ export async function readPurchaseAllocation(db:SupabaseClient,selection:Readonl
     const {before}=await verifiedShipment(db,selection,'allocation')
     check(before.balance)
     return before.balance.result
+  }catch{return {state:'held',dispatch:false} as const}
+}
+
+/** Selected PO balance and the existing case priority from the same verified read. */
+export async function readPurchaseWork(db:SupabaseClient,selection:Readonly<{id:string;order:string}>){
+  try{
+    const {before,priority}=await verifiedShipment(db,selection,'allocation')
+    check(before.balance)
+    return {...before.balance.result,priority} as const
   }catch{return {state:'held',dispatch:false} as const}
 }
 

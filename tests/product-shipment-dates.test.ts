@@ -3,7 +3,7 @@ import test from 'node:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { segments, type DeliveryPlan } from '../src/lib/fulfillment/model'
 import type { DateEvent, HandoffSummary } from '../src/lib/handoffs/types'
-import { readCaseShipment, readInboundQuality, readPurchaseAllocation, readPurchaseSchedule,
+import { readCaseShipment, readInboundQuality, readPurchaseAllocation, readPurchaseSchedule, readPurchaseWork,
   type ReadShipmentDates, type ReadShipmentOriginals } from '../src/lib/product/shipment'
 
 const uid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
@@ -301,6 +301,35 @@ test('担当発注の工場回答・合意版・ロットと直送便で再試�
     const b={...a,orderId:other,quantity:20,unallocated:20,approved:12,reserved:0,available:12}
     assert.deepEqual(await inspect(order),a)
     assert.deepEqual(await inspect(other),b)
+    const work=(order:string)=>readPurchaseWork(db,{id,order})
+    assert.deepEqual(await work(order),{...a,priority:null})
+    assert.deepEqual(await work(other),{...b,priority:null})
+    const accepted=plans[0].inspections
+    Object.assign(plans[0],{accepted:0,inspections:[]})
+    calendar.receivedCount=2
+    assert.deepEqual(await work(other),{...b,priority:{kind:'inspection',orderId:order,party:'client',action:'顧客が検収'}})
+    tables.inbound_shipments[1]=booking(131,19)
+    assert.deepEqual(await work(other),{...b,priority:{kind:'shortage',orderId:order,party:'us',action:'倉庫の入庫差異を確認'}})
+    tables.inbound_shipments.push({...booking(136,19),purchase_order_id:other})
+    byOrder.set(other,{...secondOrder,approved:20,reserved:20})
+    assert.deepEqual(await work(order),{...a,priority:{kind:'shortage',orderId:null,party:'us',action:'倉庫の入庫差異を確認'}})
+    byOrder.set(other,secondOrder)
+    tables.inbound_shipments.pop()
+    calendar.openCount=1
+    calendar.next={id:uid(134),party:'warehouse',owner:null,action:'棚番を確認',dueAt:deadline,priority:0}
+    assert.deepEqual(await work(other),{...b,priority:{kind:'assigned',orderId:null,party:'warehouse',action:'棚番を確認'}})
+    calendar.openCount=0;calendar.next=null
+    calendar.signalCount=1
+    calendar.signals=[{code:'inspect',priority:2,party:'client',owner:null,segment:null,orderId:order,orderNo:'A',
+      planId:plans[0].id,reference:null,dueOn:null,overdue:false,lastReportAt:null,version:null,
+      quantity:20,accepted:0,held:0,unit:'個'}]
+    assert.deepEqual(await work(other),{...b,priority:{kind:'assigned',orderId:order,party:'client',action:'受領数量と不良の有無を確認'}})
+    calendar.signals[0].orderId=other
+    assert.deepEqual(await work(other),held)
+    delete calendar.signals;delete calendar.signalCount
+    Object.assign(plans[0],{accepted:20,inspections:accepted})
+    calendar.receivedCount=3
+    tables.inbound_shipments[1]=booking(131,20)
     const target={dealId:id,companyId:client,salesId:actor,quoteId:uid(141),orderId:other,specRevision:spec}
     const reviewed=await readInboundQuality(db,target)
     assert.ok(reviewed.state==='read' && /^[a-f0-9]{64}$/.test(reviewed.evidence))
@@ -317,6 +346,7 @@ test('担当発注の工場回答・合意版・ロットと直送便で再試�
     assert.deepEqual(await inspect(uid(144)),held)
     tables.deals=[{...assigned[0],sales_user_id:uid(145)}]
     assert.deepEqual(await inspect(other),held)
+    assert.deepEqual(await work(other),held)
     tables.deals=assigned
     byOrder.set(other,{...secondOrder,qc_current:false})
     assert.deepEqual(await inspect(other),{...b,current:false,available:null})
