@@ -78,14 +78,18 @@ export function bindSalesOperation(resolve:SalesOperationSource){
 // Pin one assignment for all receipt and contact reads. Neither this
 // review nor the case's next instruction needs a delivery concession.
 function readOnlySales(source:NonNullable<Awaited<ReturnType<SalesOperationSource>>>,actor:string,dealId:string){
-  if('ownerId' in source&&source.ownerId!==actor||'dealId' in source&&source.dealId!==dealId)
-    throw new CrmReadError('mismatch')
+  // A resolver may omit these IDs. Once supplied, neither may disappear
+  // while the original assignment is being used to recover a receipt.
+  const namedOwner='ownerId' in source,namedDeal='dealId' in source
+  const assigned=()=>('ownerId' in source?source.ownerId===actor:!namedOwner)&&
+    ('dealId' in source?source.dealId===dealId:!namedDeal)
+  if(!assigned())throw new CrmReadError('mismatch')
   const {current,db,policy,communication,scheduledContact}=source
   const grants=new Set<AbortSignal>()
   let assignment:string|undefined
   const services=connectAssignedSales({...source,ownerId:actor,dealId,delivery:null,current(a){
     assignment??=stableRecord(a)
-    if(source.current!==current||assignment!==stableRecord(a))throw new CrmReadError('mismatch')
+    if(!assigned()||source.current!==current||assignment!==stableRecord(a))throw new CrmReadError('mismatch')
     const signal=source.current(a)
     grants.add(signal)
     return signal
@@ -93,7 +97,7 @@ function readOnlySales(source:NonNullable<Awaited<ReturnType<SalesOperationSourc
   function valid(){
     requireActive(...grants)
     return source.current===current&&source.db===db&&source.policy===policy&&policy.disabled===false&&
-      (!('ownerId' in source)||source.ownerId===actor)&&(!('dealId' in source)||source.dealId===dealId)&&
+      assigned()&&
       source.communication===communication&&source.scheduledContact===scheduledContact
   }
   // Both the private record and the summary use this same assignment.
