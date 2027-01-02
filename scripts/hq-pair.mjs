@@ -566,9 +566,11 @@ function adminCase(){
           await expect(item).toContainText('オンライン決済の受付額 5,573円')
           await expect(item).toContainText('差引入金記録 5,573円')
           await expect(item).toContainText('銀行明細と仕訳の照合額 5,531円')
+          await expect(item).toContainText('経理担当　発注ごとの原価と訂正履歴を確認してください')
+          await item.screenshot({path:${JSON.stringify(join(root,'case-collection.png'))}})
           await expect(item).not.toContainText('trial-')
           await expect(item.getByRole('button')).toHaveCount(0)
-          console.log('PASS HQ invoice / synthetic bank, journal and closing match 5531 versus 5573 checkout. Other statement withheld.')
+          console.log('PASS HQ invoice / bank, journal and closing 5531 versus 5573 checkout. Missing cost owner: one follow-up, verified receipts retained.')
           return
         }
         await expect(item).toContainText('オンライン決済の受付は未確認です。')

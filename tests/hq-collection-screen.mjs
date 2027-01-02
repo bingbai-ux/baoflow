@@ -178,6 +178,8 @@ export function exercise(assigned,day){
     return {...row,invalidated:row.invalidated?AbortSignal.abort():invalidated}
   }
   if(unposted)return {provider,bank:{statements:read('statements')}}
-  return {calendar,provider,bank:{credits:read('credits')},accounting:{journals:read('journals')},
+  // This invoice has a bank statement, but no assigned PO cost owner.
+  // A payment confirmation must not silently complete the cost review.
+  return {calendar,provider,costs:null,bank:{credits:read('credits')},accounting:{journals:read('journals')},
     closing:{approvals:read('approvals'),periods:read('periods'),corrections:read('corrections')}}
 }
