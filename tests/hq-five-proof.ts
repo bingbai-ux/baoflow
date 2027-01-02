@@ -16,6 +16,15 @@ function requireOrder(page: Page, orderId: string) {
   }
 }
 
+// When the next action changes, the order page moves the same response
+// under its history. Open the desk's own detail, including on re-entry.
+async function proofHistory(page:Page){
+  const link=page.locator('details.factory-history > summary').filter({hasText:/^(校正データと回答履歴|校样和答复记录)$/})
+  await expect(link).toBeVisible({timeout:15000})
+  await link.click()
+  await expect(page.getByRole('region',{name:/^(入稿・校正|印刷校样)$/})).toBeVisible()
+}
+
 export async function approveFactoryProof(page: Page, orderId: string, proofId: string, revisedSha: string) {
   requireOrder(page, orderId)
   if (!uuid.test(proofId) || !/^[a-f0-9]{64}$/.test(revisedSha)) throw Error('合成校正の指定が不正です')
@@ -42,6 +51,8 @@ export async function approveFactoryProof(page: Page, orderId: string, proofId: 
     await panel.getByLabel(/^(確認した点|已核对项目)$/).fill('確認')
     requireOrder(page, orderId)
     await panel.getByRole('button', { name: /^V2 · (承認を確定|确认批准)$/ }).click()
+    stage = '回答後に折りたたまれた履歴を開く'
+    await proofHistory(page)
     stage = '工場の回答と顧客の確認待ち'
     await expect(panel.locator('p.font-semibold')).toHaveText(/^(顧客の確認待ち|客户待确认)$/, { timeout: 12000 })
     stage = '回答者と判断'
@@ -65,9 +76,9 @@ export async function startFactoryProduction(page: Page, orderId: string, day: s
   if (!/^\d{4}-\d\d-\d\d$/.test(day)) throw Error('合成製造の開始日が不正です')
   let stage = '両者の承認と開始画面'
   try {
-    // 製造の画面では校正と開始日の履歴が折りたたまれている。
+    await proofHistory(page)
     await expect(page.getByText(/^(同じ校正版を顧客と工場が承認済みです。|客户与工厂已批准同一版校样。)$/))
-      .toHaveCount(1, { timeout: 12000 })
+      .toBeVisible({ timeout: 12000 })
     const form = page.locator('form').filter({ has: page.getByRole('button', { name: startButton }) })
     await expect(form).toBeVisible()
     stage = '合意済みの開始日と確認根拠'
@@ -79,7 +90,10 @@ export async function startFactoryProduction(page: Page, orderId: string, day: s
     stage = '開始日の履歴と検品への移行'
     await expect(page.getByRole('region', { name: /^(製造期限・QC・出荷条件|完工期限、质检及发货条件)$/ }))
       .toBeVisible({ timeout: 20000 })
-    await expect(page.getByText(new RegExp('^(製造開始日|开工日期) ' + day + '$'))).toHaveCount(1)
+    const terms=page.locator('details#factory-finance > summary')
+    await expect(terms).toBeVisible()
+    await terms.click()
+    await expect(page.getByText(new RegExp('^(製造開始日|开工日期) ' + day + '$'))).toBeVisible()
     await expect(form).toHaveCount(0)
     await finish()
   } catch {
