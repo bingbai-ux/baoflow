@@ -12,17 +12,33 @@ const base='87483f88980ba9a2ce25ae975ea8410ca56094b1'
 const perf='e101c8297b90c0f60157662c3f9fb981ac2296c7'
 const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 // New, explicitly assigned slices of #9 and #11. Keep the inherited base
-// and performance snapshots intact and admit only these reviewed additions.
+// and performance snapshots intact. Pin both sides of every replacement.
 const owners=[
-  [phase1,'9d8286f785f0e4cae0bb58938da84f7b5b62a05b',{
+  [phase1,'98ff33877fd37a1b2c6b20c8f7062a6e80456eca',{
     'scripts/phase1/purchase-confirmation.sql':'0ecf3aa18fd7bb02964a2a1d1bb0e6c273259dfd',
     'scripts/phase1/sales-scope.sql':'ac7360d5390c036f7fd1fab292faaed56585a69c',
+    'src/components/fulfillment/panel.tsx':'01ab7e316706391e696eaf0ee978c5e0dcd5e7e7',
+    'src/components/fulfillment/plan.tsx':'2e551eb0a67e5ba19e90759c3309ffc0227d5edd',
+    'src/lib/actions/fulfillment.ts':'21b22277d0280e0e9482c530c9fa97b65bc7053d',
+    'src/lib/fulfillment/receipt.ts':'c1bc1c2c1077a92fcfff8e22000c0517c5552e45',
+    'src/lib/process/reply-notices.ts':'d4641ef1f0915c8282b384125d488655b88334ed',
+    'tests/phase1-fulfillment-receipt.test.ts':'4d5cf3357e803a1a107926f4b121ada955eeb903',
     'tests/phase1-purchase-confirmation.test.mjs':'02fca130c42c5f246ca9a675a4928a5ad3a81dba',
+    'tests/phase1-reply-notices.test.ts':'58a1787d8c9cd73c58365a7c3e6148026ed82ae8',
+  },{
+    'src/components/fulfillment/panel.tsx':'f8b6472c81883153f023db128e8f4d778add9517',
+    'src/components/fulfillment/plan.tsx':'136bddc545a052bef9a8b0d7ea6dd3a569b12e4e',
+    'src/lib/actions/fulfillment.ts':'f44830a6bd0d4ce15eeca8cbafa768501e553e7e',
+    'src/lib/process/reply-notices.ts':'f89f0cecaa90eb9823df3a0b6e8b20e600971ce8',
+    'tests/phase1-reply-notices.test.ts':'d9d844385670e69ddd4fc753efff4487b3f1039c',
   }],
-  [perf,'d777b73a9f762aa892c054898a509faaea4190ba',{
-    'scripts/perf/jobs/draft.sql':'58da0f054246babe4cc0af71082b561b41c5549b',
+  [perf,'c0fd0548e7f177b716b3f73c20a9f121aa917c14',{
+    'docs/Production_Readiness_Standard.md':'ae4fc5f6029418c9f7d9944a76db1052e38d1cd8',
     'scripts/perf/jobs/dispatch.mjs':'55f28ce912ec7fed866d2ed5f29e5d69a54b6f22',
+    'scripts/perf/jobs/draft.sql':'58da0f054246babe4cc0af71082b561b41c5549b',
     'tests/performance-draft.test.mjs':'cf53aca7e2abe8406c42b7e3a97bd831531ea8e0',
+  },{
+    'docs/Production_Readiness_Standard.md':'ebafa303f2066afa67e0c20aa34e6627ca708d7b',
   }],
 ]
 const fixed=/^[a-f0-9]{40}$/
@@ -75,16 +91,31 @@ function applyDiff(contents){
 let tree
 try{
   git(['read-tree',result],index)
-  for (const [original,sha,expected] of owners){
+  const assigned=new Set()
+  for (const [original,sha,expected,previous] of owners){
     assert.equal(git(['merge-base',original,sha]),original)
     assert.deepEqual(files(original,sha).sort(),Object.keys(expected).sort())
+    for(const file of Object.keys(previous))assert(Object.hasOwn(expected,file),'Missing approved replacement '+file)
     for (const [file,hash] of Object.entries(expected)){
-      assert(!occupied.has(file)&&!git(['ls-tree',result,'--',file]),'Owner collision '+file)
+      assert(!assigned.has(file),'Shared owner change '+file)
+      assigned.add(file)
+      if (Object.hasOwn(previous,file)) {
+        // A track cannot replace another owner's additions. The inherited
+        // file and the composed image must both be the exact reviewed blob.
+        for (const ref of [original,result]) {
+          assert.match(git(['ls-tree',ref,'--',file]),/^100644 blob /)
+          assert.equal(git(['rev-parse',ref+':'+file]),previous[file],'Review original '+file)
+        }
+      } else {
+        assert(!occupied.has(file)&&!git(['ls-tree',result,'--',file])&&!git(['ls-tree',original,'--',file]),'Owner collision '+file)
+      }
       assert.match(git(['ls-tree',sha,'--',file]),/^100644 blob /)
       assert.equal(git(['rev-parse',sha+':'+file]),hash,'Review owner file '+file)
       occupied.add(file)
     }
     applyDiff(execFileSync('git',['diff','--binary','--no-ext-diff',original,sha,'--'],{env,maxBuffer:1024*1024}))
+    for(const [file,hash] of Object.entries(expected))
+      assert.equal(git(['rev-parse',':'+file],index),hash,'Applied owner file '+file)
   }
   for (const [name,sha] of Object.entries(tracks)){
     assert.equal(git(['merge-base',sha,base]),base)
