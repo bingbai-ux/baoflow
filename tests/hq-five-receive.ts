@@ -139,7 +139,7 @@ export function fiveReceipts(page:Page,staff:SupabaseClient,dealId:string,custom
       const {client_name:company,deal_name:deal}=s
       const detail='invoice_number' in s?{
         subject:'[bao] 契約成立　'+company+'（'+deal+'）',
-        text:company+' が「'+deal+'」の請求書を承認し、契約が成立しました。入稿に進めます。\n請求書番号　'+s.invoice_number+'\nご請求金額（税込）　'+yen(s.total_jpy),
+        text:'契約の回答を受け付けました。案件で見積の承認状況と支払条件を確認してください。\n請求書番号　'+s.invoice_number+'\nご請求金額（税込）　'+yen(s.total_jpy),
         step:9,
       }:'round' in s?{
         subject:'[bao] '+company+' がお見積を承認しました（'+deal+'）',
