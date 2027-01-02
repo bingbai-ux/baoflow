@@ -58,6 +58,10 @@ export interface CommunicationReader{
 
 const restrictions={canContact:false,canSend:false,canRetry:false,canOrder:false} as const
 const noResend='再送せず受付・到達と相手の記録を確認'
+// Keep only the fixed stop instruction, never another desk's private next action.
+export function resendStop(review:{state:'hold'|'review';next:string}){
+  return review.state==='hold'&&review.next===noResend?noResend:null
+}
 const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
 function check(ok:unknown):asserts ok{
   if(!ok)throw Error('案件の担当・引取版と連絡記録を照合してください')
@@ -602,7 +606,8 @@ export function createCommunicationInbox(reader:CommunicationReader|null=null,id
     }catch{return hold}
   }
   async function guidance(dealId:string,handoff:Handoff,retain?:Observation['retain']){
-    const {history,state,next}=await review(dealId,undefined,{handoff,retain})
+    const result=await review(dealId,undefined,{handoff,retain})
+    const {history}=result
     if(!history)return null
     const {submission,arrival,reply,manual,link}=history
     const facts=['社内引取済み']
@@ -611,9 +616,7 @@ export function createCommunicationInbox(reader:CommunicationReader|null=null,id
     facts.push(arrival==='delivered'?'到達確認済み':arrival==='undelivered'?'未達':'送信・到達は未確認')
     if(manual)facts.push('手動記録あり')
     if(reply)facts.push('返信照合済み')
-    // Keep the fixed stop instruction, never another desk's private next action.
-    const action=state==='hold'&&next===noResend?noResend:
-      reply?'案件の返信を確認してください':'案件の連絡記録を確認してください'
+    const action=resendStop(result)??(reply?'案件の返信を確認してください':'案件の連絡記録を確認してください')
     return {note:facts.join('。'),action}
   }
   return {review,guidance}

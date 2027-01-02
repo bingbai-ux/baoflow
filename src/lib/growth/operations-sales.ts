@@ -1,7 +1,7 @@
 import { isPartner, type Channel, type Source } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
-import type { CommunicationEdition, CommunicationGuard } from './communication'
+import { resendStop, type CommunicationEdition, type CommunicationGuard } from './communication'
 import { CrmReadError, readCrmFields } from './crm'
 import type { Transaction } from './crm-save'
 import { readAccountOperation, readSalesBrief, readSalesIntake } from './intake'
@@ -128,8 +128,10 @@ function readOnlySales(source:NonNullable<Awaited<ReturnType<SalesOperationSourc
       latest.evidenceVersion!==expected.evidenceVersion||latest.dueOn!==expected.dueOn||
       expected.phase!==undefined&&latest.phase!==expected.phase||!await login()||!valid()||
       stableRecord(saved)!==stableRecord(await services.receipts())||!await login()||!valid())return null
+    const verified=contact?.current()?correspondence:null
+    const action=verified?.history&&resendStop(verified)
     const record={leadId:target.lead.leadId,leadVersion:target.lead.version,handoff:receipt.handoff,
-      history:contact?.current()?correspondence?.history??null:null,
+      history:verified?.history??null,...(action?{action}:{}),
       canSend:false,canRetry:false,canContact:false,canOrder:false} as const
     // A previous intake deadline is not evidence that the new follow was
     // saved. Only the verified follow event can supply its date and ID.

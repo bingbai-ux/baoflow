@@ -688,6 +688,7 @@ test('営業受付 | 予定と同じ顧客メールだけで受付・到達・�
   const saved=await record()
   assert.ok(saved.state==='recorded'&&saved.schedule.requestId===scheduleId&&saved.handoff.requestId===key.draftId)
   assert.equal(saved.history,null)
+  assert.ok(!('action' in saved))
   source.scheduledContact=async ids=>{
     assert.deepEqual(ids,{actorId,dealId,handoffId:key.draftId,scheduleId})
     return {key,revision:1,scheduleId,rightsUntil:date(3600000),invalidated:linked.signal,clientMail}
@@ -704,7 +705,7 @@ test('営業受付 | 予定と同じ顧客メールだけで受付・到達・�
   }
   clientMail=matched
   s.newer={revision:attempt.revision+1,state:'accepted',at:date(50)}
-  assert.deepEqual(await record(),{...saved,history:{...empty,submission:'accepted'}})
+  assert.deepEqual(await record(),{...saved,history:{...empty,submission:'accepted'},action:noResend})
   const issued={key,attributionVersion:1,revision:2,attempt,invalidated:sent.signal}
   s.evidence={...s.evidence,reply}
   source.communication={
