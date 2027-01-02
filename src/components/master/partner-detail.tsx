@@ -12,6 +12,7 @@ import {
 } from '@/lib/actions/logistics-partners'
 import { useUi } from '@/components/ui/ui-store'
 import { formatDate } from '@/lib/utils/format'
+import { WarehouseAccess } from './warehouse-access'
 import { AccountInviteButton } from './account-invite-button'
 
 const SERVICE_LABELS: Record<string, string> = {
@@ -105,6 +106,8 @@ export function PartnerDetail({ partner }: { partner: LogisticsPartner }) {
           </button>
         </div>
       </div>
+
+      {partner.partner_kind === 'warehouse' && <WarehouseAccess key={partner.id} partnerId={partner.id} />}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-x-6">
         <Row label="会社名">

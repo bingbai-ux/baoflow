@@ -139,8 +139,23 @@ test('別画面で箱数が変わったら発送完了と通知を止める。�
   await expect(number).toHaveValue('TEST-PACKAGE-30')
   expect((await state(request)).deal_shipments[0]).toMatchObject({carton_count: 4, shipped_on: null, notify_status: null})
   page.once('dialog', d => d.accept())
-  await page.reload()
-  await expect(panel(page)).toContainText('4箱')
+  // Exercise a slow script arrival. The server-rendered form must not
+  // accept a tracking number before its change handler is available.
+  const scripts=/\/_next\/static\/chunks\/.*\.js(?:\?|$)/
+  let unlock!:()=>void
+  const hold=new Promise<void>(done=>{unlock=done})
+  await page.route(scripts,async route=>{await hold;await route.continue()})
+  try{
+    await page.reload({waitUntil:'commit'})
+    await expect(panel(page)).toContainText('4箱',{timeout:8000})
+    await expect(number).toBeDisabled()
+  }finally{
+    unlock()
+  }
+  await expect(number).toBeEnabled()
+  await page.waitForLoadState('load')
+  await page.unroute(scripts)
+  await expect(panel(page)).toHaveAttribute('aria-busy','false')
   await number.fill('TEST-PACKAGE-40')
   await finish.click()
   await expect(review).toContainText('4箱')

@@ -25,6 +25,7 @@ async function setup() {
   create table deal_design_files(id uuid primary key default gen_random_uuid(), deal_id uuid, category text);
   create table deal_status_history(id int generated always as identity, deal_id uuid, from_status text, to_status text, from_simple_status text, to_simple_status text, changed_by uuid, kind text, note text);`)
   await db.exec(await readFile(new URL('../supabase/migrations/20261122800000_process_redesign_stage8.sql', import.meta.url), 'utf8'))
+  await db.exec(await readFile(new URL('../supabase/migrations/20261230114000_phase1_shipment_revision.sql',import.meta.url),'utf8'))
   return db
 }
 const act = async (db: PGlite, action: string, payload: object = {}, id = deal) => (await db.query<{ r: Record<string, unknown> }>('select save_deal_shipment($1,$2,$3) as r', [id, action, JSON.stringify(payload)])).rows[0].r
@@ -81,4 +82,47 @@ test('食品検査がある案件は検査日数が必須。権限なしは断�
     await db.exec("set test.staff='no'")
     await assert.rejects(act(db, 'destination', dest), /営業・管理者/)
   } finally { await db.close() }
+})
+
+test('発送確定とラベル照合を同じ処理で行い、変更して戻した住所・箱数でも古い版を拒否する',async()=>{
+  const db=await setup()
+  const current=async()=> (await db.query<{label:Record<string,unknown>}>(`select jsonb_build_object(
+    'shipTo',jsonb_build_object('name',coalesce(s.ship_to_name,''),'address',coalesce(s.ship_to_address,''),
+     'postalCode',coalesce(s.ship_to_postal_code,''),'phone',coalesce(s.ship_to_phone,'')),
+    'cartonCount',s.carton_count,'inspectionDays',s.inspection_days,
+    'revision',s.updated_at,'requestedAt',s.requested_at,'packedAt',s.packed_at
+   ) label from deals d left join deal_shipments s on d.id=s.deal_id where d.id=$1`,[deal])).rows[0].label
+  const commit=(op:string,payload:object,label:object)=>db.query(
+    'select public.phase1_save_deal_shipment($1,$2,$3,$4)',[deal,op,JSON.stringify(payload),JSON.stringify(label)])
+  try{
+    const initial=await current()
+    await file(db,'ship_done')
+    await commit('completion',{},initial)
+    await assert.rejects(commit('destination',dest,initial),/発送内容が変更/)
+    await commit('destination',dest,await current())
+    const old=await current()
+    await act(db,'destination',{...dest,address:'別の住所',carton_count:9})
+    await act(db,'destination',dest)
+    const same=await current()
+    assert.notEqual(same.revision,old.revision)
+    await assert.rejects(commit('request',{},old),/発送内容が変更/)
+    await assert.rejects(commit('request',{},{...same,cartonCount:34}),/発送内容が変更/)
+    await assert.rejects(commit('request',{},{...same,revision:null}),/発送内容が変更/)
+    await assert.rejects(commit('request',{},{...same,packedAt:undefined}),/発送内容が変更/)
+    assert.equal((await current()).requestedAt,null)
+    await commit('request',{},same)
+    await file(db,'ship_pack');await file(db,'ship_label')
+    await commit('packed',{},await current())
+    const packed=await current()
+    await assert.rejects(commit('shipped',ship,{...packed,shipTo:dest}),/発送内容が変更/)
+    await assert.rejects(commit('notified',{status:'accepted'},packed),/発送操作を確認/)
+    await db.exec("set test.staff='no'")
+    await assert.rejects(commit('shipped',ship,packed),/営業・管理者/)
+    await db.exec("set test.staff='yes'")
+    await commit('shipped',ship,packed)
+    await assert.rejects(commit('shipped',ship,packed),/発送済み/)
+    await act(db,'notified',{status:'unknown'})
+    const row=(await db.query('select carton_count,notify_status from deal_shipments where deal_id=$1',[deal])).rows[0]
+    assert.deepEqual(row,{carton_count:12,notify_status:'unknown'})
+  }finally{await db.close()}
 })

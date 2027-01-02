@@ -2,6 +2,7 @@
 
 import { usePathname, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
+import { WorkspacePending } from '@/components/shell/workspace-loading'
 import { useUi } from '@/components/ui/ui-store'
 import {
   Boxes, Building2, CalendarClock, CheckCheck, CircleAlert, Factory, FileText, FolderOpen,
@@ -12,7 +13,7 @@ import { WorkDialog } from '@/components/ui/work-dialog'
 
 type Item = [string, string, LucideIcon]
 const primary: Item[] = [
-  ['ホーム', '/', Home], ['案件', '/deals', Layers], ['取引先', '/clients', Users],
+  ['ホーム', '/', Home], ['案件', '/deals', Layers], ['リード', '/leads', Contact], ['取引先', '/clients', Users],
   ['工場', '/master?tab=factories', Factory], ['帳票', '/docs', FileText],
   ['在庫', '/inventory', Boxes], ['分析', '/analytics', ChartColumn], ['設定', '/settings', Settings],
 ]
@@ -32,7 +33,7 @@ const setup: Item[] = [
 const library: Item[] = [
   ['帳票管理', '/docs', FileText], ['在庫管理', '/inventory', Boxes],
   ['入庫予定', '/inventory?tab=inbound', PackageCheck], ['出荷依頼', '/inventory?tab=requests', Send],
-  ['売上分析', '/analytics', ChartColumn], ['アーカイブ', '/archive', Archive],
+  ['売上分析', '/analytics', ChartColumn], ['運用実績', '/analytics/operations', CalendarClock], ['アーカイブ', '/archive', Archive],
 ]
 const extras: Item[] = [['商品グリッド', '/deals?view=grid', Table2], ['商品マスター', '/settings/product-master', ShoppingBag], ['アーカイブ', '/archive', Archive]]
 const exchanges: Item[] = [
@@ -47,10 +48,10 @@ export function Sidebar() {
   const { drawer,setDrawer } = useUi()
   const clientArea = path === '/master' && !['factories', 'staff', 'logistics'].includes(params.get('tab') || '')
   const current = clientArea ? '/clients' : path === '/archive' ? '/deals' : '/' + path.split('/')[1]
-  const title = current === '/' || current === '/deals' ? '案件管理' : current === '/settings' ? '設定' :
+  const title = current === '/' || current === '/deals' || current === '/leads' ? '案件管理' : current === '/settings' ? '設定' :
     ['/master','/clients'].includes(current) ? '取引先・工場' : '帳票・在庫'
   const groups: [string,Item[]][] = title === '案件管理'
-    ? [['',work], ['受け渡し',exchanges], ['資料',extras]]
+    ? [['',work], ['商談', [['リード一覧','/leads',Contact]]], ['受け渡し',exchanges], ['資料',extras]]
     : title === '設定' ? [['',setup], ['メンバー・取引先',partners]]
     : title === '取引先・工場' ? [['',partners], ['登録・設定',setup]] : [['',library], ['案件',work.slice(0,4)]]
   const selected = (href: string) => {
@@ -68,7 +69,7 @@ export function Sidebar() {
   function items(list: Item[], rail = false) {
     return list.map(([label,href,Icon]) => <Link key={href} href={href} prefetch={false} title={label}
       onClick={() => setDrawer(false)} aria-current={(rail ? current === href.split('?')[0] : selected(href)) ? 'page' : undefined}>
-      <Icon size={rail ? 20 : 16} strokeWidth={1.75} aria-hidden="true"/><span>{label}</span>
+      <Icon size={rail ? 20 : 16} strokeWidth={1.75} aria-hidden="true"/><span>{label}</span><WorkspacePending />
     </Link>)
   }
   const links = (mobile = false) => <div className="work-shortcuts">

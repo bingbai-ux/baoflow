@@ -36,7 +36,7 @@ async function fillPrices(page: Page) {
 }
 async function sendOffer(page: Page, round: number) {
   await panel(page).getByRole('button', { name: `第${round}回お見積を送る` }).click()
-  await page.getByRole('dialog', { name: 'お見積を送る' }).getByRole('button', { name: '送る', exact: true }).click()
+  await page.getByRole('dialog', { name: 'お見積を送る' }).getByRole('button', { name: 'リンクを発行する', exact: true }).click()
   await expect(panel(page).getByRole('alert')).toContainText('メール送信の設定がありません') // テスト環境は送信設定なし → リンクを手渡しできる
   const link = await panel(page).getByRole('link').getAttribute('href')
   expect(link).toMatch(/^http:\/\/127\.0\.0\.1:3100\/external\/offer\/[0-9a-f]{64}$/)
@@ -80,7 +80,7 @@ test('原価率と提示単価が相互に計算され、保存 → 提示 → �
   await expect(review).toContainText('税込 ¥140,250')
   await expect(review.getByRole('listitem')).toHaveCount(3)
   const link = await sendOffer(page, 1)
-  await expect(panel(page)).toContainText('第1回 メール未送信・共有を確認')
+  await expect(panel(page)).toContainText('第1回 メール受付の記録なし・共有を確認')
   await expect(field(page, '平袋 1,000個 提示単価')).toBeDisabled() // 返事待ちの間は価格を変えられない
   await shot(page, '41-price-waiting')
 
@@ -98,8 +98,18 @@ test('原価率と提示単価が相互に計算され、保存 → 提示 → �
   expect((await state(request)).price_offers[0].status).toBe('sent') // 開いて選んだだけでは承認にならない
   await approve.click()
   await expect(customer.page.getByRole('status')).toContainText('ご承認を受け付けました')
+  const approved=customer.page.getByRole('status')
+  await expect(approved).toContainText('5,000個')
+  await expect(approved).toContainText('¥404,250')
+  await expect(approved).toContainText('次はBAO')
+  await expect(customer.page.getByRole('button',{name:'この内容で承認する'})).toHaveCount(0)
   await customer.page.reload()
   await expect(customer.page.getByRole('status')).toContainText('承認済みです')
+  await expect(approved).toContainText('¥404,250')
+  const breakdown=customer.page.getByText('提示された数量と単価を見る')
+  await breakdown.focus()
+  await breakdown.press('Enter')
+  await expect(customer.page.getByRole('list',{name:'商品'})).toContainText('単価')
   await customer.context.close()
 
   const s = await state(request)
@@ -194,6 +204,6 @@ test('原価割れは保存できず、提示の取り消しで価格を直せ�
   await phone.context.close()
   await page.setViewportSize({ width: 390, height: 844 })
   await open(page)
-  await expect(panel(page)).toContainText('第2回 メール未送信・共有を確認')
+  await expect(panel(page)).toContainText('第2回 メール受付の記録なし・共有を確認')
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0)
 })

@@ -1,9 +1,10 @@
+import {contractNotes} from '@/lib/process/contract-terms'
 import { PDFDocument, rgb } from 'pdf-lib'
 import fontkit from '@pdf-lib/fontkit'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { yen } from '@/lib/process/offer-format'
-import { bankLine, issuerAddress, jpDate, type InvoiceSnapshot } from '@/lib/process/invoice-format'
+import { taxLabel, yen } from '@/lib/process/offer-format'
+import { bankLine, issuerAddress, jpDate, invoiceDetail, type InvoiceSnapshot } from '@/lib/process/invoice-format'
 
 // 再設計 工程5: 顧客へ送る「請求書」PDF。
 
@@ -40,11 +41,12 @@ export async function orderInvoicePDF(s: InvoiceSnapshot, images: { logo?: strin
   write(`件名: ${s.deal_name || ''}${s.brand ? `（${s.brand}）` : ''}`, 10, SOFT)
   write(`請求書番号: ${s.invoice_number}　　発行日: ${jpDate(s.issue_date)}　　お振込期限: ${jpDate(s.due_date)}`, 10, SOFT); y -= 6
   write(`ご請求金額（税込）　${yen(s.total_jpy)}`, 16); y -= 8
-  s.lines.forEach((l, i) => write(`${i + 1}. ${l.name}　${Number(l.quantity).toLocaleString('ja-JP')}個 × ${yen(l.unit_jpy)} = ${yen(l.net_jpy)}`, 10.5))
+  s.lines.forEach((l, i) => write(`${i + 1}. ${invoiceDetail(l)}`, 10.5))
   y -= 6
-  write(`小計 ${yen(s.subtotal_jpy)}　　消費税（${s.tax_rate}%） ${yen(s.tax_jpy)}　　合計 ${yen(s.total_jpy)}`, 11); y -= 10
+  write(`小計 ${yen(s.subtotal_jpy)}　　消費税（${taxLabel(s.tax_rate)}） ${yen(s.tax_jpy)}　　合計 ${yen(s.total_jpy)}`, 11); y -= 10
   write('お振込先', 11)
   write(bankLine(s.bank), 10.5, INK, 14); y -= 6
+  for(const note of contractNotes(s)) write(note,10)
   if (s.notes) { write(s.notes, 9.5, SOFT); y -= 6 }
   const issuerTop = y
   write(s.issuer.name, 11)

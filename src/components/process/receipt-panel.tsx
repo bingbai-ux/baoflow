@@ -1,4 +1,6 @@
 'use client'
+
+import {useDocumentDialog} from './use-document-dialog'
 import { WorkDialog } from '@/components/ui/work-dialog'
 
 import { TaskChecklist } from './task-checklist'
@@ -31,7 +33,6 @@ export function ReceiptPanel({ dealId, receipts, shippedOn, lines, today, readOn
   const [arrivedOn, setArrivedOn] = useState(today)
   const [recording, setRecording] = useState(false)
   const dateInput = useRef<HTMLInputElement>(null)
-  const [ask, setAsk] = useState<'request' | 'received' | 'cancel' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [link, setLink] = useState<string | null>(null)
@@ -39,6 +40,7 @@ export function ReceiptPanel({ dealId, receipts, shippedOn, lines, today, readOn
 
   const received = receipts.find(r => r.status === 'received') || null
   const open = receipts.find(r => r.status === 'sent') || null
+  const {ask,setAsk,reviewKey,reviewError,reviewNote,linkOnly,documentId}=useDocumentDialog<'request' | 'received' | 'cancel'>(dealId,open?.id)
   const shown = received || open
   const rows = shown ? shown.snapshot.lines : lines
   const awaitingArrival = !!shippedOn && !shown && !readOnly
@@ -47,13 +49,13 @@ export function ReceiptPanel({ dealId, receipts, shippedOn, lines, today, readOn
   }, [recording, awaitingArrival])
 
   const request = () => { setAsk(null); setError(null); startTransition(async () => {
-    const r = await requestReceipt(dealId, arrivedOn)
+    const r = await requestReceipt(dealId, arrivedOn, reviewKey)
     setLink(r.link); setError(r.error)
-    if (r.sent) toast(`${r.to} へ確認を依頼しました`)
+    if (r.sent) toast(`${r.to} 宛てのメール送信を受け付けました`)
     router.refresh()
   }) }
   const decide = (decision: 'received' | 'cancel') => { setAsk(null); setError(null); startTransition(async () => {
-    const r = await recordReceiptDecision(dealId, decision)
+    const r = await recordReceiptDecision(dealId, documentId, decision)
     if (r.error) { setError(r.error); return }
     setRecording(false)
     setNotice(r.notice); toast(decision === 'received' ? '受領済みとして記録しました' : '確認依頼を取り消しました'); router.refresh()
@@ -65,7 +67,7 @@ export function ReceiptPanel({ dealId, receipts, shippedOn, lines, today, readOn
   }) }
 
   const badge = received ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>受領済み {day(received.receivedAt)}{received.receivedVia === 'staff' ? '（営業が記録）' : ''} ・ 案件完了</span>
-    : open ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>{open.expired ? '確認リンクの期限切れ' : open.sendStatus === 'accepted' ? `顧客の確認待ち（${day(open.sentAt)} 送信）` : open.sendStatus === 'unknown' ? '送信結果不明・共有を確認' : 'メール未送信・共有を確認'}</span>
+    : open ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>{open.expired ? '確認リンクの期限切れ' : open.sendStatus === 'accepted' ? `顧客の確認待ち（${day(open.sentAt)} 送信）` : open.sendStatus === 'unknown' ? '送信結果不明・再送保留' : 'メール受付の記録なし・共有を確認'}</span>
     : <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>到着の記録前</span>
 
   return (
@@ -115,7 +117,9 @@ export function ReceiptPanel({ dealId, receipts, shippedOn, lines, today, readOn
               <button type="button" disabled={pending} className={ghost} onClick={() => setAsk('received')}>受領済みとして記録</button>
             </div></details> : <>
               <label className="text-[11px] text-[#84787D]">到着日<br /><input ref={dateInput} id="receipt-date" type="date" value={arrivedOn} min={shippedOn} max={today} onChange={e => setArrivedOn(e.target.value)} className={field} /></label>
-              <button type="button" disabled={pending || !hasIssuer || !rows.length || !arrivedOn || arrivedOn < shippedOn || arrivedOn > today} className={main} onClick={() => setAsk('request')}>到着を記録して確認を依頼</button>
+              <button type="button" disabled={pending || !hasIssuer || !rows.length || !arrivedOn || arrivedOn < shippedOn || arrivedOn > today} className={main} onClick={() => setAsk('request',{
+                kind:'receipt',latestId:receipts[0]?.id??null,arrivedOn,quantities:lines.map(l=>l.quantity)
+              })}>到着を記録して確認を依頼</button>
             </>}
           </div>
         )}
@@ -127,9 +131,11 @@ export function ReceiptPanel({ dealId, receipts, shippedOn, lines, today, readOn
           <div className="ux-prompt">
             <p className="text-[15px] font-bold">{{ request: `到着日 ${ymd(arrivedOn)} で顧客へ確認を依頼しますか？`, received: '顧客から受領の連絡がありましたか？', cancel: '確認依頼を取り消しますか？' }[ask]}</p>
             <p className="mt-1 text-[12.5px] text-[#84787D]">{{ request: '確認ページのリンクをメールで送ります。', received: '納品書を顧客へ送り、案件完了になります。', cancel: '送ったリンクは使えなくなります。' }[ask]}</p>
+            {reviewNote && <p role="status" className="ux-callout [overflow-wrap:anywhere]">{reviewNote}</p>}
+            {reviewError && <p role="alert" className="ux-callout">{reviewError}</p>}
             <div className="ux-actions">
               <button type="button" className={ghost} onClick={() => setAsk(null)}>やめる</button>
-              {ask === 'request' && <button type="button" className={dark} onClick={request}>依頼する</button>}
+              {ask === 'request' && <button type="button" className={dark} disabled={!reviewKey} onClick={request}>{linkOnly?'リンクを発行する':'依頼する'}</button>}
               {ask === 'received' && <button type="button" className={dark} onClick={() => decide('received')}>記録する</button>}
               {ask === 'cancel' && <button type="button" className={danger} onClick={() => decide('cancel')}>取り消す</button>}
             </div>

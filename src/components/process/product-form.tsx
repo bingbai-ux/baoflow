@@ -11,8 +11,15 @@ import type { OptionItem } from '@/lib/actions/product-master'
 import { saveProjectProduct, type ProjectProductInput } from '@/lib/actions/project-products'
 import { focusTask } from './task-checklist'
 import { productName } from '@/lib/process/product-name'
+import { ROLL_FIELDS, hasRollNotes, readRollField, freeSizeNote, replaceFreeSizeNote, updateRollField, validRollValue, invalidRollField } from '@/lib/process/roll-spec-notes'
+
+import { SpecFields } from './spec-fields'
+import { QUANTITY_UNITS, emptySpec, cleanSpec, filmFromInputs, specDetails, type PackageSpec, type QuantityUnit } from '@/lib/process/package-spec'
 
 export interface ProductFormValue {
+  unit: QuantityUnit | null
+  specification: PackageSpec | null
+  variantLabel: string
   l1: string | null; l2: string | null; l3: string | null; categoryNote: string
   material: string | null; materialNote: string
   print: string | null; printNote: string
@@ -26,6 +33,7 @@ export interface ProductFormValue {
 }
 
 export const EMPTY_PRODUCT: ProductFormValue = {
+  unit:'個',specification:null,variantLabel:'',
   l1: null, l2: null, l3: null, categoryNote: '', material: null, materialNote: '', print: null, printNote: '', accessories: [], accessoriesNote: '',
   sizeMode: 'undecided', w: '', h: '', d: '', dia: '', capacity: '', sizeNote: '', quantities: [], shippingMode: null, arranger: null, sample: false, food: false, memo: '',
 }
@@ -37,9 +45,14 @@ const GUIDE = [
   'サンプルと食品検査の要否を確認し、伝えたいことがあれば備考に記入します。',
   '保存する内容を確認します。直したい項目は「修正」から戻れます。',
 ]
-export type ProductSource = { mode: 'new' | 'copy' | 'edit'; sample?: boolean | null; food?: boolean | null }
+export type ProductSource = { alternative?: boolean; variantId?: string; revision?:string|null; unitLocked?:boolean; templateLocked?:boolean; mode: 'new' | 'copy' | 'edit'; sample?: boolean | null; food?: boolean | null }
 
 const QUICK_QUANTITIES = [500, 1000, 3000, 5000, 10000, 30000]
+const QUANTITY_PRESETS = [
+  { label: '小ロット比較', values: [500, 1000, 3000] },
+  { label: '標準比較', values: [5000, 10000, 20000] },
+  { label: '量産比較', values: [10000, 30000, 50000] },
+] as const
 const WHEEL_QUANTITIES = [100, 200, 300, 500, 800, 1000, 1500, 2000, 3000, 5000, 8000, 10000, 15000, 20000, 30000, 50000, 80000, 100000, 200000, 300000, 500000, 1000000]
 const CAPACITIES = ['100g', '200g', '250g', '500g', '1kg', '2kg', '5kg']
 const fmt = (n: number) => n.toLocaleString('ja-JP')
@@ -109,6 +122,7 @@ export function ProductForm({ dealId, productId, initial, source, catalog, optio
   source: ProductSource; title: string; onSaved: (name: string) => void; onCancel: () => void
 }) {
   const [part, setPart] = useState(0)
+  const [rollOpen, setRollOpen] = useState(false)
   const [all, setAll] = useState(false)
   const [touched, setTouched] = useState({ sample: false, food: false })
   const [f, setF] = useState<ProductFormValue>(initial)
@@ -125,6 +139,17 @@ export function ProductForm({ dealId, productId, initial, source, catalog, optio
     setF(s => ({ ...s, [k]: v }))
   }
   const dirty = !!manual.trim() || JSON.stringify(f) !== JSON.stringify(initial)
+  const rollSelected = hasRollNotes(f.sizeNote) || /フィルム|ロール|film|roll/i.test([f.l1, f.l2, f.l3, f.categoryNote].filter(Boolean).join(' '))
+  const showRoll = f.specification?.template==='film' || (f.specification===null && (rollOpen || rollSelected))
+  const unit = f.unit || '単位未選択'
+  const currentSpec = () => {
+    if(showRoll) return cleanSpec(filmFromInputs(f.specification??emptySpec('film'),f.sizeNote))
+    return f.specification ? cleanSpec(f.specification) : null
+  }
+  const chooseSpec = (spec:PackageSpec|null)=>{
+    setError(null)
+    setF(old=>({...old,specification:spec,unit:!source.unitLocked && spec?.template==='film'&&old.specification?.template!=='film'?null:old.unit}))
+  }
 
   const l1s = useMemo(() => catalog.filter(c => c.level === 1), [catalog])
   const l1 = l1s.find(c => c.name === f.l1)
@@ -138,6 +163,8 @@ export function ProductForm({ dealId, productId, initial, source, catalog, optio
 
   const payload = (): Omit<ProjectProductInput, 'request_id'> => ({
     deal_id: dealId, product_id: productId,
+    variant_id:source.variantId || null, spec_revision:source.revision || null, quantity_unit:f.unit,
+    alternative:!!source.alternative, variant_label:f.variantLabel.trim(), specification:f.specification,
     category_l1: f.l1, category_l2: f.l2, category_l3: f.l3, category_note: f.categoryNote.trim() || null,
     size_mode: f.sizeMode, width_mm: f.w.trim() || null, height_mm: f.h.trim() || null, depth_mm: f.d.trim() || null, diameter_mm: f.dia.trim() || null,
     capacity_text: f.capacity.trim() || null, size_note: f.sizeNote.trim() || null,
@@ -174,6 +201,8 @@ export function ProductForm({ dealId, productId, initial, source, catalog, optio
   const choice = (field: 'sample' | 'food') => field === 'food' ? (f.food ? '必要' : '必要ない') : (f.sample ? '頼む' : '頼まない')
   const review = [
     [
+      ...(source.alternative ? [['仕様名',f.variantLabel]]:[]),
+      ...(f.specification ? [['仕様の詳細',specDetails(f.specification).join(' ／ ')]]:[]),
       ['種類・形状', [f.l1, f.l2, f.l3, f.categoryNote].filter(Boolean).join(' ／ ')],
       ['素材・印刷', [f.material, f.materialNote, f.print, f.printNote].filter(Boolean).join(' ／ ')],
       ['付属品', [...f.accessories, f.accessoriesNote].filter(Boolean).join(' ／ ')],
@@ -181,7 +210,7 @@ export function ProductForm({ dealId, productId, initial, source, catalog, optio
         : sizeFields.filter(([k]) => f[k]).map(([k, t]) => `${t} ${f[k]}mm`).join(' × '), f.sizeNote].filter(Boolean).join(' ／ ')],
     ],
     [
-      ['見積数量', f.quantities.map(n => fmt(n) + '個').join(' ／ ') || '未選択・1つ以上必要です'],
+      ['見積数量', f.quantities.map(n => fmt(n) + unit).join(' ／ ') || '未選択・1つ以上必要です'],
       ['配送方法', f.shippingMode === 'air' ? '航空便' : f.shippingMode === 'sea' ? '船便' : '未定'],
       ['配送の手配', f.arranger === 'factory' ? '工場' : f.arranger === 'partner' ? '提携の配送業者' : '未定'],
     ],
@@ -207,6 +236,14 @@ export function ProductForm({ dealId, productId, initial, source, catalog, optio
   }
   const valid = (n: number) => {
     setError(null)
+    if (n===0 && source.alternative && !f.variantLabel.trim()){
+      setError('仕様を見分ける名前を入力してください。')
+      return correct(0,'variant-label')
+    }
+    if (n===1 && !f.unit) {
+      setQuantityError('見積数量の単位を選んでください。')
+      return correct(1,'quantity-unit')
+    }
     if (n === 1 && manual.trim()) {
       setQuantityError(current => current || '手入力した数量が未追加です。「この数量を追加」を押すか、入力欄を空にしてください。')
       return correct(1, 'manual-quantity')
@@ -214,6 +251,17 @@ export function ProductForm({ dealId, productId, initial, source, catalog, optio
     if (n === 1 && !f.quantities.length) {
       setQuantityError('見積を取りたい数量を1つ以上選んでください')
       return correct(1, 'manual-quantity')
+    }
+    const rollInvalid = invalidRollField(f.sizeNote)
+    if (n === 0 && rollInvalid) {
+      setError(rollInvalid.label + ' の入力を確認してください。未定なら空欄にできます。')
+      return correct(0, 'roll-field-' + rollInvalid.key)
+    }
+    if(n===0) {
+      try {currentSpec()} catch (e) {
+        setError(e instanceof Error ? e.message:'仕様を確認してください。')
+        return correct(0,'spec-sheet')
+      }
     }
     const invalid = sizeFields.find(([k]) => !numeric(f[k].trim()))
     if (n === 0 && invalid) {
@@ -224,7 +272,7 @@ export function ProductForm({ dealId, productId, initial, source, catalog, optio
   }
   const submit = () => {
     if (!valid(0) || !valid(1)) return
-    const body = payload(), key = JSON.stringify(body)
+    const body = {...payload(),specification:currentSpec()}, key = JSON.stringify(body)
     if (request.current?.key !== key) request.current = { key, id: crypto.randomUUID() } // 同じ内容の押し直しは同じ要求IDで送る（二重登録を防ぐ）
     startTransition(async () => {
       const res = await saveProjectProduct({ request_id: request.current!.id, ...body })
@@ -253,12 +301,14 @@ export function ProductForm({ dealId, productId, initial, source, catalog, optio
       </div>
       <div className="product-parts">
         {(part === 0 || all) && <>
-        <Section n={1} title="種類・形状・ディテール" hint="各項目で1つ選択">
+        {source.alternative&&<label className="block text-[13px]">仕様名<input id="variant-label" maxLength={80} className="spec-input" placeholder="例　12oz・両面コート" value={f.variantLabel} onChange={e=>set('variantLabel',e.target.value)}/></label>}
+        <SpecFields value={f.specification} locked={!!source.templateLocked} film={hasRollNotes(f.sizeNote)} change={chooseSpec}/>
+        {!source.alternative&&<Section n={1} title="種類・形状・ディテール" hint="各項目で1つ選択">
           <div><p className={groupTitle}>種類</p><Chips label="種類" options={l1s.map(c => c.name)} value={f.l1} onChange={v => setF(s => ({ ...s, l1: v, l2: null, l3: null }))} /></div>
           {f.l1 && l2s.length > 0 && <div><p className={groupTitle}>形状</p><Chips label="形状" options={l2s.map(c => c.name)} value={f.l2} onChange={v => setF(s => ({ ...s, l2: v, l3: null }))} /></div>}
           {f.l2 && l3s.length > 0 && <div><p className={groupTitle}>ディテール</p><Chips label="ディテール" options={l3s.map(c => c.name)} value={f.l3} onChange={v => set('l3', v)} /></div>}
           <label className="block text-[11px] text-[#84787D]"><span className="sr-only">種類・形状の自由記入</span><input placeholder="自由記入" value={f.categoryNote} onChange={e => set('categoryNote', e.target.value)} className={freeInput} /></label>
-        </Section>
+        </Section>}
 
         <Section n={2} title="素材・印刷・付属品" hint="素材・印刷は各1つ選択">
           <div><p className={groupTitle}>素材</p><Chips label="素材" options={opt('material', [f.material || ''])} value={f.material} onChange={v => set('material', v)} />
@@ -282,20 +332,65 @@ export function ProductForm({ dealId, productId, initial, source, catalog, optio
           </div>}
           {f.sizeMode === 'capacity' && <div><Chips label="入る量" options={[...CAPACITIES, ...(f.capacity && !CAPACITIES.includes(f.capacity) ? [f.capacity] : [])]} value={f.capacity || null} onChange={v => set('capacity', v || '')} />
             <label className="block text-[11px] text-[#84787D]"><span className="sr-only">入る量の自由記入</span><input value={CAPACITIES.includes(f.capacity) ? '' : f.capacity} onChange={e => set('capacity', e.target.value)} placeholder="自由記入（例: 350ml）" className={freeInput} /></label></div>}
-          <label className="block text-[11px] text-[#84787D]"><span className="sr-only">大きさの自由記入</span><input value={f.sizeNote} onChange={e => set('sizeNote', e.target.value)} placeholder="自由記入" className={freeInput} /></label>
+          <label className="block text-[11px] text-[#84787D]"><span className="sr-only">大きさの自由記入</span><textarea rows={2} value={freeSizeNote(f.sizeNote)} onChange={e => set('sizeNote', replaceFreeSizeNote(f.sizeNote, e.target.value))} placeholder="自由記入" className={freeInput + ' py-2'} /></label>
+          {!rollSelected && (!f.specification||showRoll) && <button type="button" className={chipOff} aria-expanded={showRoll} onClick={() => {
+            setRollOpen(!showRoll)
+            if(!showRoll) chooseSpec(emptySpec('film'))
+            else if(!source.templateLocked && !f.specification?.drawing && !f.specification?.extra.length) chooseSpec(null)
+          }}>{showRoll ? 'ロールフィルム仕様を閉じる' : 'ロールフィルム仕様を設定'}</button>}
+          {showRoll && <section aria-label="ロールフィルム仕様" className="rounded-card border border-[#E2E1DA] bg-[#FBFAF6] p-4 space-y-3">
+            <div><h5 className="text-[15px] font-bold">ロールフィルム仕様</h5>
+              <p className="mt-1 text-[12.5px] text-[#84787D]">候補を選ぶか数値を入力。未定は空欄のまま。巻き方向・テープ位置は図面と基準面を照合して確定します。</p>
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {ROLL_FIELDS.filter(field=>field.key!=='requestedUnit').map(field => {
+                const value = readRollField(f.sizeNote, field)
+                const change = (v: string) => set('sizeNote', updateRollField(f.sizeNote, field, v))
+                return <div key={field.key} id={'roll-field-' + field.key} tabIndex={-1} className="min-w-0 rounded-input border border-[#E2E1DA] bg-white p-3">
+                  <p className={groupTitle}>{field.label}</p>
+                  {field.options && <Chips label={field.label} options={[...field.options]} value={value || null} onChange={v => change(v || '')} />}
+                  {field.kind !== 'choice' && <label className="block"><span className="sr-only">{field.label}</span><input aria-invalid={!validRollValue(field, value)} inputMode={field.kind === 'integer' ? 'numeric' : field.kind === 'decimal' ? 'decimal' : 'text'} maxLength={1000} value={value} onChange={e => change(e.target.value)} placeholder="未定" className={input + ' mt-2'} /></label>}
+                  {!validRollValue(field, value) && <p className="stock-diff" role="alert">入力内容を確認してください。</p>}
+                </div>
+              })}
+            </div>
+            <p className="text-[12.5px] font-bold">見積単位は次の「数量・配送」で選びます。以前の補足欄に書いた希望単位は換算に使いません。</p>
+            <details><summary className="min-h-11 cursor-pointer font-bold">保存する仕様を確認</summary><pre className="whitespace-pre-wrap break-words font-body text-[12.5px]">{f.sizeNote || '未入力'}</pre></details>
+          </section>}
         </Section>
 
         </>}
         {(part === 1 || all) && <>
-        <Section n={4} title="数量" hint="個・必須・複数選択可">
+        <Section n={4} title="数量" hint={unit+'・必須・複数選択可'}>
+          <div role="group" id="quantity-unit" aria-label="見積数量の単位" tabIndex={-1} className="spec-tabs">
+            {QUANTITY_UNITS.map(u=><button type="button" key={u} disabled={!!source.unitLocked}
+              className="ux-secondary" aria-pressed={f.unit===u} onClick={()=>{
+                if(f.unit!==u && f.quantities.length&&f.unit) {
+                  setQuantityError('別単位に換算できません。選択した数量をすべて外してから単位を選び直してください。')
+                  return
+                }
+                set('unit',u);setQuantityError(null)
+              }}>{u}</button>)}
+          </div>
+          {source.unitLocked&&<p className="spec-caption">登録済みの単位は固定です。別単位なら「仕様案を追加」で登録できます。</p>}
           <p className="prod-note">数量別に見積を比較します。承認時に商品ごとに1つ選びます。合算されず、この登録だけで発注されることもありません。</p>
+          <div role="group" aria-label="数量比較セット" className="flex flex-wrap gap-2 mb-2">
+            {QUANTITY_PRESETS.map(preset => {
+              const added = preset.values.every(q => f.quantities.includes(q))
+              return <button key={preset.label} type="button" disabled={added || pending}
+                className={chipOff + ' disabled:opacity-50'} title={preset.values.map(fmt).join(' / ')}
+                onClick={() => set('quantities', [...new Set([...f.quantities, ...preset.values])].sort((a,b) => a-b))}>
+                {added ? '✓ ' : '＋ '}{preset.label} ({preset.values.map(fmt).join(' / ')})
+              </button>
+            })}
+          </div>
           <div role="group" aria-label="よく使う数量" className="flex flex-wrap gap-2">
             {QUICK_QUANTITIES.map(q => { const on = f.quantities.includes(q); return <button key={q} type="button" aria-pressed={on} onClick={() => set('quantities', on ? f.quantities.filter(x => x !== q) : [...f.quantities, q].sort((a, b) => a - b))} className={(on ? chipOn : chipOff) + ' tabular-nums'}>{fmt(q)}</button> })}
             <button type="button" aria-expanded={wheel} onClick={() => setWheel(v => !v)} className={chipOff}>{wheel ? 'スロットを閉じる' : 'スロットで選ぶ'}</button>
           </div>
           {wheel && <QuantityWheel taken={f.quantities} onPick={addQuantity} />}
           <div className="flex flex-wrap items-end gap-2">
-            <label className="block text-[11px] text-[#84787D]">数量を手で入力（個）<input inputMode="numeric" id="manual-quantity" aria-invalid={!!quantityError} aria-describedby={quantityError ? 'quantity-error':undefined}
+            <label className="block text-[11px] text-[#84787D]">数量を手で入力（{unit}）<input inputMode="numeric" id="manual-quantity" aria-invalid={!!quantityError} aria-describedby={quantityError ? 'quantity-error':undefined}
               value={manual} onChange={e => {setManual(e.target.value);setQuantityError(null)}} onKeyDown={e => {
                 if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); addManual() }
               }} placeholder="例: 12000" className={input + ' !w-[160px] tabular-nums'} /></label>
@@ -305,24 +400,25 @@ export function ProductForm({ dealId, productId, initial, source, catalog, optio
           <div aria-live="polite">
             <p className={groupTitle}>見積を取る数量 <span className="font-normal text-[#84787D] tabular-nums">{f.quantities.length}件</span></p>
             <ul aria-label="選んだ数量" className="flex flex-wrap gap-2">
-              {f.quantities.map(q => <li key={q} className="inline-flex items-center gap-1 rounded-full bg-[#D7EFFF] py-1 pl-3 pr-1 text-[13px] font-bold text-[#33566F] tabular-nums">{fmt(q)}個
+              {f.quantities.map(q => <li key={q} className="inline-flex items-center gap-1 rounded-full bg-[#D7EFFF] py-1 pl-3 pr-1 text-[13px] font-bold text-[#33566F] tabular-nums">{fmt(q)}{unit}
                 <button type="button" aria-label={`数量 ${fmt(q)} を外す`} onClick={() => set('quantities', f.quantities.filter(x => x !== q))} className="min-h-[36px] min-w-[36px] rounded-full text-[13px]">×</button></li>)}
               {!f.quantities.length && <li className="text-[12.5px] text-[#84787D]">未選択</li>}
             </ul>
           </div>
         </Section>
 
-        <Section n={5} title="配送" hint="方法と手配を各1つ選択・未定可">
+        {!source.alternative&&<Section n={5} title="配送" hint="方法と手配を各1つ選択・未定可">
           <div><p className={groupTitle}>配送方法</p><div role="group" aria-label="配送方法" className="flex flex-wrap gap-2">
             {([['sea', '船便'], ['air', 'エアー（航空便）']] as const).map(([k, t]) => <button key={k} type="button" aria-pressed={f.shippingMode === k} onClick={() => set('shippingMode', f.shippingMode === k ? null : k)} className={f.shippingMode === k ? chipOn : chipOff}>{t}</button>)}
           </div></div>
           <div><p className={groupTitle}>配送の手配</p><div role="group" aria-label="配送の手配" className="flex flex-wrap gap-2">
             {([['factory', '工場に頼む'], ['partner', '提携の配送業者に頼む']] as const).map(([k, t]) => <button key={k} type="button" aria-pressed={f.arranger === k} onClick={() => set('arranger', f.arranger === k ? null : k)} className={f.arranger === k ? chipOn : chipOff}>{t}</button>)}
           </div></div>
-        </Section>
+        </Section>}
 
         </>}
-        {(part === 2 || all) && <>
+        {(part === 2 || all) && source.alternative && <p className="prod-note">配送・サンプル・食品検査は商品共通です。元の商品から変更する場合は、商品編集を開いてください。</p>}
+        {(part === 2 || all) && !source.alternative && <>
         <Section n={6} title="サンプル・食品検査" hint="各1つ選択">
           <p className="prod-note">初期値もそのまま保存されます。保存済みは記録された値を示し、顧客の確認状況は工程3で管理します。</p>
           <div><p className={groupTitle}>サンプル<span className="prod-status">{stateOf('sample')}</span></p><div role="group" aria-label="サンプル" className="flex flex-wrap gap-2">

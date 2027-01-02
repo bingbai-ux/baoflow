@@ -5,12 +5,16 @@
 
 import { revalidatePath } from 'next/cache'
 import { createClient } from '@/lib/supabase/server'
+import { readPages } from '@/lib/supabase/read-pages'
 import { requireSalesAccess } from './deal-access'
 import { createCommunication } from './communications'
 import { defaultIssuerName } from './issuer-companies'
 import { askAi, aiReady, AI_NOT_CONFIGURED, loadAiModels } from '@/lib/ai/ai'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { headers } from 'next/headers'
+import { createHash } from 'node:crypto'
+import { dispatchTalk, talkStatus, type TalkReceipt } from '@/lib/process/talk-dispatch'
+import { outgoingText } from '@/lib/process/talk-content'
 import { stageLabel } from '@/lib/process/stages'
 import { replyDomain, replyToField } from '@/lib/process/reply-address'
 import type { CommChannel, DealCommunication } from '@/lib/types'
@@ -19,46 +23,60 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const CHANNELS: CommChannel[] = ['email', 'wechat', 'phone', 'memo', 'meeting']
 export type TalkParty = 'client' | 'factory'
 export interface TalkFactory { id: string; name: string; email: string | null; wechat: string | null }
-export interface TalkContext { clientEmail: string | null; clientContact: string | null; mailReady: boolean; aiReady: boolean; factories: TalkFactory[]; replyReady: boolean; linkReady: boolean }
-const TRANSLATION = /\n?-{3}\s*日本語訳\s*-{3}[\s\S]*$/ // AIの下書きに付く日本語訳（工場へは送らない）
+export interface TalkContext { deliveries?:TalkReceipt[]|null; contactId?:string|null; clientEmail: string | null; clientContact: string | null; mailReady: boolean; aiReady: boolean; factories: TalkFactory[]; replyReady: boolean; linkReady: boolean }
 
 /** トーク欄を開くときに要る情報（顧客の宛先と、メール・AIが使える状態か）。 */
 export async function getTalkContext(dealId: string): Promise<TalkContext> {
   const supabase = await createClient()
-  const [contact, factories] = await Promise.all([clientContact(supabase, dealId), dealFactories(supabase, dealId)])
-  return { clientEmail: contact?.email || null, clientContact: contact?.name || null, mailReady: !!process.env.RESEND_API_KEY && !!process.env.RFQ_MAIL_FROM, aiReady: aiReady(), factories, replyReady: !!replyDomain(), linkReady: !!process.env.SUPABASE_SERVICE_ROLE_KEY && !!process.env.NEXT_PUBLIC_APP_URL }
+  if(!UUID.test(dealId)||await requireSalesAccess(supabase))throw Error('営業・管理者のみ確認できます')
+  const [contact, factories, deliveries] = await Promise.all([clientContact(supabase, dealId), dealFactories(supabase, dealId), talkStatus(supabase,dealId)])
+  return { deliveries, contactId:contact?.id||null, clientEmail: contact?.email || null, clientContact: contact?.name || null, mailReady: !!process.env.RESEND_API_KEY && !!process.env.RFQ_MAIL_FROM && !!process.env.SUPABASE_SERVICE_ROLE_KEY, aiReady: aiReady(), factories, replyReady: !!replyDomain(), linkReady: !!process.env.SUPABASE_SERVICE_ROLE_KEY && !!process.env.NEXT_PUBLIC_APP_URL }
 }
 
 /** この案件で見積をもらっている工場（トーク欄からメールを送れる相手）。 */
 async function dealFactories(supabase: Awaited<ReturnType<typeof createClient>>, dealId: string): Promise<TalkFactory[]> {
-  const quotes = await supabase.from('deal_quotes').select('factory_id').eq('deal_id', dealId).not('factory_id', 'is', null)
+  // A factory present only on an older page must still count when deciding
+  // whether an unlabelled conversation could contain another factory's costs.
+  const quotes = await readPages((from,to)=>supabase.from('deal_quotes').select('id,factory_id',{count:'exact'})
+    .eq('deal_id',dealId).not('factory_id','is',null).order('id').range(from,to))
   if (quotes.error) throw new Error('Factories could not be loaded')
-  const ids = [...new Set((quotes.data || []).map(q => q.factory_id as string))]
-  if (!ids.length) return []
-  const rows = await supabase.from('factories').select('id, factory_name, contact_email, wechat').in('id', ids)
-  if (rows.error) throw new Error('Factories could not be loaded')
-  return (rows.data || []).map(f => ({ id: f.id, name: f.factory_name, email: (f.contact_email || '').trim() || null, wechat: (f.wechat || '').trim() || null })).sort((a, b) => a.name.localeCompare(b.name))
+  const ids = [...new Set(quotes.rows.map(q=>q.factory_id as string))]
+  const result:TalkFactory[]=[]
+  for(let i=0;i<ids.length;i+=80){
+    const requested=ids.slice(i,i+80)
+    const {rows,error}=await readPages((from,to)=>supabase.from('factories')
+      .select('id,factory_name,contact_email,wechat',{count:'exact'}).in('id',requested).order('id').range(from,to))
+    if(error||rows.length!==requested.length||rows.some(row=>!requested.includes(row.id)))
+      throw new Error('Factory contacts could not be verified')
+    for(const f of rows)result.push({id:f.id,name:f.factory_name,email:f.contact_email?.trim()||null,wechat:f.wechat?.trim()||null})
+  }
+  return result.sort((a,b)=>a.name.localeCompare(b.name)||a.id.localeCompare(b.id))
 }
 
-async function clientContact(supabase: Awaited<ReturnType<typeof createClient>>, dealId: string): Promise<{ name: string | null; email: string | null } | null> {
+async function clientContact(supabase: Awaited<ReturnType<typeof createClient>>, dealId: string): Promise<{ id:string; name: string | null; email: string | null } | null> {
   const deal = await supabase.from('deals').select('client_id, contact_id').eq('id', dealId).limit(1)
   if (deal.error) throw new Error('Deal could not be loaded')
   const d = deal.data?.[0]
   if (!d?.client_id) return null
-  const contacts = await supabase.from('client_contacts').select('id, name, email, is_primary, created_at').eq('client_id', d.client_id)
-  if (contacts.error) throw new Error('Contacts could not be loaded')
-  const rows = (contacts.data || []).filter(c => !d.contact_id || c.id === d.contact_id).sort((a, b) => Number(!!b.is_primary) - Number(!!a.is_primary) || String(a.created_at).localeCompare(String(b.created_at)))
+  const contacts=await readPages((from,to)=>{
+    const query=supabase.from('client_contacts').select('id,name,email,is_primary,created_at',{count:'exact'})
+      .eq('client_id',d.client_id)
+    return (d.contact_id?query.eq('id',d.contact_id):query).order('id').range(from,to)
+  })
+  if(contacts.error)throw new Error('Contacts could not be loaded')
+  const rows=contacts.rows.filter(c=>!d.contact_id||c.id===d.contact_id).sort((a,b)=>
+    Number(!!b.is_primary)-Number(!!a.is_primary)||String(a.created_at).localeCompare(String(b.created_at))||a.id.localeCompare(b.id))
   const c = rows[0]
-  return c ? { name: c.name, email: (c.email || '').trim() || null } : null
+  return c ? { id:c.id, name: c.name, email: (c.email || '').trim() || null } : null
 }
 
 /**
  * トークを1件足す。
- * - from 'staff' + send=true: 顧客（または factoryId の工場）へメールで送り、送れたときだけ記録する（送れなかったら何も残さずエラーを返す）
+ * - from 'staff' + send=true: 顧客・工場への送付を先に予約する。受付後だけトークと履歴に記録し、不明なら再送を止める
  * - from 'staff' + send=false: 自分が送った・話した内容の記録だけ
  * - from 'client' / 'factory': 相手から受け取った連絡の記録
  */
-export async function postTalk(dealId: string, input: { from: 'staff' | TalkParty; party: TalkParty; channel: CommChannel; body: string; subject?: string; send?: boolean; factoryId?: string; recipient?: string; requestId?: string }): Promise<{ error: string | null; row?: DealCommunication }> {
+export async function postTalk(dealId: string, input: { from: 'staff' | TalkParty; party: TalkParty; channel: CommChannel; body: string; subject?: string; send?: boolean; factoryId?: string; recipient?: string; requestId?: string; noticeSource?:string; contactId?:string|null; recipientName?:string|null; revision?:number }): Promise<{ error: string | null; row?: DealCommunication }> {
   if (!UUID.test(dealId || '')) return { error: '案件が見つかりません' }
   const body = (input.body || '').trim()
   if (!body) return { error: '本文を入力してください' }
@@ -67,20 +85,24 @@ export async function postTalk(dealId: string, input: { from: 'staff' | TalkPart
   const supabase = await createClient()
   const accessError = await requireSalesAccess(supabase)
   if (accessError) return { error: accessError }
-  const deal = await supabase.from('deals').select('deal_name, deal_code, client_name_text').eq('id', dealId).limit(1)
+  const deal = await supabase.from('deals').select('deal_name, deal_code, client_name_text, client_id').eq('id', dealId).limit(1)
   if (deal.error || !deal.data?.[0]) return { error: '案件が見つかりません' }
   let subject = (input.subject || '').trim().slice(0, 200) || null
-  let factoryName: string | null = null
+  let recipientName: string | null = null
 
   if (input.send && (input.from !== 'staff' || !UUID.test(input.requestId || ''))) return { error: '送信内容をもう一度確認してください' }
   if (input.from === 'staff' && input.send) {
     if (input.channel !== 'email') return { error: 'メールで送るときは、手段をメールにしてください' }
     if (!process.env.RESEND_API_KEY || !process.env.RFQ_MAIL_FROM) return { error: 'メール送信の設定がありません。管理者に連絡してください。' }
+    const outgoing=outgoingText(input.party,body)
+    if(outgoing.error)return {error:outgoing.error}
     const issuerName = await defaultIssuerName()
     let to: string, text: string
     if (input.party === 'client') {
       const contact = await clientContact(supabase, dealId)
       if (!contact?.email) return { error: '顧客の担当者のメールアドレスが未登録です。取引先の画面で登録してください。' }
+      if(contact.id!==input.contactId)return {error:'担当者が変わりました。再読み込みして確認してください。'}
+      recipientName=contact.name
       to = contact.email
       subject = subject || `${deal.data[0].deal_name || deal.data[0].deal_code || ''} の件`
       text = `${deal.data[0].client_name_text || ''} ${contact.name || 'ご担当者'} 様\n\n${body}\n\n(bao) ${issuerName}`
@@ -89,14 +111,26 @@ export async function postTalk(dealId: string, input: { from: 'staff' | TalkPart
       const factory = (await dealFactories(supabase, dealId)).find(f => f.id === input.factoryId)
       if (!factory) return { error: '送り先の工場を選んでください' }
       if (!factory.email) return { error: `${factory.name} のメールアドレスが未登録です。工場の画面で登録してください。` }
-      const cn = body.replace(TRANSLATION, '').trim()
+      const cn = outgoing.text
       if (!cn) return { error: '本文を入力してください' }
       to = factory.email
       subject = subject || `[BAO] ${deal.data[0].deal_code || ''}`
       text = `${cn}\n\n(bao) ${issuerName}`
-      factoryName = factory.name
+      recipientName = factory.name
     }
     if (to !== input.recipient) return { error: '宛先が変わりました。画面を更新し、宛先を確認してください。送信していません。' }
+    if(!input.requestId||input.recipientName!==recipientName||!Number.isSafeInteger(input.revision))return {error:'送信内容を再確認してください。'}
+    if(input.noticeSource!==undefined&&!UUID.test(input.noticeSource))return {error:'引き継ぎを再確認してください。'}
+    const d=deal.data[0]
+    const letter={
+      party:input.party,factoryId:input.party==='factory'?input.factoryId:null,contactId:input.party==='client'?input.contactId:null,
+      name:recipientName,recipient:to,noticeSource:input.noticeSource??null,revision:input.revision,dealCode:d.deal_code,dealName:d.deal_name,
+      company:d.client_name_text,clientId:d.client_id,body,
+      subject:input.party==='factory'?`${recipientName} あて「${subject}」`:subject,
+      fingerprint:createHash('sha256').update(JSON.stringify([dealId,input.party,to,subject,text,body,input.noticeSource??null])).digest('hex'),
+    }
+    // Preserve the transport's idempotency key and failure classification.
+    const delivery=await dispatchTalk(supabase,createAdminClient(),dealId,input.requestId,letter,async fetch=>{
     let sent = false
     try {
       const res = await fetch('https://api.resend.com/emails', {
@@ -106,9 +140,18 @@ export async function postTalk(dealId: string, input: { from: 'staff' | TalkPart
       if (res.ok) { const out = await res.json(); sent = typeof out.id === 'string' && !!out.id }
     } catch { return { error: '送信結果を確認できません。再送前に送信記録を確認してください。' } }
     if (!sent) return { error: 'メールを送れませんでした。宛先を確認して、もう一度お試しください。' }
+    return {error:null}
+    })
+    revalidatePath(`/deals/${dealId}`)
+    if(delivery.error||!delivery.messageId)return {error:delivery.error||'再送せず、記録を確認してください。'}
+    const {data:row,error}=await supabase.from('deal_communications').select('*')
+      .eq('id',delivery.messageId).eq('deal_id',dealId).single()
+    if(error||!row)return {error:'メールは受付済みです。再送せず、画面を更新して記録を確認してください。'}
+    return {error:null,row:row as DealCommunication}
   }
-  const r = await createCommunication(dealId, { channel: input.channel, author_role: input.from === 'staff' ? 'staff' : input.from, subject: factoryName ? `${factoryName} あて${subject ? `「${subject}」` : ''}` : subject ?? (input.from === 'staff' ? `${input.party === 'client' ? '顧客' : '工場'}あて` : null), body })
-  if (r.error || !r.data) return { error: input.send ? `メールは送りましたが、トーク欄に残せませんでした（${r.error || '不明'}）` : r.error || '記録できませんでした' }
+  const r = await createCommunication(dealId, { channel: input.channel, author_role: input.from === 'staff' ? 'staff' : input.from,
+    subject: subject ?? (input.from === 'staff' ? `${input.party === 'client' ? '顧客' : '工場'}あて` : null), body })
+  if (r.error || !r.data) return { error: r.error || '記録できませんでした' }
   revalidatePath(`/deals/${dealId}`)
   return { error: null, row: r.data }
 }
@@ -174,36 +217,65 @@ export async function loadTalkLink(token: string): Promise<TalkLinkView> {
   return { status, dealCode, factoryName }
 }
 
-/** 工場がファイルを置く前に、置き場所をサーバーが決めて、1回だけ使える許可を渡す。 */
-export async function prepareTalkUpload(token: string, file: { name: string; type: string; size: number }): Promise<{ error: string | null; path?: string; uploadToken?: string }> {
-  const link = await linkByToken(token)
-  if (link.status !== 'active' || !link.dealId) return { error: '此页面已失效（このページは使えなくなりました）' }
-  if (!file?.name || !FILE_TYPES.test(file.type || '') || !Number.isFinite(file.size) || file.size <= 0 || file.size > FILE_MAX) return { error: `${file?.name || ''}: 仅支持图片、视频、PDF，每个 25MB 以内（画像・動画・PDF、1件 25MB まで）` }
-  const admin = createAdminClient()
-  if (!admin) return { error: '系统尚未配置（設定がありません）' }
-  const path = `${link.dealId}/${crypto.randomUUID()}_${file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-120) || 'file'}`
-  const signed = await admin.storage.from('deal-images').createSignedUploadUrl(path)
-  if (signed.error || !signed.data?.token) return { error: '上传失败，请重试（アップロードの準備に失敗しました）' }
-  return { error: null, path, uploadToken: signed.data.token }
+export type TalkUpload={name:string;type:string;size:number;digest:string}
+type UploadSlot={id:string;path:string;stored:boolean}
+type Ticket={path:string;uploadToken:string|null}
+const invalid='此页面已失效或内容不一致（返信期限、案件、前回の送信内容を確認してください）'
+const mismatch='文件有误，请检查原件（添付の原本を確認してください）'
+const uncertain='未确认结果，请保持内容不变并重试（結果が未確認です。同じ内容で再試行してください）'
+
+async function replyPlan(token:string,id:string,body:string,files:TalkUpload[]){
+  if(typeof token!=='string'||!TOKEN.test(token)||typeof id!=='string'||!/^[0-9a-f-]{36}$/.test(id)||
+     typeof body!=='string'||body.length>4000||!Array.isArray(files)||files.length>5||(!files.length&&!body.trim()))
+    return {error:invalid}
+  if(files.some(f=>!f||typeof f.name!=='string'||!f.name.trim()||f.name.length>200||/[\p{Cc}\p{Cf}\\/]/u.test(f.name)||
+     typeof f.type!=='string'||!FILE_TYPES.test(f.type)||!Number.isSafeInteger(f.size)||f.size<=0||f.size>FILE_MAX||
+     typeof f.digest!=='string'||!/^[0-9a-f]{64}$/.test(f.digest)))
+    return {error:'仅支持图片、视频、PDF，每个 25MB 以内（画像・動画・PDF、1件 25MB まで）'}
+  const db=createAdminClient()
+  if(!db)return {error:'系统尚未配置（設定がありません）'}
+  const inputs={p_token:token,p_request:id,p_body:body.trim(),
+    p_files:files.map(({name,type,size,digest})=>({name,type,size,digest}))}
+  const {data,error}=await db.rpc('phase1_prepare_reply',inputs)
+  if(error||!data||typeof data.complete!=='boolean'||!Array.isArray(data.slots))
+    return {error:error?.code==='P0001'?invalid:uncertain}
+  const slots=data.slots as UploadSlot[]
+  if(slots.length!==(data.complete?0:files.length)||slots.some(s=>!s||typeof s.stored!=='boolean'||
+    !/^[a-f0-9-]{36}\/link\/[a-f0-9-]{36}$/.test(s.path)||!s.path.endsWith('/'+s.id)))return {error:mismatch}
+  return {db,inputs,slots,complete:Boolean(data.complete)}
 }
 
-/** 工場の書き込みをトーク欄に入れる。 */
-export async function postFactoryTalk(token: string, body: string, files: Array<{ name: string; type: string; size: number; path: string }>): Promise<{ error: string | null }> {
-  const link = await linkByToken(token)
-  if (link.status !== 'active' || !link.dealId) return { error: '此页面已失效（このページは使えなくなりました）' }
-  const text = (body || '').trim()
-  if (!text && !files?.length) return { error: '请输入内容（本文を入力してください）' }
-  if (text.length > 4000 || (files || []).length > 5) return { error: '内容过长或文件过多（本文は4,000文字、ファイルは5件まで）' }
-  const admin = createAdminClient()
-  if (!admin) return { error: '系统尚未配置（設定がありません）' }
-  const pathOk = new RegExp(`^${link.dealId}/[0-9a-f-]{36}_[A-Za-z0-9._-]{1,120}$`, 'i')
-  const rows = []
-  for (const f of files || []) {
-    if (typeof f?.path !== 'string' || !pathOk.test(f.path)) return { error: '文件有误（ファイルを確認してください）' }
-    rows.push({ name: String(f.name || 'file').slice(0, 200), type: String(f.type || ''), size: Math.round(Number(f.size) || 0), storage_path: f.path, url: admin.storage.from('deal-images').getPublicUrl(f.path).data.publicUrl })
+/** Private, write-only tickets, bound to one link, request, file digest and ordinal. */
+export async function prepareTalkUpload(token:string,id:string,body:string,files:TalkUpload[]):Promise<{
+  error:string|null;tickets?:Ticket[];complete?:boolean
+}>{
+  const plan=await replyPlan(token,id,body,files)
+  if(!plan.db)return {error:plan.error||invalid}
+  const tickets:Ticket[]=[]
+  for(const {path,stored} of plan.slots){
+    if(stored){tickets.push({path,uploadToken:null});continue}
+    const signed=await plan.db.storage.from('bao-case-files').createSignedUploadUrl(path,{upsert:false})
+    if(signed.error||!signed.data?.token)return {error:uncertain}
+    tickets.push({path,uploadToken:signed.data.token})
   }
-  const h = await headers()
-  const { error } = await admin.rpc('post_talk_link', { p_token: token, p_body: text, p_files: rows, p_ip: (h.get('x-forwarded-for') || '').split(',')[0].trim() || null, p_ua: h.get('user-agent') })
-  if (error) { console.error('[talk-link] 書き込みを残せませんでした', error.message); return { error: '发送失败，请重试（送信できませんでした）' } }
-  return { error: null }
+  return {error:null,tickets,complete:plan.complete}
+}
+
+export async function postFactoryTalk(token:string,id:string,body:string,files:TalkUpload[]):Promise<{error:string|null}>{
+  const plan=await replyPlan(token,id,body,files)
+  if(!plan.db)return {error:plan.error||invalid}
+  if(plan.complete)return {error:null}
+  for(const [i,slot] of plan.slots.entries()){
+    if(!slot.stored)return {error:uncertain}
+    const file=await plan.db.storage.from('bao-case-files').download(slot.path)
+    if(file.error||!file.data)return {error:uncertain}
+    if(file.data.size!==files[i].size||
+      createHash('sha256').update(new Uint8Array(await file.data.arrayBuffer())).digest('hex')!==files[i].digest)
+      return {error:mismatch}
+  }
+  const h=await headers()
+  const {data,error}=await plan.db.rpc('phase1_post_reply',{...plan.inputs,
+    p_ip:(h.get('x-forwarded-for')||'').split(',')[0].trim().slice(0,60)||null,p_ua:h.get('user-agent')?.slice(0,200)||null})
+  if(error||data!==true)return {error:uncertain}
+  return {error:null}
 }

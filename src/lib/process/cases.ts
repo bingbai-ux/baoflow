@@ -1,4 +1,6 @@
+import {orderWork,type OrderMatrix} from './order-work'
 import { financeNextAction, type FinanceEvidence } from '@/lib/deals/finance-next-action'
+import { loadHandoffSummaries } from '@/lib/handoffs/load'
 import { readPages } from '@/lib/supabase/read-pages'
 import type { createClient } from '@/lib/supabase/server'
 import { approvedAmount, caseAction, invalidDocumentQuotes } from '@/lib/deals/case-workspace'
@@ -8,7 +10,7 @@ import type { SimpleStatus } from '@/lib/types'
 import { inventoryProgress, invoiceTotal, isComplete, nextWork, workStage, rfqProgress, partnerTask, type RfqEvidence } from './work'
 
 type RecordState = { expires_at?:string; arrived_on?:string | null; round?:number; seq?:number; status: string; send_status?: string | null; created_at: string }
-type Invoice = RecordState & { total: string | null }
+type Invoice = RecordState & { total: string | null;settlement?:string|null }
 type Quote = Parameters<typeof hasFactoryPrice>[0] & {
   status: string; variant_id: string | null; selling_price_jpy: number | null; total_billing_jpy: number | null; total_billing_tax_jpy: number | null
 }
@@ -45,7 +47,7 @@ const projection = `
   deal_products(id,sample_required,food_inspection_required,deal_product_variants(id)),
   deal_quotes(variant_id,status,quantity,factory_unit_price_usd,selling_price_jpy,total_billing_jpy,total_billing_tax_jpy),
   rfq_requests(id,status,rfq_factory_invitations(invitation_sent_at,responded_at,rfq_email_receipts(status))),documents(document_type),customer_confirmations(status,send_status,expires_at,created_at),
-  price_offers(round,status,send_status,expires_at,created_at),order_agreements(seq,status,send_status,expires_at,created_at,total:snapshot->>total_jpy),
+  price_offers(round,status,send_status,expires_at,created_at),order_agreements(seq,status,send_status,expires_at,created_at,total:snapshot->>total_jpy,settlement:snapshot->>settlement),
   client_document_packets(status),
   deal_intakes(pattern,template_received_at,template_sent_at,artwork_received_at,artwork_sent_at,factory_ok_at,prepay_paid_on,production_started_at),
   production_sample_rounds(round,completed_at,shared_at,result),deal_productions(started_on,finished_at,due_on,transit_days),inbound_shipments(status),
@@ -97,7 +99,7 @@ export async function loadClientActivity(db: Database) {
   return summary
 }
 
-function caseRow(row: RawCase, hold?: ReturnType<typeof financeNextAction>) {
+function caseRow(row: RawCase, hold?: ReturnType<typeof financeNextAction>, matrix?:OrderMatrix) {
   const { client_document_packets: _packets, sales_user, deal_products, deal_quotes, rfq_requests, documents, customer_confirmations,
     price_offers: _offers, order_agreements: _agreements, deal_intakes, deal_productions, deal_shipments, deal_receipts: _receipts, production_sample_rounds, inbound_shipments, ...deal } = row
   const amount = approvedAmount(deal_quotes)
@@ -126,19 +128,22 @@ function caseRow(row: RawCase, hold?: ReturnType<typeof financeNextAction>) {
     packed: !!deal_shipments?.packed_at, inbound: inventoryProgress(inbound_shipments),
     ...events, confirmation: latest(customer_confirmations),
   }
-  const work = nextWork(deal.simple_status, legacy, facts)
+  const regular = nextWork(deal.simple_status,legacy,facts)
+  const work = matrix ? orderWork(deal.simple_status,amount.count,matrix.orders,regular,facts) : regular
+  const done = matrix ? deal.simple_status==='delivered' && !hold : isComplete(deal.simple_status,facts)
   const action = hold ? { ...hold, party:'us' as const } : work
   return {
     ...deal, owner: sales_user?.display_name || null, amount, action,
+    productCount: deal_products.length, financialHold: !!hold, fundsAtRisk: hold?.funds === true,
     invoice: invoice ? { total: invoiceTotal(invoice.total) } : null,
-    complete: isComplete(deal.simple_status, facts), stage: workStage(deal.process_stage, work),
+    complete: done, stage: workStage(deal.process_stage, work),
     inbound: facts.inbound,
-    partner: partnerTask(action.party, action.step, facts),
+    partner: matrix?null:partnerTask(action.party, action.step, facts),
     delivery: {
       dueOn: deal_productions?.due_on, transitDays: deal_productions?.transit_days,
       shipped: facts.shipped || deal.simple_status === 'shipped', shippedOn:deal_shipments?.shipped_on,
       inspectionDays:deal_shipments?.inspection_days, inspectionRequired:deal_products.some(p=>p.food_inspection_required),
-      arrived:!!facts.receipt, arrivedOn:facts.receipt?.arrived_on, complete:isComplete(deal.simple_status, facts),
+      arrived:!!facts.receipt, receiptConfirmed:facts.receipt?.status==='received', arrivedOn:facts.receipt?.arrived_on, complete:done,
     },
   }
 }
@@ -166,20 +171,52 @@ export async function loadClientHistory(db: Database, client: string) {
   })
 }
 
-export async function loadCases(db: Database, filter: {client?: string; includeArchive?: boolean} = {}) {
-  const rows = await readCases(db,filter)
+async function withFinance(db: Database, rows: RawCase[]) {
   // 旧方式で顧客に共有した案件だけ、詳細と同じ承認・入金確認を優先する。
   // 帳票内容や入金明細は画面へ渡さず、同時照会数も抑える。
   const holds = new Map<string,ReturnType<typeof financeNextAction>>()
-  const active = rows.filter(r => r.client_document_packets.some(p => p.status === 'active'))
-  for (let start=0; start<active.length; start+=6) {
-    await Promise.all(active.slice(start,start+6).map(async row => {
-      const {data,error} = await db.rpc('staff_client_finance_summary',{p_deal_id:row.id})
-      if (error || !Array.isArray(data) || !data.some(p => p.status === 'active')) {
+  const typed=rows.filter(r=>r.order_agreements.some(a=>a.status==='agreed'&&a.settlement==='portal'))
+  const current=new Map<string,OrderMatrix>()
+  for(let i=0;i<typed.length;i+=200){
+    const batch=typed.slice(i,i+200)
+    const ids=batch.map(r=>r.id)
+    const {error,data}=await db.rpc('phase1_order_matrix',{p_deal_ids:ids})
+    if(error||!data)throw new Error('契約ごとの発注状況を確認できません')
+    for(const row of batch){
+      const id=row.id
+      const record=data[id] as OrderMatrix
+      if(!Array.isArray(record?.orders)||!Array.isArray(record?.finance)||!record.finance.length)throw new Error('発注条件が更新されました。再読み込みしてください')
+      const signed=row.order_agreements.find(a=>a.status==='agreed'&&a.settlement==='portal')
+      holds.set(id,financeNextAction(record.finance,row.simple_status==='delivered' ? signed?.total??null : undefined))
+      current.set(id,record)
+    }
+  }
+  const active = rows.filter(r => !current.has(r.id)&&r.client_document_packets.some(p => p.status === 'active'))
+  for (let start=0; start<active.length; start+=200) {
+    const ids=active.slice(start,start+200).map(row=>row.id)
+    const {data,error}=await db.rpc('phase1_shared_finance',{p_deal_ids:ids})
+    for(const id of ids){
+      const records=data?.[id]
+      if(error||!Array.isArray(records)||!records.length||records.some(r=>!r||r.status!=='active'||
+        !['quotation','invoice'].includes(r.document_type)||typeof r.current_price!=='boolean'||
+        (r.document_type==='invoice'&&(!/^\d+$/.test(r.upfront_jpy)||!/^-?\d+$/.test(r.payment_totals?.net_jpy))))){
         throw new Error('共有済みの帳票と承認の状況を確認できませんでした')
       }
-      holds.set(row.id,financeNextAction(data as FinanceEvidence[]))
-    }))
+      holds.set(id,financeNextAction(records as FinanceEvidence[]))
+    }
   }
-  return rows.map(row => caseRow(row,holds.get(row.id)))
+  return rows.map(row => caseRow(row,holds.get(row.id),current.get(row.id)))
+}
+
+// Notifications and sales analysis do not need dates, assignments or extra requests.
+export async function loadCases(db: Database, filter: {client?: string; includeArchive?: boolean} = {}) {
+  return withFinance(db,await readCases(db,filter))
+}
+
+export async function loadCaseWorkspace(db: Database) {
+  const raw = await readCases(db,{})
+  const [rows, schedule] = await Promise.all([
+    withFinance(db,raw), loadHandoffSummaries(db,raw.map(r => r.id)),
+  ])
+  return { rows, handoffs:schedule.rows, handoffError:schedule.error, asOf:Date.now() }
 }

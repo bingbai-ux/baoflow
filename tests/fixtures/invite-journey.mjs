@@ -15,21 +15,33 @@ create type user_role as enum ('sales','admin','client','factory','logistics');
 create table auth.users(id uuid primary key,email text,email_confirmed_at timestamptz);
 create table clients(id uuid primary key,company_name text,short_name text);
 create table factories(id uuid primary key,factory_name text,name_cn text);
-create table logistics_partners(id uuid primary key,name text);
+create table logistics_partners(id uuid primary key,company_name text,partner_kind text default 'warehouse',is_active boolean default true);
+create table inbound_shipment_items(id uuid,shipment_id uuid,item_id uuid,item_name text,expected_quantity int);
+create table shipment_request_items(id uuid,request_id uuid,item_id uuid,quantity int);
 create table profiles(id uuid primary key,role user_role,email text,display_name text,client_id uuid references clients(id),factory_id uuid references factories(id),logistics_partner_id uuid references logistics_partners(id));
 create table external_forms(id uuid primary key,form_type text,token text unique,status text,cancelled_at timestamptz,expires_at timestamptz,context jsonb,submitted_at timestamptz,submitted_by_email text,related_id uuid,submission_data jsonb);
-create table inventory_items(id uuid primary key,client_id uuid references clients(id),item_name text,item_code text,unit text,quantity_on_hand int,cartons_on_hand int,updated_at timestamptz);
+create table inventory_items(id uuid primary key,client_id uuid references clients(id),item_name text,item_code text,unit text,quantity_on_hand int,cartons_on_hand int,updated_at timestamptz,thumbnail_url text,warehouse_name text,location_note text);
 create table factory_purchase_orders(id uuid primary key,factory_id uuid);
-create table inventory_transactions(id uuid,item_id uuid,tx_type text,occurred_on date,created_at timestamptz);
-create table inbound_shipments(id uuid,client_id uuid,created_at timestamptz);
-create table shipment_requests(id uuid,client_id uuid,created_at timestamptz);
+create table inventory_transactions(id uuid,item_id uuid,tx_type text,occurred_on date,created_at timestamptz,quantity_delta int,destination text,note text);
+create table inbound_shipments(id uuid,client_id uuid,created_at timestamptz,deal_id uuid,shipment_no text,tracking_number text,eta_date date,status text);
+create table shipment_requests(id uuid,client_id uuid,created_at timestamptz,request_no text,destination_name text,status text,desired_date date);
+grant select on inbound_shipment_items,shipment_request_items to authenticated;
+alter table inbound_shipment_items enable row level security;
+alter table shipment_request_items enable row level security;
+-- This invite fixture includes stock, no active cases.
+create function portal_my_deals() returns jsonb language sql as $$select '[]'::jsonb$$;
+-- This invitation fixture contains no deals or shared documents.
+create function phase1_shipping_queue(text,uuid) returns jsonb language sql as $$select '[]'::jsonb$$;
+create function phase1_customer_documents(boolean) returns table(id uuid,company_id uuid,deal_id uuid,
+  stage text,status text,created_at timestamptz) language sql as $$
+  select null::uuid,null::uuid,null::uuid,null::text,null::text,null::timestamptz where false $$;
 grant usage on schema public,auth to anon,authenticated;
 grant update on profiles,external_forms to authenticated;
 grant select on profiles,clients,factories,logistics_partners,inventory_items,factory_purchase_orders,inventory_transactions,inbound_shipments,shipment_requests,external_forms to authenticated;
 alter table profiles enable row level security;create policy read_own_profile on profiles for select to authenticated using(id=auth.uid());`
 await db.exec(schema)
 function extractFunction(file,name){const source=readFileSync(new URL('../../supabase/migrations/'+file,import.meta.url),'utf8');const start=source.indexOf('create or replace function public.'+name+'(');if(start<0)throw Error('Missing local fixture function');return source.slice(start,source.indexOf('$$;',source.indexOf('as $$',start))+3)}
-for(const fn of ['is_staff','is_logistics','my_client_id'])await db.exec(extractFunction('034_role_based_rls.sql',fn))
+for(const fn of ['is_staff','is_logistics','my_client_id','current_app_role'])await db.exec(extractFunction('034_role_based_rls.sql',fn))
 await db.exec(extractFunction('036_portal_extensions.sql','my_factory_id'))
 await db.exec(extractFunction('032_external_forms_anon_rpc.sql','ext_form_by_token'))
 await db.exec('revoke all on function ext_form_by_token(text) from public;grant execute on function ext_form_by_token(text) to anon,authenticated;')
@@ -45,6 +57,15 @@ const factoryPolicyStart=factorySource.indexOf('create policy "factory_read_own"
 await db.exec(factorySource.slice(factoryPolicyStart,factorySource.indexOf(';',factoryPolicyStart)+1))
 await db.exec('create policy factory_read_own_order on factory_purchase_orders for select to authenticated using(factory_id=public.my_factory_id());')
 
+await db.exec(readFileSync(new URL('../../supabase/migrations/20261230110000_phase1_warehouse_scope.sql',import.meta.url),'utf8'))
+
+// Columns added by the separate unit migration. This suite isolates invitation and portal access.
+await db.exec(`alter table inventory_items add column if not exists cartons_verified boolean;
+  alter table inbound_shipment_items add column if not exists quantity_unit text;`)
+await db.exec(readFileSync(new URL('../../supabase/migrations/20261230112000_phase1_customer_workspace.sql',import.meta.url),'utf8'))
+
+await db.exec(readFileSync(new URL('../../supabase/migrations/20261230115000_phase1_page_actor.sql',import.meta.url),'utf8'))
+
 let counters, sessions, passwordSet, authUsed, flags, targetRole, email, releasePassword, sessionSequence=0
 function jwt(id){return [{alg:'HS256',typ:'JWT'},{sub:id,exp:4102444800,iat:1700000000,role:'authenticated',session_id:'synthetic-session-'+(++sessionSequence)},'synthetic'].map(x=>typeof x==='string'?x:Buffer.from(JSON.stringify(x)).toString('base64url')).join('.')}
 async function user(id){return (await db.query('select id,email,email_confirmed_at from auth.users where id=$1',[id])).rows[0]}
@@ -53,10 +74,10 @@ async function reset(options={}){
  targetRole=options.role||'client';email='local+'+targetRole+'@example.test'
  counters={verified:0,passwordAttempts:0,updates:0,claims:0,claimed:0,signups:0,logins:0,mailSent:0}
  sessions=new Map();passwordSet=new Set([otherActor,staffActor]);authUsed=false;flags={};releasePassword=null
- await db.exec('delete from inventory_items;delete from external_forms;delete from profiles;delete from auth.users;delete from clients;delete from factories;delete from logistics_partners;')
+ await db.exec('truncate table bao_warehouse.access_events; delete from inventory_items;delete from external_forms;delete from profiles;delete from auth.users;delete from clients;delete from factories;delete from logistics_partners;')
  await db.query('insert into clients values($1,$2,$3),($4,$5,$6)',[ids.client,'Synthetic own company','Synthetic own company',ids.foreignClient,'Synthetic other company','Synthetic other company'])
  await db.query('insert into factories values($1,$2,null),($3,$4,null)',[ids.factory,'Synthetic own factory',ids.foreignFactory,'Synthetic other factory'])
- await db.query('insert into logistics_partners values($1,$2)',[ids.logistics,'Synthetic shared warehouse'])
+ await db.query('insert into logistics_partners(id,company_name) values($1,$2)',[ids.logistics,'Synthetic shared warehouse'])
  await db.query('insert into auth.users values($1,$2,null),($3,$4,now()),($5,$6,now())',[actor,email,otherActor,'local+other@example.test',staffActor,'local+staff@example.test'])
  await db.query('insert into profiles(id,role,email,display_name) values($1,$2,$3,$4),($5,$2,$6,$7),($8,$9,$10,$11)',[actor,'client',email,'Synthetic invite user',otherActor,'local+other@example.test','Synthetic other user',staffActor,'admin','local+staff@example.test','Synthetic staff'])
  await db.query('insert into external_forms(id,form_type,token,status,expires_at,context) values($1,$2,$3,$4,$5,$6)',[
@@ -106,6 +127,22 @@ http.createServer(async(req,res)=>{
     counters.updates++;passwordSet.add(id)
    }
    const u=await user(id);send({...u,aud:'authenticated',role:'authenticated',app_metadata:{},user_metadata:{},created_at:'2026-01-01T00:00:00Z'});return
+  }
+  if(path==='/rest/v1/rpc/phase1_page_actor'){
+   send(await runAs(id,async tx=>(await tx.query('select phase1_page_actor() actor')).rows[0].actor));return
+  }
+  if(path==='/rest/v1/rpc/phase1_customer_workspace'){
+   const rows=await runAs(id,async tx=>(await tx.query('select * from phase1_customer_workspace($1) order by section,ordinal,id',[input.p_dates===true])).rows)
+   const from=Number(url.searchParams.get('offset')||0)
+   const page=rows.slice(from,from+Number(url.searchParams.get('limit')||rows.length))
+   res.setHeader('content-range',page.length?`${from}-${from+page.length-1}/${rows.length}`:`*/${rows.length}`)
+   send(page.map(r=>({...r,ordinal:Number(r.ordinal)})));return
+  }
+  if(path==='/rest/v1/rpc/phase1_warehouse_directory'){
+   send(await runAs(id,async tx=>(await tx.query('select phase1_warehouse_directory() d')).rows[0].d));return
+  }
+  if(path==='/rest/v1/rpc/phase1_warehouse_access'){
+   send(await runAs(id,async tx=>(await tx.query('select phase1_warehouse_access($1,$2) id',[input.p_request,JSON.stringify(input.p_input)])).rows[0].id));return
   }
   if(path==='/rest/v1/rpc/claim_account_invite'){
    counters.claims++

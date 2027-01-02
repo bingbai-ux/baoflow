@@ -54,7 +54,7 @@ test('search returns a clear empty result and reset; warehouse waiting work has 
  await request.post(fixture+'/rest/v1/inventory_items',{data:{id:item,client_id:client,item_name:'合成パウチ',quantity_on_hand:1000,cartons_on_hand:10,unit:'pcs'}})
  await page.goto('/inventory');await page.getByRole('searchbox',{name:'商品・クライアントで検索'}).fill('該当しない商品')
  await expect(page.getByText('一致する商品がありません。検索を解除してください。',{exact:true})).toBeVisible()
- await page.getByRole('button',{name:'検索を解除',exact:true}).click();await expect(page.getByText('合成パウチ',{exact:true})).toBeVisible()
+ await page.getByRole('button',{name:'検索を解除',exact:true}).click();await expect(page.getByRole('button',{name:'合成パウチの入出庫と写真',exact:true})).toBeVisible()
  const req='99999999-9999-4999-8999-999999999999'
  await request.post(fixture+'/rest/v1/shipment_requests',{data:{id:req,client_id:client,request_no:'SO-SYNTHETIC',status:'requested',destination_name:'検証用届け先'}})
  await request.post(fixture+'/rest/v1/shipment_request_items',{data:{request_id:req,item_id:item,quantity:100}})
@@ -113,4 +113,60 @@ test('factory order search and status filter explain empty results and restore t
  await expect(list.getByRole('link',{name:'确认订单条件、收款和生产 →'})).toHaveCount(1)
  await expect(list).toContainText('订单已取消。');await list.getByRole('searchbox').fill('no matching order');await expect(list).toContainText('没有匹配的结果。');await list.getByRole('button',{name:'清除筛选'}).click()
  await list.getByRole('combobox').selectOption('ordered');await expect(list.getByRole('link')).toHaveCount(1);await expect(list).toContainText('PO-SYNTH-0');await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true)
+})
+
+test('保管料請求の送付履歴が取得できない間は未送信と断定せず、再読込だけで回復する',async({page,request})=>{
+ const id='75000000-1200-4000-9100-000000000001'
+ const doc='75000000-1200-4000-9100-000000000002'
+ const create=async(table:string,data:object)=>{
+  const result=await request.post(fixture+'/rest/v1/'+table,{data})
+  expect(result.ok()).toBeTruthy()
+ }
+ await create('storage_billing',{id,client_id:'22222222-2222-4222-8222-222222222222',invoice_document_id:doc,
+  billing_month:'2026-08',total_amount:4510,snapshot:{document_number:'STI-RECHECK',client:{name:'保管試験用'},
+  total:4510,input:{recipient:'synthetic@example.test',due_date:'2026-09-30'}}})
+ await create('document_email_receipts',{document_id:doc,status:'accepted'})
+ await request.post(fixture+'/__fail',{data:{table:'document_email_receipts'}})
+ await page.setViewportSize({width:320,height:720})
+ await page.goto('/inventory?tab=fees')
+ const row=page.getByRole('listitem',{name:'STI-RECHECK'})
+ await expect(row).toContainText('送付履歴が未確認のため送信停止')
+ await expect(row).not.toContainText('未送信')
+ await expect(row.getByRole('button',{name:'送付先を確認'})).toHaveCount(0)
+ await expect(row.getByRole('link',{name:'PDFを確認'})).toBeVisible()
+ await page.getByRole('button',{name:'履歴を再読込',exact:true}).press('Enter')
+ await expect(row).toContainText('メールサービス受理済み・到達は未確認')
+ await expect(row.getByRole('button',{name:'送付先を確認'})).toHaveCount(0)
+ const db=await (await request.get(fixture+'/__state')).json()
+ expect(db.document_email_receipts).toHaveLength(1)
+})
+
+test('保管料請求の過去201件を横断検索し、結果未確認のときは送付せずに照合する',async({page,request})=>{
+ const pad=(i:number)=>String(i).padStart(12,'0')
+ const make=(i:number)=>({id:'75000000-1200-4000-9100-'+pad(i),client_id:'22222222-2222-4222-8222-222222222222',
+   invoice_document_id:'75000000-1300-4000-9100-'+pad(i),billing_month:'2026-08',total_amount:4510,
+   snapshot:{document_number:'STI-FIND-'+pad(i),client:{name:'保管試験用'},total:4510,input:{recipient:'synthetic@example.test',due_date:'2026-09-30'}}})
+ const bills=Array.from({length:201},(_,i)=>make(i))
+ const post=(table:string,data:object)=>request.post(fixture+'/rest/v1/'+table,{data})
+ expect((await post('storage_billing',bills)).ok()).toBe(true)
+ const last=bills[200]
+ expect((await post('document_email_receipts',{document_id:last.invoice_document_id,status:'attempting'})).ok()).toBe(true)
+ await page.setViewportSize({width:320,height:720})
+ await page.goto('/inventory?tab=fees')
+ const list=page.getByRole('list',{name:'保管請求履歴'})
+ await expect(list.getByRole('listitem')).toHaveCount(50)
+ await page.getByRole('button',{name:'続きを表示（50 / 201件）'}).press('Enter')
+ await expect(list.getByRole('listitem')).toHaveCount(100)
+ await page.getByRole('searchbox',{name:'請求先・請求月・帳票番号で検索'}).fill(last.snapshot.document_number)
+ const row=list.getByRole('listitem',{name:last.snapshot.document_number})
+ await expect(list.getByRole('listitem')).toHaveCount(1)
+ await expect(row).toContainText('送信処理中または結果未確認・再送停止')
+ await expect(row.getByRole('button',{name:'送付先を確認'})).toHaveCount(0)
+ const change=await request.patch(fixture+'/rest/v1/document_email_receipts?document_id=eq.'+last.invoice_document_id,{data:{status:'accepted'}})
+ expect(change.ok()).toBe(true)
+ await row.getByRole('button',{name:'送付履歴を再確認'}).press('Enter')
+ await expect(row).toContainText('メールサービス受理済み・到達は未確認')
+ await expect(row.getByRole('button',{name:'送付先を確認'})).toHaveCount(0)
+ expect(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth)).toBeLessThanOrEqual(1)
+ expect((await (await request.get(fixture+'/__state')).json()).document_email_receipts).toHaveLength(1)
 })

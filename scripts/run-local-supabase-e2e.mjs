@@ -1,6 +1,7 @@
 // Only disposable fixtures. Do not print CLI status, Docker environments or test credentials.
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -10,8 +11,24 @@ import { checkDocker, docker, sourceMigrations, startSandbox, supabase, testEnv 
 const args = process.argv.slice(2)
 const provision = args[0] === '--isolated'
 if (provision) args.shift()
+const productionBuild=args.includes('--built')
+if(productionBuild){
+  if(!provision || ['.next','.env','.env.local','.env.production','.env.production.local'].some(p=>existsSync(p)))
+    throw Error('A clean checkout and --isolated are required for the local release build')
+  args.splice(args.indexOf('--built'),1)
+}
+const timing=args.includes('--observe-actions')
+if(timing){
+  if(!provision)throw Error('Action timing is restricted to isolated local tests')
+  args.splice(args.indexOf('--observe-actions'),1)
+}
+const reviewFixture = args.includes('--review-fixture')
+if (reviewFixture) {
+  if (!provision) throw Error('Review fixture requires an isolated database')
+  args.splice(args.indexOf('--review-fixture'),1)
+}
 
-function inspectStack(workdir) {
+export function inspectStack(workdir) {
   const base = join(workdir,'supabase')
   const project = readFileSync(join(base,'config.toml'),'utf8').match(/^project_id\s*=\s*"([^"]+)"/m)?.[1]
   const {url,mailpit,dbPort} = localTarget(project)
@@ -57,26 +74,42 @@ function run(workdir) {
   const out = mkdtempSync(join(tmpdir(),'bao-local-tests-'))
   const preload = fileURLToPath(new URL('local-mailpit-fetch.cjs',import.meta.url))
   try {
-    const child = spawnSync(process.execPath, [
-      resolve('node_modules/@playwright/test/cli.js'),'test','--config',resolve('playwright.local.config.ts'),
-      '--output',join(out,'results'),...args
-    ],{cwd:out,stdio:'inherit',env:{
+    const isolatedEnv={
       ...testEnv,BAO_TEST_PROJECT:project,LOCAL_SUPABASE_URL:status.API_URL,
       LOCAL_SUPABASE_SERVICE_KEY:status.SERVICE_ROLE_KEY,LOCAL_SUPABASE_ANON_KEY:status.ANON_KEY,
       NEXT_PUBLIC_SUPABASE_URL:status.API_URL,NEXT_PUBLIC_SUPABASE_ANON_KEY:status.ANON_KEY,
       SUPABASE_SERVICE_ROLE_KEY:status.SERVICE_ROLE_KEY,NEXT_PUBLIC_APP_URL:'http://127.0.0.1:3200',
       RESEND_API_KEY:'local-capture-only-no-provider-key',RFQ_MAIL_FROM:'Synthetic BAO <sender@example.test>',
-      NODE_OPTIONS:'--require='+JSON.stringify(preload)
-    }})
+      ...(provision?{RESEND_WEBHOOK_SECRET:randomBytes(32).toString('base64'),
+        RESEND_API_BASE:'http://127.0.0.1:1/mail-fixture',MAIL_REPLY_DOMAIN:'reply.example.test'}:{}),
+      ...(reviewFixture?{BAO_REVIEW_AI_APPROVED:'1',BAO_TEST_REVIEW:'fixture',
+        OPENAI_BASE_URL:'http://127.0.0.1:1/fixture',OPENAI_API_KEY:'test-placeholder-in-memory'}:{}),
+      NODE_OPTIONS:'--require='+JSON.stringify(preload),
+      BAO_TEST_BUILT:productionBuild?'1':'0',BAO_TEST_TIMING:timing?'1':'0'
+    }
+    if(productionBuild){
+      // compile with the same temporary credentials and loopback-only
+      // provider adapters as the browser run. No environment files are read.
+      const result=spawnSync(process.execPath,[resolve('node_modules/next/dist/bin/next'),'build'],
+        {env:isolatedEnv,encoding:'utf8',timeout:240000})
+      if(result.status!==0)throw Error('Isolated production build failed. Check type, lint and build independently.')
+      console.log('PASS built local release with isolated database and synthetic providers')
+    }
+    const child = spawnSync(process.execPath, [
+      resolve('node_modules/@playwright/test/cli.js'),'test','--config',resolve('playwright.local.config.ts'),
+      '--output',join(out,'results'),...args
+    ],{cwd:out,stdio:'inherit',env:isolatedEnv})
     return child.status ?? 1
   } finally {
     rmSync(out,{recursive:true,force:true})
   }
 }
 
-const sandbox = provision ? startSandbox() : null
-try {
-  process.exitCode = run(sandbox?.workdir ?? 'local-supabase')
-} finally {
-  sandbox?.close()
+if (resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
+  const sandbox = provision ? startSandbox() : null
+  try {
+    process.exitCode = run(sandbox?.workdir ?? 'local-supabase')
+  } finally {
+    sandbox?.close()
+  }
 }

@@ -1,3 +1,4 @@
+import {ProofPanel} from '@/components/process/artwork-panel'
 import Link from 'next/link'
 import {notFound,redirect} from 'next/navigation'
 import {createClient} from '@/lib/supabase/server'
@@ -44,6 +45,7 @@ export default async function ProductionPage({ params, searchParams }: {
           ))}
         </nav>
       ) : null}
+      {selected?.snapshot.spec_revision&&selected.status==='ordered'?<ProofPanel orderId={selected.id} audience="staff"/>:null}
       {error ? <p role="alert">発注履歴を確認できません。 <RetryFactoryRead/></p>
         : order && !selected ? <p role="alert">指定の発注はこの案件に属していません。{orders.length ? '上の発注一覧から選択してください。' : '案件に戻って発注先を確認してください。'}</p>
         : !selected ? <p className="rounded-card border border-[#E2E1DA] p-4">正式な工場発注がありません。顧客承認・実着金・採用見積を確認して発注してください。

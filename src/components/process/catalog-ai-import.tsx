@@ -90,7 +90,7 @@ export function CatalogAiImport({ aiReady }: { aiReady: boolean }) {
       }
     } catch (err) { setError((err instanceof Error ? err.message : 'AIで読み取れませんでした') + (got ? '（ここまでに読めた候補は下に出しています）' : '')) }
     finally {
-      if (placed.length) { const gone = await supabase.storage.from(CATALOG_BUCKET).remove(placed); if (gone.error) console.error('[catalog-import] 置いたファイルを消せませんでした', gone.error.message) }
+      if (placed.length) { const gone = await supabase.storage.from(CATALOG_BUCKET).remove(placed); if (gone.error) console.error('[catalog-import] 置いたファイルを消せませんでした') }
       setReading(false); setProgress('')
     }
   }

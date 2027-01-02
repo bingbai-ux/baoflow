@@ -14,7 +14,7 @@ import { saveIntake, type DealIntake, type IntakeKind, type IntakeStep } from '@
 import { deleteDesignImage } from '@/lib/actions/designs'
 import { useUi } from '@/components/ui/ui-store'
 
-export interface IntakeFile { id: string; kind: IntakeKind; name: string; url: string; sizeBytes: number | null; createdAt: string }
+export interface IntakeFile { id: string; version?: number; kind: IntakeKind; name: string; url: string; sizeBytes: number | null; createdAt: string }
 
 const ghost = 'min-h-[44px] inline-flex items-center justify-center rounded-full border border-[#E2E1DA] bg-white px-4 text-[12px] font-bold text-[#351E28] hover:bg-[#FBFAF6] disabled:opacity-40'
 const dark = 'min-h-[44px] inline-flex items-center justify-center rounded-full bg-[#351E28] px-4 text-[12px] font-bold text-[#C9A2B8] hover:brightness-95 disabled:opacity-40'
@@ -84,7 +84,7 @@ export function IntakePanel({ dealId, intake, files, costUsd, agreed, today, rea
     } catch (err) { setError(err instanceof Error ? err.message : 'アップロードできませんでした'); router.refresh() } finally { setUploading(null) }
   }
   const remove = (f: IntakeFile) => { setError(null); startTransition(async () => {
-    const r = await deleteDesignImage(f.id)
+    const r = await deleteDesignImage(f.id,f.version)
     if (!r.success) { setError(r.error || '削除できませんでした'); return }
     toast('ファイルを削除しました'); router.refresh()
   }) }

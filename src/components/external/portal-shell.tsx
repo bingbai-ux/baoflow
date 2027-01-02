@@ -11,7 +11,7 @@ import { ToastHost } from '@/components/ui/toast-host'
 
 const links: Record<string,[string,string][]> = {
   '/logistics/login': [['/logistics','倉庫・入出庫'],['/logistics/shipments','配送・検査'],['/logistics/messages','運営に連絡']],
-  '/portal/login': [['/portal','在庫・出荷'],['/portal/documents','見積・請求'],['/portal/shipments','配送・受領'],['/portal/messages','運営に連絡']],
+  '/portal/login': [['/portal','案件・在庫'],['/portal/documents','見積・請求'],['/portal/shipments','配送・受領'],['/portal/messages','運営に連絡']],
   '/factory/login': [['/factory?view=rfqs','询价'],['/factory?view=orders','订单'],['/factory/messages','联系 BAO']],
 }
 
@@ -20,6 +20,7 @@ export function PortalShell({
   loginPath,
   userLabel,
   wide = false,
+  deliveryOnly = false,
   factoryTasks,
   factoryLanguage,
   children,
@@ -28,6 +29,7 @@ export function PortalShell({
   loginPath: string
   userLabel: string | null
   wide?: boolean
+  deliveryOnly?: boolean
   factoryLanguage?: 'ja' | 'zh-CN'
   factoryTasks?: { view: 'rfqs' | 'orders'; rfqs: number; orders: number | null }
   children: React.ReactNode
@@ -35,7 +37,7 @@ export function PortalShell({
   const maxW = wide ? 'max-w-5xl' : 'max-w-3xl'
   const router = useRouter()
   const path = usePathname()
-  const nav = links[loginPath]
+  const nav = deliveryOnly && loginPath==='/logistics/login' ? links[loginPath].slice(1) : links[loginPath]
   const factory = loginPath === '/factory/login'
   const chinese = factory && factoryLanguage !== 'ja'
   const labels = ['見積依頼', '発注', 'BAOに連絡']
@@ -80,7 +82,7 @@ export function PortalShell({
         </div>
         <nav className={`${maxW} mx-auto px-4 sm:px-6`} aria-label={chinese ? '工厂工作台' : '作業メニュー'}>
           {nav.map(([href,label],i) => {
-            const active = factory ? i === factoryPage : (path === href || i > 0 && path.startsWith(href + '/'))
+            const active = factory ? i === factoryPage : (path === href || (i > 0 || deliveryOnly) && path.startsWith(href + '/'))
             return <Link key={href} href={href} prefetch={false} aria-current={active ? 'page' : undefined}>
               {factory && !chinese ? labels[i] : label}{counts[i] != null && ` (${counts[i]})`}
             </Link>

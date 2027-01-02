@@ -1,5 +1,7 @@
 'use client'
 
+import { compareDay } from '@/lib/handoffs/domain'
+
 // 再設計 工程1: 案件画面の9工程バー・残り日数・工程の手動変更。
 // 進み具合の表示はこの1本だけ（従来の13ステップの帯は、このバーに統合した）。
 
@@ -12,8 +14,11 @@ import { setProcessStage } from '@/lib/actions/projects'
 import { WorkDialog } from '@/components/ui/work-dialog'
 import { dateText, deliveryOutlook, shipBy, type DeliveryFacts, type DeliveryOutlook } from '@/lib/process/delivery'
 import { useUi } from '@/components/ui/ui-store'
+import type { ArrivalIndicator } from '@/lib/handoffs/priority'
 
-export function StageHeader({ dealId, stage, dueDate, today, outlook, complete, delivery, archived, selected, onSelect, minStage = 1, children }: {
+export function StageHeader({ dealId, stage, dueDate, today, outlook, indicator, agreedOn, confirmedArrival, etaFrom, complete, delivery, archived, selected, onSelect, minStage = 1, children }: {
+  indicator: ArrivalIndicator
+  agreedOn?:string|null; confirmedArrival?:boolean; etaFrom?:string|null
   dealId: string; stage: number; dueDate: string | null; today: string; outlook: DeliveryOutlook; delivery: DeliveryFacts; complete?: boolean; archived?: boolean
   /** いま作業欄に表示している工程（1〜9）と、その切り替え */
   selected: number; onSelect: (stage: number) => boolean
@@ -33,7 +38,7 @@ export function StageHeader({ dealId, stage, dueDate, today, outlook, complete, 
   const current = clampStage(stage)
   const canPlan = !archived && !delivery.shipped && !delivery.arrived && !complete
   const trial = canPlan && <button type="button" className="ux-text-action" onClick={() => setEstimating(true)}>日付を試算</button>
-  const left = daysLeft(dueDate, today, complete)
+  const left = daysLeft(agreedOn || dueDate, today, complete || outlook.kind==='actual')
   const change = (next: number) => {
     if (next === current) return
     setError(null)
@@ -70,23 +75,26 @@ export function StageHeader({ dealId, stage, dueDate, today, outlook, complete, 
         <div role="group" aria-label="希望日と到着日" className="route-schedule">
         <button type="button" className="route-dates" ref={datesButton} aria-expanded={panel === 'dates'}
           aria-controls="case-dates" onClick={() => setPanel(panel === 'dates' ? null : 'dates')}>
-          <span className="arrival" data-partial={outlook.excludesInspection} data-risk={outlook.kind === 'stale' || (outlook.difference != null && outlook.difference < 0)}>
+          <span className="arrival" data-arrival={indicator.tone}>
             <span>{outlook.title}</span>
+            {etaFrom && outlook.date && etaFrom!==outlook.date && <time dateTime={etaFrom}>{dateText(etaFrom)} 〜 </time>}
             {outlook.date ? <time dateTime={outlook.date}>{dateText(outlook.date)}</time> : <strong>{outlook.source === 'receipt' ? '記録なし' : '未算出'}</strong>}
-            {outlook.comparison && <b>{outlook.comparison}</b>}
+            {(outlook.comparison || indicator.note) && <b>{[outlook.comparison,indicator.note].filter(Boolean).join(' ・ ')}</b>}
             {outlook.excludesInspection && <span className="arrival-partial">検査日数を除く</span>}
           </span>
           <span className="stage-due">
-            {dueDate && <><span>希望納期</span><time dateTime={dueDate}>{dateText(dueDate)}</time></>}
-            <DaysLeftBadge value={left}/>
+            {agreedOn ? <><span>合意納期</span><time dateTime={agreedOn}>{dateText(agreedOn)}</time></>
+              :dueDate && <><span>希望納期</span><time dateTime={dueDate}>{dateText(dueDate)}</time></>}
+            {outlook.kind==='actual'&&!complete ? <strong>{confirmedArrival?'受領済み':'受領確認中'}</strong> : <DaysLeftBadge value={left}/>}
           </span>
           <span className="sr-only">日付の根拠{canPlan && 'と試算'}</span>
           <ChevronDown size={15} aria-hidden="true" />
         </button>
           <div id="case-dates" hidden={panel !== 'dates'} className="route-basis">
             <p>{outlook.basis}</p>
+            {agreedOn&&dueDate&&<p>希望納期　{dateText(dueDate)} ・ 合意納期　{dateText(agreedOn)}</p>}
             {trial}
-            {estimating && <DeliveryTrial desired={dueDate} today={today} plan={delivery} close={() => setEstimating(false)} />}
+            {estimating && <DeliveryTrial desired={agreedOn || dueDate} agreement={!!agreedOn} today={today} plan={delivery} close={() => setEstimating(false)} />}
           </div>
         </div>
       </div>
@@ -115,9 +123,11 @@ export function StageHeader({ dealId, stage, dueDate, today, outlook, complete, 
 }
 
 /** 工場の予定が決まる前の仮計算。実際の製造・出荷記録と切り離し、一切保存しない。 */
-function DeliveryTrial({ desired, today, plan, close }: {
+function DeliveryTrial({ desired, agreement, today, plan, close }: {
+  agreement: boolean
   desired: string | null; today: string; plan: DeliveryFacts; close: () => void
 }) {
+  const targetLabel=agreement?'合意納期':'希望納期'
   const inspectionRequired = !!plan.inspectionRequired
   const [ship, setShip] = useState(plan.dueOn && plan.dueOn >= today ? plan.dueOn : '')
   const [travel, setTravel] = useState(String(plan.transitDays ?? ''))
@@ -137,10 +147,10 @@ function DeliveryTrial({ desired, today, plan, close }: {
       <div role="status" aria-live="polite" className="trial-result">
         {estimate?.date ? <>
           <p>試算した到着日　<strong>{dateText(estimate.date)}</strong></p>
-          <p>{desired ? `希望納期 ${dateText(desired)} ・ ${estimate.comparison}` : '希望納期は未設定です。'}</p>
+          <p>{desired ? `${targetLabel} ${dateText(desired)} ・ ${agreement?compareDay(estimate.date,desired,'合意日'):estimate.comparison}` : '希望納期は未設定です。'}</p>
         </> : ship && ship < today ? '工場を出る日は今日以降で指定してください。'
           : '日付と日数をすべて入力してください。日数は0〜365の整数です。'}
-        {latest && <p>希望納期から逆算した出荷の目安　<strong>{dateText(latest)}</strong> まで{latest < today && '（経過しています）'}</p>}
+        {latest && <p>{targetLabel}から逆算した出荷の目安　<strong>{dateText(latest)}</strong> まで{latest < today && '（経過しています）'}</p>}
       </div>
       <div className="ux-actions"><button type="button" className="ux-secondary" onClick={close}>案件に戻る</button></div>
     </div>

@@ -20,8 +20,8 @@ test('取引先一覧と工場管理から同じ詳細へ。旧URLのまま招�
   await page.getByRole('link', {name:'検証用カフェ'}).click()
   await expect(page).toHaveURL(new RegExp(customer + '$'))
   const header = page.getByRole('navigation',{name:'取引先の詳細'})
+  await expect(header.getByRole('link')).toHaveCount(5)
   const items = await header.getByRole('link').allTextContents()
-  expect(items).toHaveLength(5)
   await page.goto('/master?tab=clients')
   const row = page.locator('a.client-index-row').filter({hasText:'検証用カフェ'})
   await expect(row).toHaveAttribute('href',customer)
@@ -338,6 +338,30 @@ test('希望納期の前に遅れる見込みと古い日程を拾い、未定�
   await page.setViewportSize({width:1280,height:800})
   await fits(page)
   await shot(page,'dates')
+  await page.goto('/')
+  const unknown = page.getByRole('button',{name:/^見込み未確定 .*件/})
+  const more = page.getByRole('button',{name:'絞り込みと表示'})
+  await expect(more).toBeEnabled()
+  await expect(unknown).toHaveCount(0)
+  await shot(page,'queue-desktop')
+  await page.setViewportSize({width:390,height:844})
+  const firstRow=list.getByRole('row').filter({has:page.getByRole('cell')}).first()
+  await expect.poll(()=>firstRow.evaluate(el=>el.getBoundingClientRect().top)).toBeLessThan(310)
+  await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))))
+  await shot(page,'queue-phone')
+  await more.press('Enter')
+  await expect(unknown).toBeEnabled()
+  const clients = page.getByLabel('取引先で絞り込む')
+  expect(await clients.evaluate(el=>el.getBoundingClientRect().width)).toBeGreaterThanOrEqual(103)
+  await unknown.press('Enter')
+  await expect(page).toHaveURL(/scope=unknown/)
+  await expect(unknown).toHaveAttribute('aria-pressed','true')
+  await more.press('Enter')
+  await expect(more).toContainText('見込み未定')
+  await expect(list).toContainText('配送を照会')
+  await expect(list).not.toContainText('受領確認中')
+  await expect(list).not.toContainText('予定どおり')
+  await fits(page)
 })
 
 test('取引先の遅い読込、存在しない会社、一覧に戻る操作を区別する',async({page,request})=>{
@@ -394,7 +418,8 @@ test('取引先の一覧・履歴で受領とアーカイブを同じく扱い�
 })
 
 test('顧客の進捗は希望日と倉庫到着を区別し、運営だけの予定・別会社・アーカイブを出さない', async ({page,request})=>{
-  await patch(request,'deals','id=eq.'+deal,{simple_status:'shipped',desired_delivery_date:'2099-03-25',memo:'運営のみが見るメモ'})
+  await patch(request,'deals','id=eq.'+deal,{simple_status:'shipped',desired_delivery_date:'2099-03-25',memo:'運営のみが見るメモ',
+    document:{id:'082779fe-7c79-411f-a8cd-4e977481fe9f',deal,stage:'reply'}})
   await post(request,'deals',[
     {client_id:clientId,deal_name:'保管した旧案件',archived_at:'2026-01-01T00:00:00Z'},
     {client_id:'a2222222-2222-4222-8222-222222222222',deal_name:'別会社の案件'},
@@ -420,6 +445,7 @@ test('顧客の進捗は希望日と倉庫到着を区別し、運営だけの�
   await expect(cards).toContainText('倉庫到着予定')
   await expect(cards.locator('time[datetime="2099-03-05"]')).toBeVisible()
   await expect(cards).not.toContainText('取消便')
+  await expect(cards.getByRole('link',{name:/見積を確認して回答/})).toHaveAttribute('href','/portal/documents/082779fe-7c79-411f-a8cd-4e977481fe9f')
   await expect(cards.getByRole('link',{name:/配送・受領を確認/})).toHaveAttribute('href','/portal/shipments')
   await page.evaluate(()=>document.querySelector('.client-journey')?.scrollIntoView())
   await shot(page,'customer-320')
@@ -444,6 +470,7 @@ test('会社情報の登録依頼とアカウントのログイン招待を分�
   await opener.click()
   await dialog.getByRole('button',{name:'登録用リンクを発行'}).click()
   await expect(dialog.getByLabel('登録用リンク',{exact:true})).toBeVisible()
+  expect(await dialog.getByRole('button',{name:'取引先情報の登録を依頼を閉じる'}).isEnabled()).toBe(true)
   await expect(dialog.getByRole('button',{name:'登録用リンクを発行'})).toHaveCount(0)
   await fits(page)
   const s=await state(request)
@@ -647,4 +674,33 @@ test('取引先の両入口で選んだ会社だけを読み込み、応答待�
     await page.unroute(profiles)
   }
   expect((await state(request)).clients).toEqual(before.clients)
+})
+
+test('顧客の案件一覧は必要な確認を優先し、キーボードで便名の検索と絞り込みの解除ができる',async({page,request})=>{
+  const doc='cccccccc-2222-4222-8222-222222222222'
+  await patch(request,'deals','id=eq.'+deal,{simple_status:'quote_confirmed',document:{id:doc,deal,stage:'reply'}})
+  const cases=Array.from({length:10},(_,i)=>({
+    id:'aaaaaaa1-1122-4111-8111-'+String(i+10).padStart(12,'0'),deal_name:'別注カップ '+i,
+    deal_code:'JOB-0'+i,client_id:clientId,simple_status:'quoting',
+  }))
+  await post(request,'deals',cases)
+  await post(request,'inbound_shipments',{deal_id:cases[9].id,client_id:clientId,shipment_no:'港便-09',status:'in_transit'})
+  await request.post(fixture+'/__role',{data:{role:'client'}})
+  await page.setViewportSize({width:360,height:800})
+  await page.goto('/portal')
+  const rows=page.getByRole('list',{name:'案件の進捗'}).getByRole('listitem')
+  await expect(rows).toHaveCount(11)
+  await expect(rows.first().getByRole('link',{name:/見積を確認して回答/})).toHaveAttribute('href','/portal/documents/'+doc)
+  await page.getByRole('button',{name:/要確認の案件だけ表示/}).press('Enter')
+  await expect(rows).toHaveCount(1)
+  const search=page.getByRole('searchbox',{name:/案件名・番号・商品・便/})
+  await search.fill('港便')
+  await expect(rows).toHaveCount(0)
+  await page.getByRole('button',{name:'絞り込みを解除',exact:true}).press('Enter')
+  await expect(rows).toHaveCount(11)
+  await search.fill('港便-０９')
+  await expect(rows).toHaveCount(1)
+  await expect(rows).toContainText('別注カップ 9')
+  await expect(rows.getByRole('img')).toHaveCount(0)
+  await fits(page)
 })

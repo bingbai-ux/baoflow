@@ -43,7 +43,7 @@ export async function askAi(input: { system: string; content: string | AiPart[];
   const body = await res.json().catch(() => null) as ResponsesBody | null
   if (!res.ok) {
     const code = body?.error?.code || ''
-    console.error('[ai] AIの呼び出しに失敗', res.status, code)
+    console.error('[ai] AIの呼び出しに失敗', res.status)
     if (code === 'credit_balance_exhausted' || code === 'insufficient_quota') throw new Error('AIの利用枠（クレジット）がなくなりました。OpenAI の管理画面で残高を確認してください。')
     if (res.status === 401) throw new Error('AIの鍵（OPENAI_API_KEY）が正しくありません。管理者に連絡してください。')
     if (res.status === 429) throw new Error('AIが混み合っています。少し待ってからもう一度お試しください。')

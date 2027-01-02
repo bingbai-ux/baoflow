@@ -5,7 +5,7 @@
 import { revalidatePath } from 'next/cache'
 import { createClient } from '@/lib/supabase/server'
 import { requireSalesAccess } from './deal-access'
-import { getExtension } from '@/lib/utils/file-classify'
+import { fileProblem, storeStaffFile } from '@/lib/process/staff-file-server'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const BUCKET = 'deal-images'
@@ -62,17 +62,15 @@ export async function registerProcessFile(dealId: string, category: string, file
   const { data: { user } } = await supabase.auth.getUser()
   const accessError = await requireSalesAccess(supabase)
   if (!user || accessError) return { error: accessError || 'ログインし直してください' }
-  const { data: versions, error: versionError } = await supabase.from('deal_design_files').select('version_number').eq('deal_id', dealId).order('version_number', { ascending: false }).limit(1)
-  if (versionError) return { error: 'ファイルを登録できませんでした。もう一度お試しください' }
-  const { data: { publicUrl } } = supabase.storage.from(BUCKET).getPublicUrl(file.storagePath)
-  const { error } = await supabase.from('deal_design_files').insert({
-    deal_id: dealId, file_url: publicUrl, storage_path: file.storagePath, file_name: file.name.slice(0, 200), file_type: file.type || null, file_extension: getExtension(file.name) || null,
-    file_size_bytes: Math.round(file.size), thumbnail_generated: false, version_number: (versions?.[0]?.version_number || 0) + 1, category, uploaded_by_user_id: user.id,
-  })
-  if (error) {
-    const cleanup = await supabase.storage.from(BUCKET).remove([file.storagePath])
-    return { error: cleanup.error ? 'ファイルを登録できず、アップロードの取り消しにも失敗しました。管理者へ確認してください' : 'ファイルを登録できませんでした。もう一度お試しください' }
-  }
-  revalidatePath(`/deals/${dealId}`)
-  return { error: null }
+  // Compatibility for files selected in a tab opened before the rollout.
+  // Never mint another public URL or delete the pre-existing source.
+  const id=file.storagePath.slice(dealId.length+1,dealId.length+37).toLowerCase()
+  if(!UUID.test(id))return {error:'元の添付を確認できません。'}
+  try {
+    const legacy=await supabase.storage.from(BUCKET).download(file.storagePath)
+    if(legacy.error||!legacy.data||legacy.data.size!==file.size)return {error:'元の添付を確認できません。'}
+    const original=new File([legacy.data],file.name,{type:file.type||legacy.data.type})
+    const result=await storeStaffFile(dealId,original,null,category,id)
+    return {error:result.error}
+  }catch{return {error:fileProblem()}}
 }

@@ -45,7 +45,8 @@ export default async function RfqResponsePage({ params }: Props) {
           </p>
         )}
       </div>
-      <RfqResponseForm token={token} products={products} schemaVersion={context.schema_version || 1} />
+      {context.stale?<p role="alert">This request has changed or expired. Please request a new link. / 规格已变更或报价已截止，请联系负责人获取新链接。</p>:
+        <RfqResponseForm token={token} products={products} schemaVersion={context.schema_version || 1} />}
     </div>
   )
 }

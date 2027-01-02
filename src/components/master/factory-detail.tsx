@@ -7,6 +7,7 @@ import { updateFactoryRecord, completeFactoryBasicInfo, deleteFactoryRecord } fr
 import type { FactoryRollup } from '@/lib/actions/master-types'
 import type { Factory } from '@/lib/types'
 import { formatDate } from '@/lib/utils/format'
+import { FactoryReview } from './factory-review'
 import { AccountInviteButton } from './account-invite-button'
 
 interface Props {
@@ -113,6 +114,8 @@ export function FactoryDetail({ factory, rollup }: Props) {
 
       {error && <ErrorBanner message={error} />}
       <p className="text-[12px]">RFQ用基本情報: {factory.basic_info_completed ? '登録完了' : '未完了 — 編集画面で工場名と連絡先メールを確認してください'}</p>
+
+      <FactoryReview key={factory.id} id={factory.id} name={factory.factory_name} />
 
       {/* 評価 */}
       <div className="grid grid-cols-3 gap-2">

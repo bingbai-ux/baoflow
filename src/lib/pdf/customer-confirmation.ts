@@ -1,19 +1,30 @@
 import { PDFDocument, rgb } from 'pdf-lib'
+import { specDetails, quantityText, type PackageSpec, type QuantityUnit } from '@/lib/process/package-spec'
 import fontkit from '@pdf-lib/fontkit'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 // 再設計 工程3: 顧客へ送る「商品内容の確認」の明細PDF。
 
-export interface ConfirmationItem { name: string; quantities: number[]; shipping_mode?: string | null; sample_required?: boolean; food_inspection_required?: boolean; notes?: string | null; memo?: string | null }
-export interface ConfirmationSnapshot { deal_name: string | null; deal_code: string | null; client_name: string | null; brand: string | null; desired_delivery_date: string | null; items: ConfirmationItem[] }
+export interface ConfirmationItem {
+  variant_id?:string|null;spec_revision?:string|null
+  quantity_unit?:QuantityUnit|null; variant_label?:string; specification?:PackageSpec|null; diagram?:{id:string;version:string;sha256:string}|null
+  width_mm?:number|null; height_mm?:number|null; depth_mm?:number|null; diameter_mm?:number|null; capacity_text?:string|null
+  material?:string|null; print_color_count?:string|null; print_method?:string|null; processing?:string|null; accessories?:string[]|null
+  color_description?:string|null; pantone_colors?:string|null
+  name: string; quantities: number[]; shipping_mode?: string | null; sample_required?: boolean; food_inspection_required?: boolean; notes?: string | null; memo?: string | null }
+export interface ConfirmationSnapshot { revision?: string; deal_name: string | null; deal_code: string | null; client_name: string | null; brand: string | null; desired_delivery_date: string | null; items: ConfirmationItem[] }
 
 let fontBytes: Promise<Uint8Array> | undefined
 const INK = rgb(0.208, 0.118, 0.157), SOFT = rgb(0.518, 0.471, 0.49)
 
 export function itemLines(item: ConfirmationItem): string[] {
   const extras = [item.shipping_mode === 'sea' ? '船便' : item.shipping_mode === 'air' ? '航空便' : null, item.sample_required ? 'サンプルあり' : null, item.food_inspection_required ? '食品検査あり' : null].filter(Boolean).join(' ・ ')
-  return [`数量: ${item.quantities.map(q => q.toLocaleString('ja-JP')).join(' / ')}`, extras, item.notes ? `補足: ${item.notes}` : '', item.memo ? `備考: ${item.memo}` : ''].filter(Boolean)
+  const params=[item.width_mm&&'幅 '+item.width_mm+'mm',item.height_mm&&'高さ '+item.height_mm+'mm',item.depth_mm&&'奥行 '+item.depth_mm+'mm',item.diameter_mm&&'直径 '+item.diameter_mm+'mm',item.capacity_text,
+    item.material,item.print_color_count,item.print_method,item.color_description,item.pantone_colors,item.processing,...(item.accessories??[])].filter(Boolean)
+  return [item.variant_label?'仕様　'+item.variant_label:'',params.join(' ／ '),
+    `数量: ${item.quantities.map(q => item.quantity_unit?quantityText(q,item.quantity_unit):q.toLocaleString('ja-JP')).join(' / ')}`,
+    ...specDetails(item.specification),extras, item.notes ? `補足: ${item.notes}` : '', item.memo ? `備考: ${item.memo}` : ''].filter(Boolean)
 }
 
 export async function customerConfirmationPDF(s: ConfirmationSnapshot, issuedOn: string, issuerName: string): Promise<Uint8Array> {
@@ -37,7 +48,9 @@ export async function customerConfirmationPDF(s: ConfirmationSnapshot, issuedOn:
     }
     if (part) flush()
   }
-  write('商品内容のご確認', 20); y -= 6
+  write('商品内容のご確認', 20)
+  if(s.revision) write('確認版　'+s.revision.slice(0,8)+'　数量は比較候補です。発注は確定しません。',10,SOFT)
+  y -= 6
   write(`${s.client_name || ''} 御中`, 14)
   write(`件名: ${s.deal_name || ''}${s.brand ? `（${s.brand}）` : ''}　　番号: ${s.deal_code || ''}`, 10, SOFT)
   write(`作成日: ${issuedOn}${s.desired_delivery_date ? `　　ご希望納期: ${s.desired_delivery_date}` : ''}`, 10, SOFT); y -= 10

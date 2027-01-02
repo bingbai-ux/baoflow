@@ -1,6 +1,6 @@
 // Local-only PostgREST/Auth fixture. Contains synthetic data and accepts no external URLs.
 import http from 'node:http'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {tsImport} from 'tsx/esm/api'
 const {calculatePricingRevision}=await tsImport('../../src/lib/calc/pricing-revision.ts',import.meta.url)
 export const IDs={user:'11111111-1111-4111-8111-111111111111',client:'22222222-2222-4222-8222-222222222222',deal:'33333333-3333-4333-8333-333333333333',product:'44444444-4444-4444-8444-444444444444',variant:'55555555-5555-4555-8555-555555555555',quote:'66666666-6666-4666-8666-666666666666'}
@@ -12,16 +12,18 @@ const product={id:IDs.product,deal_id:IDs.deal,product_no:1,sort_order:1,descrip
 const variant={id:IDs.variant,product_id:IDs.product,variant_label:'100g',material:'PET',width_mm:100,height_mm:150,depth_mm:30,pcs_per_carton:100,carton_width_cm:30,carton_height_cm:40,carton_depth_cm:30,gross_weight_kg:10,variant_order:1,deal_products:{deal_id:IDs.deal}}
 const quote={id:IDs.quote,deal_id:IDs.deal,variant_id:IDs.variant,spec_id:null,quantity:1000,moq:1000,version:1,status:'draft',factory_unit_price_usd:0.1,exchange_rate:150,cost_ratio:0.5,unit_cost_usd:0.12,total_cost_usd:120,selling_price_jpy:36,total_billing_jpy:36000,total_billing_tax_jpy:39600,factory_calculated_freight_usd:20,china_freight_usd:20}
 const {PDFDocument}=await import('pdf-lib');const samplePdf=Buffer.from(await (async()=>{const d=await PDFDocument.create();for(let i=0;i<23;i++)d.addPage([200,200]);return d.save()})())
-let db;let failure=null;let slowRead=null;let number=1
-function reset(){ db={ai_settings:[{id:true,draft_model:'gpt-6.2-sol',catalog_model:'gpt-6.2-astra'}],profiles:[{...user,display_name:'検証担当',role:'sales'}],clients:[structuredClone(client)],deals:[structuredClone(deal)],deal_products:[structuredClone(product)],deal_product_variants:[structuredClone(variant)],deal_quotes:[structuredClone(quote)],issuer_companies:[{id:'00000000-0000-4000-8000-0000000000e1',name:'株式会社FOOD&COMPANY',postal_code:'150-0001',address:'東京都検証区1-2-3',phone:null,email:null,registration_number:'T0000000000000',bank_name:'検証銀行',branch_name:'本店',account_type:'普通',account_number:'0000001',account_holder:'カ）フードアンドカンパニー',logo_data:null,stamp_data:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',is_default:true,archived_at:null,created_at:'2026-01-01T00:00:00Z'},{id:'00000000-0000-4000-8000-0000000000e2',name:'株式会社Springroll',postal_code:null,address:null,phone:null,email:null,registration_number:null,bank_name:null,branch_name:null,account_type:null,account_number:null,account_holder:null,logo_data:null,stamp_data:null,is_default:false,archived_at:null,created_at:'2026-01-02T00:00:00Z'}],customer_confirmations:[{id:'00000000-0000-4000-8000-0000000000f1',deal_id:IDs.deal,token:'seeded',status:'confirmed',confirmed_via:'staff',confirmed_at:now,contact_name:null,contact_email:null,send_status:null,sent_at:null,created_at:now,snapshot:{items:[]}}],product_catalog:[{id:'pouch',name:'パウチ',level:1,parent_id:null,sort:1},{id:'bag',name:'袋',level:1,parent_id:null,sort:2},{id:'stand',name:'スタンド袋',level:2,parent_id:'bag',sort:1},{id:'flat',name:'平袋',level:2,parent_id:'bag',sort:2},{id:'zipstand',name:'ジップ付きスタンド',level:3,parent_id:'stand',sort:1}],product_option_items:[{id:'00000000-0000-4000-8000-0000000000a1',kind:'material',name:'クラフト紙',sort:10},{id:'00000000-0000-4000-8000-0000000000a2',kind:'material',name:'PET',sort:20},{id:'00000000-0000-4000-8000-0000000000b1',kind:'print_colors',name:'1色',sort:10},{id:'00000000-0000-4000-8000-0000000000b4',kind:'print_colors',name:'4色（フルカラー）',sort:20},{id:'00000000-0000-4000-8000-0000000000c1',kind:'accessory',name:'ジップ',sort:10},{id:'00000000-0000-4000-8000-0000000000c2',kind:'accessory',name:'バルブ',sort:20}],system_settings:[{id:1,default_exchange_rate:150,default_tax_rate:10,default_cost_ratio:0.5,company_info:{company_name:'ローカル検証',address:'テスト住所'},bank_accounts:[]}],client_contacts:[],brands:[],external_forms:[],notifications:[],deal_productions:[],deal_shipments:[],documents:[],rfq_requests:[],factories:[],inventory_items:[],inventory_transactions:[],inbound_shipments:[],shipment_requests:[],deal_status_history:[],deal_design_files:[],deal_communications:[],deal_receipts:[]};failure=null;slowRead=null;number=1}
+const caseUploads=new Map(),replyPlans=new Map()
+let db;let accessFailure=null;let failure=null;let slowRead=null;let number=1
+const workUploads=new Map(), workPlans=new Map()
+function reset(){workUploads.clear();workPlans.clear();caseUploads.clear();replyPlans.clear(); db={ai_settings:[{id:true,draft_model:'gpt-6.2-sol',catalog_model:'gpt-6.2-astra'}],profiles:[{...user,display_name:'検証担当',role:'sales'}],clients:[structuredClone(client)],deals:[structuredClone(deal)],deal_products:[structuredClone(product)],deal_product_variants:[structuredClone(variant)],deal_quotes:[structuredClone(quote)],issuer_companies:[{id:'00000000-0000-4000-8000-0000000000e1',name:'株式会社FOOD&COMPANY',postal_code:'150-0001',address:'東京都検証区1-2-3',phone:null,email:null,registration_number:'T0000000000000',bank_name:'検証銀行',branch_name:'本店',account_type:'普通',account_number:'0000001',account_holder:'カ）フードアンドカンパニー',logo_data:null,stamp_data:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',is_default:true,archived_at:null,created_at:'2026-01-01T00:00:00Z'},{id:'00000000-0000-4000-8000-0000000000e2',name:'株式会社Springroll',postal_code:null,address:null,phone:null,email:null,registration_number:null,bank_name:null,branch_name:null,account_type:null,account_number:null,account_holder:null,logo_data:null,stamp_data:null,is_default:false,archived_at:null,created_at:'2026-01-02T00:00:00Z'}],customer_confirmations:[{id:'00000000-0000-4000-8000-0000000000f1',deal_id:IDs.deal,token:'seeded',status:'confirmed',confirmed_via:'staff',confirmed_at:now,contact_name:null,contact_email:null,send_status:null,sent_at:null,created_at:now,snapshot:{items:[]}}],product_catalog:[{id:'pouch',name:'パウチ',level:1,parent_id:null,sort:1},{id:'bag',name:'袋',level:1,parent_id:null,sort:2},{id:'stand',name:'スタンド袋',level:2,parent_id:'bag',sort:1},{id:'flat',name:'平袋',level:2,parent_id:'bag',sort:2},{id:'zipstand',name:'ジップ付きスタンド',level:3,parent_id:'stand',sort:1}],product_option_items:[{id:'00000000-0000-4000-8000-0000000000a1',kind:'material',name:'クラフト紙',sort:10},{id:'00000000-0000-4000-8000-0000000000a2',kind:'material',name:'PET',sort:20},{id:'00000000-0000-4000-8000-0000000000b1',kind:'print_colors',name:'1色',sort:10},{id:'00000000-0000-4000-8000-0000000000b4',kind:'print_colors',name:'4色（フルカラー）',sort:20},{id:'00000000-0000-4000-8000-0000000000c1',kind:'accessory',name:'ジップ',sort:10},{id:'00000000-0000-4000-8000-0000000000c2',kind:'accessory',name:'バルブ',sort:20}],system_settings:[{id:1,default_exchange_rate:150,default_tax_rate:10,default_cost_ratio:0.5,company_info:{company_name:'ローカル検証',address:'テスト住所'},bank_accounts:[]}],client_contacts:[],brands:[],external_forms:[],notifications:[],deal_productions:[],deal_shipments:[],documents:[],rfq_requests:[],factories:[],inventory_items:[],inventory_transactions:[],inbound_shipments:[],shipment_requests:[],deal_status_history:[],deal_design_files:[],deal_communications:[],deal_receipts:[]};failure=null;slowRead=null;number=1}
 reset()
 const server=http.createServer(async(req,res)=>{
  res.setHeader('access-control-allow-origin','*');res.setHeader('access-control-allow-headers','*');res.setHeader('access-control-allow-methods','GET,POST,PATCH,DELETE,HEAD,OPTIONS');res.setHeader('content-type','application/json')
  if(req.method==='OPTIONS'){res.end();return}
- let body='';for await(const chunk of req)body+=chunk;let input={};try{input=body?JSON.parse(body):{}}catch{}
+ const parts=[];for await(const chunk of req)parts.push(chunk);const received=Buffer.concat(parts);const body=received.toString();let input={};try{input=body?JSON.parse(body):{}}catch{}
  const url=new URL(req.url,'http://127.0.0.1:55440')
  const send=(data,status=200)=>{res.statusCode=status;res.end(JSON.stringify(data))}
- if(url.pathname==='/__reset'){reset();send({ok:true});return}
+ if(url.pathname==='/__reset'){accessFailure=null;reset();send({ok:true});return}
  if(url.pathname==='/__role'){
   if(!['sales','client','factory','logistics'].includes(input.role)){send({error:'invalid local role'},400);return}
   const factoryId=input.role==='factory'?'77777777-7777-4777-8777-777777777777':null
@@ -33,7 +35,13 @@ const server=http.createServer(async(req,res)=>{
   Object.assign(db.profiles[0],{role:input.role,client_id:input.role==='client'?IDs.client:null,factory_id:factoryId})
   send({ok:true});return
  }
+ if(url.pathname==='/__cap_quote_pages'){db.capQuotePages=true;send({ok:true});return}
  if(url.pathname==='/__slowRead'){slowRead=input.table;send({ok:true});return}
+ if(url.pathname==='/__access_failure'){accessFailure=input.kind;send({ok:true});return}
+ if(url.pathname==='/auth/v1/user'&&accessFailure==='auth'){send({message:'Identity unavailable'},503);return}
+ if(url.pathname==='/rest/v1/profiles'&&accessFailure==='profile'){send({message:'Role unavailable'},500);return}
+ if(url.pathname==='/rest/v1/profiles'&&accessFailure==='missing'){send({code:'PGRST116',message:'Unassigned'},406);return}
+ if(url.pathname==='/rest/v1/profiles'&&accessFailure==='unknown'){send({role:'unassigned'});return}
  if(url.pathname==='/__fail'){failure=input.table;send({ok:true});return}
  if(url.pathname==='/__state'){send(db);return}
  if(url.pathname==='/__ai_fail'){db.ai_fail=input.fail===true;send({ok:true});return}
@@ -44,17 +52,187 @@ const server=http.createServer(async(req,res)=>{
   const reply=db.ai_fail?null:system.includes('カタログ')?JSON.stringify({categories:[{l1:'袋',l2:'スタンド袋',l3:'ジップ付きスタンド'},{l1:'袋',l2:'ガゼット袋',l3:null},{l1:'カップ',l2:'紙カップ',l3:'二重断熱'},{l1:'袋',l2:'ガゼット袋',l3:null}],materials:['クラフト紙','アルミ蒸着','  '],print_colors:['1色','特色2色'],accessories:['バルブ','窓']}):system.includes('中国の工場あて')?'您好，样品已收到。\n--- 日本語訳 ---\nサンプルを受け取りました。':'お世話になっております。ご連絡の件、確認のうえご連絡します。'
   if(reply===null){send({error:{code:'server_error',message:'The server had an error'}},503);return}
   send({id:'resp_fixture',object:'response',status:'completed',model:input.model,output:[{type:'reasoning',summary:[]},{type:'message',role:'assistant',content:[{type:'output_text',text:reply}]}]});return}
- // ファイル保管の代役: アップロード・削除の要求があったことだけ記録する（中身は保存しない）
+ // Synthetic private storage. Never served from the public object route.
+ if(url.pathname.startsWith('/storage/v1/object/bao-work-files/')){
+   const path=url.pathname.slice('/storage/v1/object/bao-work-files/'.length)
+   const part=Array.from(workPlans.values()).find(p=>p.path===path)
+   if(!part||!['sales','admin'].includes(db.profiles[0].role)||part.removed)return send({message:'rejected'},403)
+   if(req.method==='POST'&&!workUploads.has(path)){
+     const form=await new Response(received,{headers:{'Content-Type':req.headers['content-type']}}).formData()
+     const file=[...form.values()].find(v=>v instanceof Blob)
+     if(!file)return send({message:'no upload'},400)
+     const bytes=Buffer.from(await file.arrayBuffer())
+     if(bytes.length!==part.attrs.size)return send({message:'size'},400)
+     workUploads.set(path,bytes);part.stamp={object:randomUUID(),generation:randomUUID()}
+     ;(db.storage_objects||=[]).push('bao-work-files/'+path)
+     return send({Key:path,Id:part.id})
+   }
+   if(req.method==='GET'&&workUploads.has(path)){
+     res.setHeader('Content-Type','application/octet-stream')
+     res.end(workUploads.get(path));return
+   }
+   return send({message:'rejected'},409)
+ }
  // 1回だけ使えるアップロード許可（工場の返信ページ）の代役
+ if(req.method==='GET'&&url.pathname.startsWith('/storage/v1/object/bao-case-files/')){
+   const file=caseUploads.get(url.pathname.slice('/storage/v1/object/bao-case-files/'.length))
+   if(!file)return send({message:'missing'},404)
+   res.setHeader('Content-Type','application/octet-stream')
+   res.end(file)
+   return
+ }
+ if(req.method==='PUT'&&url.pathname.startsWith('/storage/v1/object/upload/sign/bao-case-files/')){
+   const form=await new Response(received,{headers:{'Content-Type':req.headers['content-type']}}).formData()
+   const file=[...form.values()].find(v=>v instanceof Blob)
+   if(!file)return send({message:'no upload'},400)
+   caseUploads.set(url.pathname.slice('/storage/v1/object/upload/sign/bao-case-files/'.length),Buffer.from(await file.arrayBuffer()))
+ }
  if(url.pathname.startsWith('/storage/v1/object/upload/sign/')){db.storage_objects ||= [];const path=decodeURIComponent(url.pathname.slice('/storage/v1/object/upload/sign/'.length));if(req.method==='POST'&&!url.searchParams.get('token')){send({url:'/object/upload/sign/'+path+'?token=fixture-upload'})}else{db.storage_objects.push(path);send({Key:path})}return}
  if(url.pathname.startsWith('/storage/v1/object/')){db.storage_objects ||= [];const path=decodeURIComponent(url.pathname.slice('/storage/v1/object/'.length));if(req.method==='POST'){db.storage_objects.push(path);send({Key:path,Id:randomUUID()})}else if(req.method==='DELETE'){const gone=(input.prefixes||[]).map(x=>path+'/'+x);db.storage_objects=db.storage_objects.filter(x=>!gone.includes(x));send(gone.map(name=>({name})))}else if(req.method==='GET'&&path.startsWith('catalog-imports/')){/* カタログ置き場の代役: 置かれたファイルの中身の代わりに、PDF なら23ページの見本、画像なら小さな見本を返す */if(!db.storage_objects.includes(path)){send({error:'not found'},404)}else{res.setHeader('content-type',path.endsWith('.pdf')?'application/pdf':'image/jpeg');res.end(path.endsWith('.pdf')?samplePdf:Buffer.from('/9j/4AAQSkZJRg==','base64'))}}else send({})
   return}
- const table=url.pathname.split('/').pop()
+ const rpc=url.pathname.split('/').pop()
+ let table=({
+  phase1_save_deal_shipment:'save_deal_shipment',phase1_save_product:'save_project_product_v1',phase1_read_confirmation:'customer_confirmation_by_token',
+  phase1_customer_request:input.p_basis?'staff_confirm_customer_confirmation':'create_customer_confirmation',
+  phase1_preview_rfq:'preview_rfq_v2',phase1_create_rfq:'create_rfq_v2',phase1_rfq_context:'ext_rfq_context',
+  phase1_create_offer:'create_price_offer',phase1_create_agreement:'create_order_agreement',
+ })[rpc]??rpc
  if(req.method==='GET' && slowRead===table){slowRead=null;await new Promise(resolve=>setTimeout(resolve,1600))}
- if(failure===table){failure=null;send({code:'XX000',message:'Local simulated database failure'},500);return}
+ if(failure===table||failure===rpc){failure=null;send({code:'XX000',message:'Local simulated database failure'},500);return}
  if(url.pathname.includes('/rpc/')){
+  if(['phase1_document_review','phase1_issue_reviewed_document','phase1_decide_reviewed_document'].includes(rpc)){
+   const deny=message=>send({code:'P0001',message},400)
+   if(!['sales','admin'].includes(db.profiles[0]?.role))return deny('営業・管理者だけが操作できます')
+   const d=db.deals.find(r=>r.id===input.p_deal_id)
+   const kind=input.p_kind
+   if(!d||!['offer','agreement','receipt'].includes(kind))return deny('案件と書類を確認してください')
+   const collection={offer:'price_offers',agreement:'order_agreements',receipt:'deal_receipts'}[kind]
+   const prior=db[collection].filter(r=>r.deal_id===d.id).sort((a,b)=>(b.round||b.seq)-(a.round||a.seq))[0]
+   if(rpc==='phase1_decide_reviewed_document'){
+    if(prior?.status!=='sent'||prior.id!==input.p_document_id)return deny('対象の書類が変わりました。再読み込みして履歴を確認してください')
+    table={offer:'staff_decide_price_offer',agreement:'staff_decide_order_agreement',receipt:'staff_decide_deal_receipt'}[kind]
+   }else{
+    if(prior?.status==='sent')return deny('すでに回答待ちです。再読み込みして発行履歴を確認してください')
+    const rows=db.deal_quotes.filter(q=>q.deal_id===d.id&&q.quantity>0 && (kind==='offer'?
+       q.status!=='rejected'&&q.selling_price_jpy>0&&q.total_billing_jpy>0:q.status==='approved'))
+    const amounts=Object.fromEntries(rows.map(q=>[q.id,[q.quantity,q.selling_price_jpy,q.total_billing_jpy]]))
+    const target=db.client_contacts.filter(c=>c.client_id===d.client_id&&(!d.contact_id||c.id===d.contact_id))
+      .sort((a,b)=>Number(!!b.is_primary)-Number(!!a.is_primary))[0]
+    const total=kind==='agreement'?Math.ceil(rows.reduce((sum,q)=>sum+Number(q.total_billing_jpy),0)*1.1-1e-9):null
+    const reviewKey=createHash('sha256').update(JSON.stringify([d.id,kind,input.p_input,rows,prior,target])).digest('hex')
+    if(rpc==='phase1_document_review')return send({latestId:prior?.id??null,reviewKey,amounts,total,contactName:target?.name,contactEmail:target?.email})
+    if(input.p_review_key!==reviewKey)return deny('宛先・発行内容・履歴が変わりました。再読み込みして確認してください')
+    table={offer:'create_price_offer',agreement:'create_order_agreement',receipt:'create_deal_receipt'}[kind]
+    input={...input.p_input,p_deal_id:d.id}
+   }
+  }
+  if(table==='phase1_talk_status')return send([])
+  if(table==='phase1_page_actor'){
+    const {id,role,display_name,email,factory_id}=db.profiles[0]
+    return send({id,role,label:['factory','logistics'].includes(role)?display_name||email:null,
+      factoryId:role==='factory'?factory_id??null:null})
+  }
+   // Same precedence as bao_handoffs.arrival for the original receipt flow.
+   const confirmedArrival=id=>(db.factory_purchase_orders??[]).some(o=>o.deal_id===id&&o.status==='ordered')?null:
+     (db.deal_receipts??[]).filter(r=>r.deal_id===id&&r.status==='received').map(r=>r.arrived_on).sort().at(-1)??null
+   const summary=id=>({desiredOn:db.deals.find(d=>d.id===id)?.desired_delivery_date??null,firstForecastOn:null,originalOn:null,agreedOn:null,etaOn:null,etaFrom:null,actualOn:confirmedArrival(id),proposedOn:null,updatedAt:null,nextUpdateAt:null,risk:false,openCount:0,next:null,planCount:0,receivedCount:0,partial:false})
+  if(table==='phase1_customer_documents'){
+    const profile=db.profiles[0]
+    if(profile.role!=='client'||!profile.client_id)return send({message:'PORTAL_DENIED'},403)
+    const rows=(db.client_document_packets||[]).filter(p=>p.company_id===profile.client_id)
+    const offset=input.p_from,limit=input.p_size
+    return send(rows.slice(offset,offset+limit).map(row=>({...row,record_count:rows.length})))
+  }
+  if(table==='phase1_customer_workspace'){
+    const profile=db.profiles[0],company_id=profile.client_id
+    if(profile.role!=='client')return send({message:'PORTAL_DENIED'},403)
+    const mine=r=>r.client_id===company_id
+    const customer=db.clients.find(r=>r.id===company_id)
+    const deals=customer?db.deals.filter(d=>mine(d)&&!d.archived_at):[]
+    const inline=input.p_dates===true&&deals.length<=200
+    const rows=[{id:'account',company_id,section:'account',ordinal:0,
+      payload:{id:profile.id,profileId:profile.id,role:profile.role,label:profile.display_name,
+        company:customer?.short_name||customer?.company_name||null,orders:[],dateMode:inline?'inline':'separate',
+        dates:inline?Object.fromEntries(deals.map(d=>[d.id,summary(d.id)])):{}}}]
+    const add=(section,values)=>values.forEach((payload,i)=>rows.push({id:section+':'+payload.id,company_id,section,ordinal:i+1,payload}))
+    if(customer){
+      const stock=(db.inventory_items||[]).filter(mine)
+      const item=x=>stock.find(i=>i.id===x.item_id)
+      add('arrival',(db.inbound_shipments||[]).filter(s=>mine(s)&&s.status==='in_transit').map(s=>({...s,
+        lines:(db.inbound_shipment_items||[]).filter(l=>l.shipment_id===s.id)})))
+      add('deal',deals.map(d=>({document:null,...d})))
+      add('request',(db.shipment_requests||[]).filter(mine).map(r=>({...r,items:(db.shipment_request_items||[])
+        .filter(l=>l.request_id===r.id&&item(l)).map(l=>({...l,item:item(l)}))})))
+      add('sent',(db.inventory_transactions||[]).filter(t=>t.tx_type==='outbound'&&item(t)).map(t=>({...t,item:item(t)})))
+      const held=new Set((db.shipment_requests||[]).filter(r=>mine(r)&&r.status==='confirmed').map(r=>r.id))
+      add('stock',stock.map(i=>({...i,reserved_quantity:(db.shipment_request_items||[]).filter(l=>held.has(l.request_id)&&l.item_id===i.id).reduce((n,l)=>n+l.quantity,0)})))
+    }
+    const offset=Number(url.searchParams.get('offset')||0),limit=Number(url.searchParams.get('limit')||200)
+    res.setHeader('content-range',offset+'-'+Math.min(rows.length-1,offset+limit-1)+'/'+rows.length)
+    return send(rows.slice(offset,offset+limit))
+  }
+  if(table==='phase1_warehouse_directory'){
+    if(db.profiles[0].role!=='logistics')return send({message:'WAREHOUSE_DENIED'},403)
+    return send({kind:'warehouse',clients:db.clients.map(({id,company_name,short_name})=>({id,company_name,short_name:short_name??null}))})
+  }
   if(table==='archive_deal_safely'){if(!['sales','admin'].includes(db.profiles[0].role)){send({message:'Sales only'},403);return}const d=db.deals.find(x=>x.id===input.p_deal_id);if(!d){send({message:'Not found'},404);return}Object.assign(d,{archived_at:input.p_archive?now:null,archived_by:input.p_archive?IDs.user:null,archive_reason:input.p_archive?input.p_reason:null,archive_note:input.p_note});send(null);return}
 
+  if(table==='phase1_plan_staff_file'){
+    if(!['sales','admin'].includes(db.profiles[0].role))return send({message:'STAFF_FILE_DENIED'},403)
+    let p=workPlans.get(input.p_request)
+    if(!p){
+      const id=randomUUID()
+      p={id,deal:input.p_deal,attrs:input.p_attributes,path:input.p_deal+'/work/'+id,stamp:null,complete:false}
+      workPlans.set(input.p_request,p)
+    }
+    if(p.removed||p.deal!==input.p_deal||JSON.stringify(p.attrs)!==JSON.stringify(input.p_attributes))
+      return send({message:'STAFF_FILE_CHANGED'},409)
+    return send(p)
+  }
+  if(table==='phase1_commit_staff_file'){
+    const p=Array.from(workPlans.values()).find(p=>p.id===input.p_id)
+    if(!p||!p.stamp||p.stamp.object!==input.p_stamp?.object||p.attrs.digest!==input.p_digest)
+      return send({message:'STAFF_FILE_CHANGED'},409)
+    if(p.complete)return send(db.deal_design_files.find(f=>f.id===p.id))
+    const a=p.attrs,record={id:p.id,deal_id:p.deal,file_url:'/api/case-files/'+p.id,storage_path:p.path,
+      file_type:a.type,file_name:a.name,file_extension:a.extension,file_size_bytes:a.size,category:a.category,
+      version_number:++number,created_at:new Date().toISOString(),uploaded_by_user_id:user.id}
+    ;(db.deal_design_files||=[]).push(record);p.complete=true
+    return send(record)
+  }
+  if(table==='phase1_case_file'){
+    const p=Array.from(workPlans.values()).find(p=>p.id===input.p_id)
+    return send(!p?.complete||p.removed?null:{valid:true,name:p.attrs.name,path:p.path,bytes:p.attrs.size,digest:p.attrs.digest})
+  }
+  if(table==='phase1_withdraw_staff_file'){
+    const p=Array.from(workPlans.values()).find(p=>p.id===input.p_id)
+    const f=db.deal_design_files.find(f=>f.id===p?.id)
+    if(!f||f.version_number!==input.p_version)return send({message:'STAFF_FILE_CHANGED'},409)
+    db.deal_design_files=db.deal_design_files.filter(row=>row.id!==p.id);p.removed=true
+    return send(true)
+  }
+  if(table==='phase1_factory_choices'){
+   const rows=[...db.factories].sort((a,b)=>a.factory_name.localeCompare(b.factory_name)||a.id.localeCompare(b.id))
+   const offset=Number(url.searchParams.get('offset')||0),limit=Number(url.searchParams.get('limit')||200)
+   res.setHeader('content-range',String(offset)+'-'+String(Math.max(offset,Math.min(offset+limit,rows.length)-1))+'/'+rows.length)
+   send(rows.slice(offset,offset+limit).map(f=>({marks:{},...f})));return
+  }
+  if(table==='phase1_handoff_summaries'||table==='phase1_customer_dates'||table==='phase1_handoff_details'){
+   if(table==='phase1_handoff_details'){
+    send({audience:input.p_audience,dateId:null,moreDates:false,readonly:false,dates:[],tasks:[],recent:[],staff:[],scopes:[],notices:[],summary:summary(input.p_deal_id)})
+   }else send(Object.fromEntries(input.p_deal_ids.map(id=>[id,summary(id)])))
+   return
+  }
+  if(table==='phase1_proofs'||table==='phase1_shipping_queue'){send([]);return}
+  if(table==='phase1_confirmation_state'){
+   const d=db.deals.find(d=>d.id===input.p_deal_id)
+   if(!d){send({message:'案件が見つかりません'},400);return}
+   const latest=db.customer_confirmations.filter(x=>x.deal_id===d.id&&x.status!=='cancelled').sort((a,b)=>b.created_at.localeCompare(a.created_at))[0]
+   const items=confirmationItems(d.id)
+   const stale=!!latest?.snapshot.items.length&&JSON.stringify(items)!==JSON.stringify(latest.snapshot.items)
+   const contact=db.client_contacts.find(x=>x.client_id===d.client_id&&x.id===d.contact_id)||db.client_contacts.find(x=>x.client_id===d.client_id)
+   send({current:!stale&&latest?.status==='confirmed',stale,items,revision:d.id,reviewKey:'e'.repeat(64),changes:stale?['商品仕様']:[],recipientEmail:contact?.email??null,latestId:latest?.id??null,evidence:latest?.basis??null});return
+  }
   if(table==='my_shipment_orders'){
    const role=db.profiles[0].role
    send((db.fixture_shipment_context||[]).filter(c=>c.actor===role).map(c=>c.order));return
@@ -74,6 +252,10 @@ const server=http.createServer(async(req,res)=>{
    send({messages:[],has_more:false});return
   }
   if(['case_chat_targets','client_sample_invoices'].includes(table)){send([]);return}
+  if(table==='phase1_shared_finance'){
+   send(Object.fromEntries(input.p_deal_ids.map(id=>[id,(db.fixture_finance||[]).filter(r=>r.deal_id===id&&r.status==='active')])))
+   return
+  }
   if(table==='staff_client_finance_summary'){send((db.fixture_finance||[]).filter(r=>r.deal_id===input.p_deal_id));return}
   if(table==='preview_quote_pricing_v2'||table==='save_quote_pricing_v2'){
    try{
@@ -146,17 +328,33 @@ const server=http.createServer(async(req,res)=>{
   if(table==='set_deal_simple_status'){const d=db.deals.find(d=>d.id===input.p_deal_id);d.simple_status=input.p_to;db.deal_status_history.push({id:randomUUID(),deal_id:d.id,to_simple_status:input.p_to,changed_at:now,kind:'status'});send(null);return}
   // 再設計 工程9: 検収（受領の確認）とリピートの代役（ブラウザ配線確認用）。SQLの正しさは tests/process-stage9-sql.test.ts (PGlite) で検証する。
   // 工場の返信ページ・AIの使い分け の代役
-  if(['create_talk_link','talk_link_by_token','post_talk_link','save_ai_settings'].includes(table)){
+  if(table==='phase1_mail_progress'){res.setHeader('Access-Control-Expose-Headers','Content-Range');res.setHeader('Content-Range','*/0');send([]);return}
+  if(['create_talk_link','talk_link_by_token','post_talk_link','phase1_prepare_reply','phase1_post_reply','save_ai_settings'].includes(table)){
    db.talk_links ||= [];db.deal_communications ||= [];db.deal_design_files ||= [];db.notifications ||= [];db.factories ||= []
    const staff=['sales','admin'].includes(db.profiles[0]?.role),now=new Date().toISOString()
    try{
     if(table==='talk_link_by_token'){const l=db.talk_links.find(x=>x.token===input.p_token);send(l?{found:true,status:l.status,dealId:l.deal_id,dealCode:db.deals.find(d=>d.id===l.deal_id)?.deal_code,factoryName:db.factories.find(f=>f.id===l.factory_id)?.factory_name}:{found:false});return}
-    if(table==='post_talk_link'){const l=db.talk_links.find(x=>x.token===input.p_token);if(!l)throw new Error('このページは見つかりません');if(l.status!=='active')throw new Error('このページは使えなくなりました')
+    if(table==='phase1_prepare_reply'||table==='phase1_post_reply'){
+      const l=db.talk_links.find(x=>x.token===input.p_token)
+      if(!l||l.status!=='active')throw Error('inactive')
+      const fp=JSON.stringify([l.id,input.p_body,input.p_files])
+      if(!replyPlans.has(input.p_request))replyPlans.set(input.p_request,{fp,complete:false,slots:input.p_files.map(()=>{
+        const id=randomUUID();return {id,path:l.deal_id+'/link/'+id}
+      })})
+      const r=replyPlans.get(input.p_request)
+      if(fp!==r.fp)throw Error('mismatch')
+      const slots=r.slots.map(s=>({...s,stored:caseUploads.has(s.path)}))
+      if(table==='phase1_prepare_reply'){send({complete:r.complete,slots:r.complete?[]:slots});return}
+      if(r.complete){send(true);return}
+      if(slots.some(s=>!s.stored))throw Error('missing')
+      input.p_files=input.p_files.map((f,i)=>({...f,storage_path:slots[i].path,url:'/api/case-files/'+slots[i].id}))
+    }
+    if(table==='post_talk_link'||table==='phase1_post_reply'){const l=db.talk_links.find(x=>x.token===input.p_token);if(!l)throw new Error('このページは見つかりません');if(l.status!=='active')throw new Error('このページは使えなくなりました')
      const d=db.deals.find(d=>d.id===l.deal_id),name=db.factories.find(f=>f.id===l.factory_id)?.factory_name||'工場',files=input.p_files||[]
      if(files.some(f=>!String(f.storage_path).startsWith(d.id+'/')))throw new Error('ファイルの保存先が正しくありません')
      db.deal_communications.push({id:randomUUID(),deal_id:d.id,author_user_id:null,author_role:'factory',channel:'link',subject:name+'（返信ページ）',body:(input.p_body||'（本文なし）')+(files.length?'\n\n添付: '+files.map(f=>f.name).join('、'):''),is_read:false,occurred_at:now,created_at:now,updated_at:now})
      for(const f of files)db.deal_design_files.push({id:randomUUID(),deal_id:d.id,file_url:f.url,storage_path:f.storage_path,file_name:f.name,file_type:f.type,category:'talk_link',version_number:db.deal_design_files.filter(x=>x.deal_id===d.id).length+1,created_at:now})
-     l.post_count=(l.post_count||0)+1;d.waiting_on='us';db.notifications.push({id:randomUUID(),user_id:d.sales_user_id,deal_id:d.id,type:'dashboard',status:'pending',content:name+' から連絡が届きました。'});send({success:true});return}
+     l.post_count=(l.post_count||0)+1;d.waiting_on='us';db.notifications.push({id:randomUUID(),user_id:d.sales_user_id,deal_id:d.id,type:'dashboard',status:'pending',content:name+' から連絡が届きました。'});if(table==='phase1_post_reply'){replyPlans.get(input.p_request).complete=true;send(true)}else send({success:true});return}
     if(!staff){send({code:'42501',message:'この操作は営業・管理者のみ利用できます'},403);return}
     if(table==='save_ai_settings'){Object.assign(db.ai_settings[0],{draft_model:input.p_draft_model,catalog_model:input.p_catalog_model});send({success:true});return}
     if(!db.deal_quotes.some(q=>q.deal_id===input.p_deal_id&&q.factory_id===input.p_factory_id))throw new Error('この案件で見積をもらっている工場を選んでください')
@@ -172,8 +370,9 @@ const server=http.createServer(async(req,res)=>{
     db.deal_status_history.push({id:randomUUID(),deal_id:d.id,note:`受領 納品書 ${r.delivery_note_number}。案件完了${via==='staff'?'（営業が記録）':''}`,kind:'status',created_at:now})
     if(via==='link')db.notifications.push({id:randomUUID(),user_id:d.sales_user_id,deal_id:d.id,type:'dashboard',status:'pending',content:`${d.client_name_text||'顧客'} が「${d.deal_name}」の受領を確認しました。案件完了です。`,created_at:now})}
    try{
-    if(table==='deal_receipt_by_token'){const r=db.deal_receipts.find(x=>x.token===input.p_token),i=db.issuer_companies.find(c=>c.id===r?.snapshot.issuer.id);send(r?{found:true,status:r.status,snapshot:r.snapshot,receivedAt:r.received_at,logo:i?.logo_data||null,stamp:i?.stamp_data||null}:{found:false});return}
-    if(table==='confirm_deal_receipt'){const r=db.deal_receipts.find(x=>x.token===input.p_token);if(!r)throw new Error('このページは見つかりません');if(r.status==='received'){send({success:true,already:true});return}if(r.status!=='sent')throw new Error('この確認依頼は取り消されました。担当者から届いた新しいメールをご確認ください');finish(r,'link');send({success:true,already:false,customerEmail:r.contact_email,customerName:r.contact_name,snapshot:r.snapshot});return}
+    if(table==='deal_receipt_by_token'){const r=db.deal_receipts.find(x=>x.token===input.p_token),i=db.issuer_companies.find(c=>c.id===r?.snapshot.issuer.id);send(r?.status==='cancelled'?{found:true,status:'cancelled'}:r?{found:true,status:r.status,snapshot:r.snapshot,receivedAt:r.received_at,
+      logo:r.status==='received'?i?.logo_data||null:null,stamp:r.status==='received'?i?.stamp_data||null:null}:{found:false});return}
+    if(table==='confirm_deal_receipt'){const r=db.deal_receipts.find(x=>x.token===input.p_token);if(!r)throw new Error('このページは見つかりません');if(r.status==='received'){send({success:true,already:true});return}if(r.status!=='sent')throw new Error('この確認依頼は取り消されました。担当者から届いた新しいメールをご確認ください');finish(r,'link');send({success:true,already:false});return}
     if(!staff){send({code:'42501',message:'この操作は営業・管理者のみ利用できます'},403);return}
     const d=db.deals.find(d=>d.id===input.p_deal_id)
     if(table==='create_deal_receipt'){
@@ -213,13 +412,22 @@ const server=http.createServer(async(req,res)=>{
     const has=c=>db.deal_design_files.some(f=>f.deal_id===d.id&&f.category===c),food=db.deal_products.some(x=>x.deal_id===d.id&&x.food_inspection_required===true)
     if(a==='notified'){s.notify_status=p.status;send({success:true});return}
     if(s.shipped_on)throw new Error('発送完了を記録したあとは変更できません')
+    if(rpc==='phase1_save_deal_shipment'){
+     const f=input.p_expected
+     if(!f||f.revision!==(s.updated_at??null)||f.requestedAt!==(s.requested_at??null)||f.packedAt!==(s.packed_at??null)
+       ||f.cartonCount!==(s.carton_count??null)||f.inspectionDays!==(s.inspection_days??null)
+       ||f.shipTo.name!==(s.ship_to_name||'')||f.shipTo.postalCode!==(s.ship_to_postal_code||'')
+       ||f.shipTo.address!==(s.ship_to_address||'')||f.shipTo.phone!==(s.ship_to_phone||''))
+       throw Error('発送内容が変更されました。再読み込みして届け先・箱数・ラベルを確認してください。')
+    }
     let wait='us',stage=8
     if(a==='completion'){if(!has('ship_done'))throw new Error('先に完成品の写真・動画を登録してください');s.completion_received_at ||= now;s.completion_note ||= String(p.note||'').trim()||null}
-    else if(a==='destination'){if(!String(p.name||'').trim()||!String(p.address||'').trim())throw new Error('届け先の名前と住所を入力してください');if(!(Number(p.carton_count)>=1))throw new Error('箱数を入力してください');if(food&&String(p.inspection_days??'')==='')throw new Error('食品検査の日数を入力してください');Object.assign(s,{ship_to_name:String(p.name).trim(),ship_to_postal_code:String(p.postal_code||'').trim()||null,ship_to_address:String(p.address).trim(),ship_to_phone:String(p.phone||'').trim()||null,carton_count:Number(p.carton_count),inspection_days:food?Number(p.inspection_days):null});send({success:true});return}
+    else if(a==='destination'){if(!String(p.name||'').trim()||!String(p.address||'').trim())throw new Error('届け先の名前と住所を入力してください');if(!(Number(p.carton_count)>=1))throw new Error('箱数を入力してください');if(food&&String(p.inspection_days??'')==='')throw new Error('食品検査の日数を入力してください');Object.assign(s,{ship_to_name:String(p.name).trim(),ship_to_postal_code:String(p.postal_code||'').trim()||null,ship_to_address:String(p.address).trim(),ship_to_phone:String(p.phone||'').trim()||null,carton_count:Number(p.carton_count),inspection_days:food?Number(p.inspection_days):null,updated_at:now});send({success:true});return}
     else if(a==='request'){if(!s.completion_received_at)throw new Error('先に工場の完了報告を確認してください');if(!s.ship_to_address||!s.carton_count)throw new Error('先に届け先と箱数を保存してください');s.requested_at ||= now;wait='factory'}
     else if(a==='packed'){if(!s.requested_at)throw new Error('先に工場へ発送を依頼してください');if(!has('ship_pack'))throw new Error('先に梱包の写真を登録してください');if(!has('ship_label'))throw new Error('先にラベルを貼った写真を登録してください');s.packed_at ||= now;wait='factory'}
     else if(a==='shipped'){if(!s.packed_at)throw new Error('先に梱包とラベル貼付の写真を確認してください');if(!String(p.tracking_number||'').trim())throw new Error('追跡番号を入力してください');Object.assign(s,{carrier:String(p.carrier||'').trim()||null,tracking_number:String(p.tracking_number).trim(),tracking_url:String(p.tracking_url||'').trim()||null,shipped_on:p.shipped_on});wait='client';stage=9}
     else throw new Error('操作が不正です')
+    s.updated_at=now
     d.process_stage=Math.max(d.process_stage||1,stage);d.waiting_on=wait;db.deal_status_history.push({id:randomUUID(),deal_id:d.id,note:'発送: '+a,kind:'status',created_at:now})
     if(a==='shipped'){const c=db.client_contacts.filter(c=>c.client_id===d.client_id).sort((x,y)=>Number(!!y.is_primary)-Number(!!x.is_primary))[0];send({success:true,contactName:c?.name||null,contactEmail:c?.email||null,clientName:d.client_name_text,dealName:d.deal_name});return}
     send({success:true});return
@@ -376,7 +584,7 @@ const server=http.createServer(async(req,res)=>{
    const staff=['sales','admin'].includes(db.profiles[0]?.role)
    const make=dealId=>{
     const d=db.deals.find(d=>d.id===dealId);if(!d)throw new Error('案件が見つかりません')
-    const items=db.deal_products.filter(p=>p.deal_id===d.id).sort((a,b)=>(a.sort_order||a.product_no)-(b.sort_order||b.product_no)).map(p=>{const v=db.deal_product_variants.filter(v=>v.product_id===p.id)[0];return {name:p.description,quantities:[...new Set(db.deal_quotes.filter(q=>v&&q.variant_id===v.id&&q.quantity!=null).map(q=>q.quantity))].sort((a,b)=>a-b),shipping_mode:p.shipping_mode||null,sample_required:!!p.sample_required,food_inspection_required:!!p.food_inspection_required,notes:null,memo:p.product_memo||null}})
+    const items=confirmationItems(d.id)
     if(!items.length)throw new Error('先に商品を登録してください')
     const c=db.client_contacts.filter(c=>c.client_id===d.client_id).sort((a,b)=>Number(b.id===d.contact_id)-Number(a.id===d.contact_id)||Number(!!b.is_primary)-Number(!!a.is_primary))[0]
     db.customer_confirmations.filter(x=>x.deal_id===d.id&&x.status==='pending').forEach(x=>{x.status='cancelled'})
@@ -390,7 +598,7 @@ const server=http.createServer(async(req,res)=>{
     if(!staff){send({code:'42501',message:'この操作は営業・管理者のみ利用できます'},403);return}
     if(table==='create_customer_confirmation'){const row=make(input.p_deal_id);send({success:true,id:row.id,token:row.token,contactName:row.contact_name,contactEmail:row.contact_email,snapshot:row.snapshot});return}
     if(table==='mark_customer_confirmation_sent'){const row=db.customer_confirmations.find(x=>x.id===input.p_id);Object.assign(row,{send_status:input.p_status,sent_at:new Date().toISOString()});send({success:true});return}
-    if(table==='staff_confirm_customer_confirmation'){const row=db.customer_confirmations.find(x=>x.deal_id===input.p_deal_id&&x.status==='pending')||make(input.p_deal_id);finish(row,'staff');send({success:true});return}
+    if(table==='staff_confirm_customer_confirmation'){const row=db.customer_confirmations.find(x=>x.deal_id===input.p_deal_id&&x.status==='pending')||make(input.p_deal_id);finish(row,'staff');row.basis=input.p_basis;send({success:true});return}
    }catch(error){send({code:'P0001',message:error.message},400);return}
   }
   // 再設計 工程2: 商品登録の代役（ブラウザ配線確認用）。検査・名前付け・数量の扱いの正しさは tests/process-stage2-sql.test.ts (PGlite) で検証する。
@@ -412,13 +620,15 @@ const server=http.createServer(async(req,res)=>{
    const mine=db.deal_products.filter(x=>x.deal_id===d.id)
    if(!product){product={id:randomUUID(),deal_id:d.id,product_no:Math.max(0,...mine.map(x=>x.product_no||0))+1,sort_order:Math.max(0,...mine.map(x=>x.sort_order||x.product_no||0))+1,is_selected:false};db.deal_products.push(product)}
    Object.assign(product,{description:name,category_l1:p.category_l1,category_l2:p.category_l2,category_l3:p.category_l3,category_note:p.category_note,shipping_mode:p.shipping_mode,shipping_arranger:p.shipping_arranger,sample_required:!!p.sample_required,food_inspection_required:!!p.food_inspection_required,product_memo:p.memo})
-   let variant=db.deal_product_variants.filter(v=>v.product_id===product.id).sort((a,b)=>a.variant_order-b.variant_order)[0]
+   const variants=db.deal_product_variants.filter(v=>v.product_id===product.id)
+   let variant=p.variant_id?variants.find(v=>v.id===p.variant_id):!p.alternative?variants.sort((a,b)=>a.variant_order-b.variant_order)[0]:null
    if(!variant){variant={id:randomUUID(),product_id:product.id,deal_products:{deal_id:d.id},variant_label:'標準',variant_order:0,is_selected:false};db.deal_product_variants.push(variant)}
-   Object.assign(variant,{size_mode:p.size_mode,width_mm:p.size_mode==='box'&&p.width_mm?Number(p.width_mm):null,height_mm:['box','round'].includes(p.size_mode)&&p.height_mm?Number(p.height_mm):null,depth_mm:p.size_mode==='box'&&p.depth_mm?Number(p.depth_mm):null,diameter_mm:p.size_mode==='round'&&p.diameter_mm?Number(p.diameter_mm):null,capacity_text:p.size_mode==='capacity'?p.capacity_text:null,size_note:p.size_note,material:p.material,material_note:p.material_note,print_color_count:p.print_color_count,print_note:p.print_note,accessories:p.accessories||[],accessories_note:p.accessories_note})
+   Object.assign(variant,{spec_revision:randomUUID(),specification:p.specification??null,quantity_unit:p.quantity_unit??'個',requested_quantities:p.quantities,
+    ...(p.alternative?{variant_label:p.variant_label,variant_order:variant.variant_order||variants.length}:{}),size_mode:p.size_mode,width_mm:p.size_mode==='box'&&p.width_mm?Number(p.width_mm):null,height_mm:['box','round'].includes(p.size_mode)&&p.height_mm?Number(p.height_mm):null,depth_mm:p.size_mode==='box'&&p.depth_mm?Number(p.depth_mm):null,diameter_mm:p.size_mode==='round'&&p.diameter_mm?Number(p.diameter_mm):null,capacity_text:p.size_mode==='capacity'?p.capacity_text:null,size_note:p.size_note,material:p.material,material_note:p.material_note,print_color_count:p.print_color_count,print_note:p.print_note,accessories:p.accessories||[],accessories_note:p.accessories_note})
    const blocked=db.deal_quotes.find(q=>q.variant_id===variant.id&&!p.quantities.includes(q.quantity)&&(q.factory_unit_price_usd!=null||q.selling_price_jpy!=null))
    if(blocked){send({code:'P0001',message:`数量 ${blocked.quantity} には工場の価格や見積の記録があるため外せません`},400);return}
    db.deal_quotes=db.deal_quotes.filter(q=>q.variant_id!==variant.id||p.quantities.includes(q.quantity))
-   for(const quantity of p.quantities)if(!db.deal_quotes.some(q=>q.variant_id===variant.id&&q.quantity===quantity))db.deal_quotes.push({id:randomUUID(),deal_id:d.id,variant_id:variant.id,quantity,status:'drafting',version:1})
+   for(const quantity of p.quantities)if(!db.deal_quotes.some(q=>q.variant_id===variant.id&&q.quantity===quantity))db.deal_quotes.push({id:randomUUID(),deal_id:d.id,variant_id:variant.id,spec_revision:variant.spec_revision,quantity_unit:variant.quantity_unit,quantity,status:'drafting',version:1})
    d.process_stage=Math.max(d.process_stage||1,2)
    const result={success:true,productId:product.id,variantId:variant.id,name};db.wizard_requests.push({request_id:input.p_request_id,user_id:IDs.user,operation:'project_product',payload:p,result});send(result);return
   }
@@ -456,7 +666,7 @@ const server=http.createServer(async(req,res)=>{
    if(changed){db.deal_status_history.push({id:randomUUID(),deal_id:d.id,changed_at:now,kind:'status',note:`工程を ${d.process_stage} から ${input.p_stage} に変更`});d.process_stage=input.p_stage}
    send({success:true,changed});return
   }
-  if(['ext_form_by_token','ext_rfq_context','ext_submit_rfq','portal_factory_rfqs','portal_my_deals','create_factory_order_atomic','create_inbound_shipment_atomic','receive_inbound_shipment_atomic','create_shipment_request_atomic','ship_shipment_request_atomic'].includes(table)){try{send(workflowRpc(table,input))}catch(error){send({code:'P0001',message:error.message},400)}return}
+  if(['ext_form_by_token','ext_rfq_context','ext_submit_rfq','portal_factory_rfqs','portal_my_deals','create_factory_order_atomic','create_inbound_shipment_atomic','receive_inbound_shipment_atomic','create_shipment_request_atomic','phase1_request_shipment','phase1_confirm_shipment','ship_shipment_request_atomic'].includes(table)){try{send(workflowRpc(table,input))}catch(error){send({code:'P0001',message:error.message},400)}return}
   send(null);return
  }
  if(!db[table])db[table]=[]
@@ -510,6 +720,9 @@ const server=http.createServer(async(req,res)=>{
  const totalRows=rows.length
  if(url.searchParams.has('offset'))rows=rows.slice(Number(url.searchParams.get('offset')))
  if(url.searchParams.has('limit'))rows=rows.slice(0,Number(url.searchParams.get('limit')))
+ if(db.capQuotePages && req.method==='GET'&&['deal_quotes','deal_communications'].includes(table)){
+  rows=rows.slice(0,150)
+ }
  res.setHeader('content-range',`0-${Math.max(rows.length-1,0)}/${totalRows}`)
  if(req.method==='HEAD'){res.end();return}
  const single=req.headers.accept?.includes('vnd.pgrst.object')
@@ -519,6 +732,16 @@ const server=http.createServer(async(req,res)=>{
 server.listen(55440,'127.0.0.1',()=>console.log('Local synthetic Supabase fixture listening on 127.0.0.1:55440'))
 
 // Browser-only synthetic implementation. SQL rollback/authorization is separately exercised in PGlite.
+function confirmationItems(id) {
+ return db.deal_products.filter(p=>p.deal_id===id).sort((a,b)=>(a.sort_order||a.product_no)-(b.sort_order||b.product_no)).flatMap(p=>{
+  const vs=db.deal_product_variants.filter(v=>v.product_id===p.id).sort((a,b)=>a.variant_order-b.variant_order)
+  return (vs.length?vs:[{}]).map(v=>({
+   name:p.description,variant_label:v.variant_label,quantity_unit:v.quantity_unit||'個',spec_revision:v.spec_revision,specification:v.specification,
+   quantities:v.requested_quantities||[...new Set(db.deal_quotes.filter(q=>v.id&&q.variant_id===v.id&&q.quantity!=null).map(q=>q.quantity))].sort((a,b)=>a-b),
+   shipping_mode:p.shipping_mode||null,sample_required:p.sample_required??null,food_inspection_required:p.food_inspection_required??null,notes:null,memo:p.product_memo||null,
+  }))
+ })
+}
 function rfqPreview(input){
  if(!['sales','admin'].includes(db.profiles[0]?.role))throw new Error('Staff only')
  if(!input.p_selection?.length)throw new Error('Select specifications and quantities')
@@ -576,7 +799,9 @@ function workflowRpc(name,input) {
   if(f.status==='submitted'){if(JSON.stringify(f.submission_data)===JSON.stringify(input.p_payload))return {success:true};throw new Error('Already submitted')}
   if(inv.factory_id)for(const line of input.p_payload.products){
    const quantities=f.context.schema_version===2?[line.quantity]:f.context.requested_lines.find(l=>l.variant_id===line.variant_id).quantities
-   for(const quantity of quantities)db.deal_quotes.push({id:randomUUID(),deal_id:rfq.deal_id,variant_id:line.variant_id,factory_id:inv.factory_id,quantity,moq:line.moq,factory_unit_price_usd:line.unit_price_usd,status:'drafting',source_type:'rfq_response',version:db.deal_quotes.length+1,factory_response:{line,invitation_id:inv.id}})
+   const origin=db.deal_product_variants.find(v=>v.id===line.variant_id)
+   for(const quantity of quantities)db.deal_quotes.push({id:randomUUID(),deal_id:rfq.deal_id,variant_id:line.variant_id,
+    quantity_unit:origin?.quantity_unit??'個',spec_revision:origin?.spec_revision??null,factory_id:inv.factory_id,quantity,moq:line.moq,factory_unit_price_usd:line.unit_price_usd,status:'drafting',source_type:'rfq_response',version:db.deal_quotes.length+1,factory_response:{line,invitation_id:inv.id}})
   }
   inv.responded_at=now;f.submitted_at=now;f.status='submitted';f.submission_data=input.p_payload;rfq.status='fully_responded';return {success:true,deal_id:rfq.deal_id}
  }
@@ -599,7 +824,18 @@ function workflowRpc(name,input) {
  }
  if(name==='receive_inbound_shipment_atomic'){
   if(!staff&&!logistics)throw new Error('Warehouse or staff only');const s=db.inbound_shipments.find(s=>s.id===input.p_shipment_id);if(s.status==='received')return {success:true}
-  for(const r of input.p_received){const line=db.inbound_shipment_items.find(l=>l.id===r.line_id);const item={id:randomUUID(),client_id:s.client_id,deal_id:s.deal_id,item_name:line.item_name,unit:'個',quantity_on_hand:r.received_quantity,cartons_on_hand:line.expected_cartons,created_at:now,updated_at:now};db.inventory_items.push(item);line.item_id=item.id;line.received_quantity=r.received_quantity;db.inventory_transactions.push({id:randomUUID(),item_id:item.id,tx_type:'inbound',quantity_delta:r.received_quantity,created_at:now})}s.status='received';return {success:true}
+  for(const r of input.p_received){const line=db.inbound_shipment_items.find(l=>l.id===r.line_id);const item={id:randomUUID(),client_id:s.client_id,deal_id:s.deal_id,item_name:line.item_name,unit:line.quantity_unit || r.quantity_unit,quantity_on_hand:r.received_quantity,cartons_on_hand:r.received_cartons??null,cartons_verified:r.received_cartons!=null,created_at:now,updated_at:now};db.inventory_items.push(item);line.item_id=item.id;line.received_quantity=r.received_quantity;db.inventory_transactions.push({id:randomUUID(),item_id:item.id,tx_type:'inbound',quantity_delta:r.received_quantity,created_at:now})}s.status='received';return {success:true}
+ }
+ if(name==='phase1_confirm_shipment'){
+  const request=db.shipment_requests.find(r=>r.id===input.p_id)
+  if(!staff||request?.status!=='requested')throw new Error('確認できません')
+  request.status='confirmed'
+  return {success:true}
+ }
+ if(name==='phase1_request_shipment'){
+  const requestNo='SR-'+input.p_request_id.replaceAll('-','')
+  if(!db.shipment_requests.some(r=>r.request_no===requestNo))workflowRpc('create_shipment_request_atomic',{...input,p_request_no:requestNo})
+  return {success:true,requestNo}
  }
  if(name==='create_shipment_request_atomic'){
   const p=input.p_input;const clientId=staff?p.client_id:db.profiles[0].client_id;db.shipment_request_items ||= []

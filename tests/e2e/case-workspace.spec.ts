@@ -127,7 +127,9 @@ test('2商品に旧方式の別仕様を追加しても、各2仕様・各3数�
   for (const index of [0,1]) {
     const card = cards.nth(index)
     await card.getByText('仕様案 2件を比較').click()
-    await expect(card.getByText(/顧客確認の対象/)).toBeVisible()
+    await expect(card.getByText(/顧客確認の対象/)).toHaveCount(2)
+    await expect(card.getByText('標準（顧客確認の対象）')).toBeVisible()
+    await expect(card.getByText('B（顧客確認の対象）')).toBeVisible()
     await expect(card.getByText(/数量.*1,000個.*2,000個.*3,000個/)).toHaveCount(2)
     for (const width of [100 + 20 * index,110 + 20 * index]) {
       await expect(card.getByText(new RegExp('幅' + width + '.*高さ150.*PET'))).toBeVisible()
@@ -248,4 +250,41 @@ test('狭い画面で商品の未入力箇所へ戻り、トークとナビを�
   const after = await (await request.get(fixture + '/__state')).json()
   expect(after.deal_products).toEqual(before.deal_products)
   expect(after.deal_quotes).toEqual(before.deal_quotes)
+})
+
+test('案件の取得が遅い時だけ読込状況を知らせ、ホームと一覧で再操作できる', async ({ page, request }) => {
+  for (const path of ['/', '/deals']) {
+    await request.post(fixture + '/__slowRead', { data: { table: 'deals' } })
+    await page.goto(path, { waitUntil: 'commit' })
+    const status = page.getByRole('status').filter({ hasText: '案件と次の対応を読み込んでいます' })
+    await expect(status).toBeVisible()
+    await expect(page.locator('form.case-tools input[type=search]')).toBeEnabled()
+    await expect(status).toHaveCount(0)
+    await expect(page.locator('.case-matrix-row:not(.case-matrix-head)')).toHaveCount(1)
+  }
+  for (const [path, table, caption, target] of [
+    [deal, 'deals', '案件の進み具合と記録', '#case-step-work'],
+    ['/deals/new', 'clients', '取引先と登録項目', 'main h1'],
+  ]) {
+    await request.post(fixture + '/__slowRead', { data: { table } })
+    await page.goto(path, { waitUntil: 'commit' })
+    const status = page.getByRole('status').filter({ hasText: caption + 'を読み込んでいます' })
+    await expect(status).toBeVisible()
+    await expect(page.locator(target).first()).toBeVisible()
+    await expect(status).toHaveCount(0)
+  }
+})
+
+test('速い表示から遅い再読込に移っても案件情報を閉じず、操作の位置を残す', async ({ page, request }) => {
+  await page.goto(deal)
+  const info = page.getByRole('button', { name: '案件情報', exact: true })
+  await info.press('Enter')
+  await expect(info).toHaveAttribute('aria-expanded', 'true')
+  await request.post(fixture + '/__slowRead', { data: { table: 'deals' } })
+  const refresh = page.getByRole('button', { name: '表示を更新', exact: true })
+  await refresh.click()
+  await expect(refresh).toBeDisabled()
+  await expect(refresh).toBeEnabled({timeout:15000})
+  await expect(info).toHaveAttribute('aria-expanded', 'true')
+  await expect(page.locator('#case-info')).toBeVisible()
 })

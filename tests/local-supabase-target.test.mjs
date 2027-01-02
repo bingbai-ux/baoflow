@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { checkedTarget, localTarget } from '../scripts/local-supabase-target.cjs'
+import { checkedTarget, localTarget, testEngine } from '../scripts/local-supabase-target.cjs'
 import { sourceMigrations } from '../scripts/local-supabase-stack.mjs'
 
 const synthetic = {
@@ -60,4 +60,16 @@ test('外部宛・同報・別の接続先を拒否し、テスト用メール�
     globalThis.fetch = original
     process.env = before
   }
+})
+
+test('負荷試験は指定のローカル環境だけで行い、外部接続や意図しない環境への切替を拒む', () => {
+  const env = { HOME:'/Users/test', DOCKER_HOST:'tcp://remote.invalid', DOCKER_CONTEXT:'remote' }
+  assert.deepEqual(testEngine(env),{context:'colima', socket:'unix:///Users/test/.colima/default/docker.sock'})
+  assert.deepEqual(testEngine({...env,BAO_TEST_STACK:'isolated'}),{
+    context:'colima-bao-phase1', socket:'unix:///Users/test/.colima/bao-phase1/docker.sock',
+  })
+  for (const val of ['','production','other','tcp://example.test']) {
+    assert.throws(()=>testEngine({...env,BAO_TEST_STACK:val}), /Unknown synthetic/)
+  }
+  assert.throws(()=>testEngine({}), /home directory/)
 })

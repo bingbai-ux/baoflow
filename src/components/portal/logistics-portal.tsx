@@ -3,13 +3,14 @@
 // Sprint 12: ロジ会社(倉庫)ポータル。
 // 入庫予定の追跡・検収入庫 / 任意のクライアントを選んだ手動入庫 / 出荷依頼の出荷処理 / 発送履歴。
 
-import { useState, useTransition } from 'react'
-import { useRouter } from 'next/navigation'
+import { useState } from 'react'
 import { SectionNavigation, useSectionNavigation } from '@/components/ui/section-navigation'
 import { InboundSection } from '@/components/inventory/inbound-section'
 import { RequestsSection } from '@/components/inventory/requests-section'
 import { ShippingHistory } from '@/components/inventory/shipping-history'
-import { createInventoryItem, recordInventoryTransaction } from '@/lib/actions/inventory'
+import { useStockEntry } from '@/components/inventory/stock-entry'
+import { todayInJapan } from '@/lib/process/stages'
+import { stockVersion } from '@/lib/warehouse/stock-ledger'
 import type { InventoryItemRow, OutboundHistoryRow } from '@/lib/actions/inventory'
 import type { InboundShipmentRow } from '@/lib/actions/inbound'
 import type { ShipmentRequestRow } from '@/lib/actions/shipment-requests'
@@ -23,6 +24,7 @@ interface ClientOpt {
 }
 
 interface Props {
+  actor:string
   shipments: InboundShipmentRow[]
   requests: ShipmentRequestRow[]
   items: InventoryItemRow[]
@@ -35,7 +37,7 @@ type Tab = 'inbound' | 'manual' | 'requests' | 'shipping' | 'stock'
 const inputCls =
   'bg-[#EFEFEA] rounded-[12px] px-3 py-2 text-[12.5px] font-body text-[#351E28] border border-transparent outline-none focus:border-[#B03616] w-full'
 
-export function LogisticsPortal({ shipments, requests, items, clients, outbound }: Props) {
+export function LogisticsPortal({ actor, shipments, requests, items, clients, outbound }: Props) {
   const inTransit = shipments.filter((s) => s.status === 'in_transit').length
   const readyReq = requests.filter(r => r.status === 'confirmed').length
   const waitingReq = requests.filter(r => r.status === 'requested').length
@@ -67,7 +69,7 @@ export function LogisticsPortal({ shipments, requests, items, clients, outbound 
       {tab === 'inbound' && (
         <InboundSection shipments={shipments} clients={clients} items={items} />
       )}
-      {tab === 'manual' && <ManualInbound clients={clients} items={items} />}
+      {tab === 'manual' && <ManualInbound actor={actor} clients={clients} items={items} />}
       {tab === 'requests' && <RequestsSection requests={requests} mode="logistics" />}
       {tab === 'shipping' && <ShippingHistory txs={outbound} />}
       {tab === 'stock' && <StockList items={items} clients={clients} />}
@@ -76,10 +78,11 @@ export function LogisticsPortal({ shipments, requests, items, clients, outbound 
 }
 
 /** 入庫予定を経由しない直接入庫: クライアント → 既存商品 or 新規商品 → 数量 */
-function ManualInbound({ clients, items }: { clients: ClientOpt[]; items: InventoryItemRow[] }) {
-  const router = useRouter()
+function ManualInbound({ actor, clients, items }: { actor:string; clients: ClientOpt[]; items: InventoryItemRow[] }) {
   const { toast } = useUi()
-  const [pending, startTransition] = useTransition()
+  const [date,setDate]=useState(todayInJapan)
+  const [unit,setUnit]=useState('個')
+  const [seen,setSeen]=useState<ReturnType<typeof stockVersion>|null>(null)
   const [clientId, setClientId] = useState('')
   const [itemId, setItemId] = useState('')
   const [newName, setNewName] = useState('')
@@ -89,52 +92,51 @@ function ManualInbound({ clients, items }: { clients: ClientOpt[]; items: Invent
 
   const clientItems = items.filter((i) => i.client_id === clientId)
 
-  const submit = () =>
-    startTransition(async () => {
-      const q = Number(qty)
-      if (!clientId) return toast('クライアントを選んでください', 'warn')
-      if (!Number.isSafeInteger(q) || q <= 0) return toast('数量は1以上の整数で入力してください', 'warn')
-      if (cartons && (!Number.isSafeInteger(Number(cartons)) || Number(cartons) < 0)) return toast('箱数は0以上の整数で入力してください', 'warn')
-
-      if (itemId) {
-        const r = await recordInventoryTransaction({
-          item_id: itemId,
-          tx_type: 'inbound',
-          quantity: q,
-          note: note || '手動入庫',
-          cartons_delta: cartons ? Number(cartons) : null,
-        })
-        if (!r.success) return toast(r.error || '入庫に失敗しました', 'warn')
-      } else {
-        if (!newName.trim()) return toast('新規商品名を入力してください', 'warn')
-        const r = await createInventoryItem({
-          client_id: clientId,
-          item_name: newName,
-          first_quantity: q,
-          first_cartons: cartons ? Number(cartons) : null,
-          note: note || null,
-        })
-        if (!r.success) return toast(r.error || '登録に失敗しました', 'warn')
-      }
-      toast('入庫を記録しました')
-      setItemId('')
-      setNewName('')
-      setQty('')
-      setCartons('')
-      setNote('')
-      router.refresh()
-    })
+  const selected=clientItems.find(i=>i.id===itemId)
+  function resetEntry(){
+    setItemId('')
+    setSeen(null)
+    setNewName('')
+    setQty('')
+    setCartons('')
+    setNote('')
+    setDate(todayInJapan())
+    setUnit('個')
+  }
+  const {pending,locked,feedback,submit:save}=useStockEntry(actor,'warehouse',resetEntry)
+  function canChangeTarget(){
+    const edited=qty||cartons||note||newName||unit!=='個'||date!==todayInJapan()
+    return !edited||window.confirm('入庫先を変更すると、入力中の商品名・数量・メモなどを破棄します。変更しますか？')
+  }
+  const submit=()=>{
+    if(!clientId)return toast('クライアントを選んでください','warn')
+    if(itemId){
+      if(!selected||!seen||seen.client!==clientId||seen.id!==itemId)return toast('対象の商品をもう一度選択してください','warn')
+      void save({kind:'movement',seen,input:{
+        item_id:itemId,tx_type:'inbound',quantity:Number(qty),note:note||'手動入庫',occurred_on:date,
+        cartons_delta:cartons?Number(cartons):null,
+      }})
+    }else{
+      void save({kind:'new',input:{
+        client_id:clientId,item_name:newName,unit:unit.trim(),first_quantity:Number(qty),first_arrived_at:date,
+        first_cartons:cartons?Number(cartons):null,note:note||null,
+      }})
+    }
+  }
 
   return (
     <div className="bg-white rounded-[16px] border border-[#E2E1DA] p-5 space-y-3 max-w-xl">
       <p className="text-[13px] font-display font-bold">クライアントを選んで直接入庫する</p>
+      {feedback}
+      <fieldset disabled={locked} className="min-w-0 space-y-3">
       <label className="block text-[11px] text-[#84787D]">
         クライアント <span className="text-[#B03616]">*</span>
         <select
           value={clientId}
           onChange={(e) => {
+            if(!canChangeTarget())return
             setClientId(e.target.value)
-            setItemId('')
+            resetEntry()
           }}
           className={inputCls}
         >
@@ -149,25 +151,43 @@ function ManualInbound({ clients, items }: { clients: ClientOpt[]; items: Invent
       <label className="block text-[11px] text-[#84787D]">
         商品(登録済みから選ぶ / 新規)
         {!clientId&&<span className="block text-[11px] mb-1">先にクライアントを選択してください。</span>}
-        <select value={itemId} onChange={(e) => setItemId(e.target.value)} className={inputCls} disabled={!clientId}>
+        <select value={itemId} onChange={e=>{
+          if(!canChangeTarget())return
+          const value=e.currentTarget.value
+          const item=clientItems.find(i=>i.id===value)
+          resetEntry()
+          setSeen(item?stockVersion(item):null)
+          setItemId(value)
+        }} className={inputCls} disabled={!clientId}>
           <option value="">新規商品(下に名前を入力)</option>
           {clientItems.map((i) => (
             <option key={i.id} value={i.id}>
-              {i.item_name}(現在 {i.quantity_on_hand}
-              {i.unit})
+              {i.item_name}{i.item_code?' · '+i.item_code:''}
             </option>
           ))}
         </select>
       </label>
+      {itemId&&seen&&<p className="text-[13px] text-[var(--ink)]" role="status">
+        現在庫　{seen.quantity.toLocaleString('ja-JP')}{seen.unit}
+        {qty&&Number.isSafeInteger(Number(qty))&&Number(qty)>0&&
+          <> → 入庫後　{(seen.quantity+Number(qty)).toLocaleString('ja-JP')}{seen.unit}</>}
+      </p>}
+      <fieldset disabled={!clientId} className="min-w-0 space-y-3">
       {!itemId && (
-        <label className="block text-[11px] text-[#84787D]">
+        <div className="grid grid-cols-[minmax(0,1fr)_5rem] gap-3">
+        <label className="block text-[12px] text-[var(--muted)]">
           新規商品名
           <input value={newName} onChange={(e) => setNewName(e.target.value)} className={inputCls} placeholder="例: PETカップ1000入" />
         </label>
+        <label className="text-[12px]">単位<input className={inputCls} value={unit} onChange={e=>setUnit(e.currentTarget.value)}/></label>
+        </div>
       )}
+      <label className="block text-[12px]">入庫日（日本時間）
+        <input className={inputCls} type="date" value={date} onChange={e=>setDate(e.currentTarget.value)}/>
+      </label>
       <div className="grid grid-cols-2 gap-3">
         <label className="block text-[11px] text-[#84787D]">
-          入庫数量 <span className="text-[#B03616]">*</span>
+          入庫数量（{itemId?seen?.unit:unit}） <span className="text-[#B03616]">*</span>
           <input type="number" min={1} value={qty} onChange={(e) => setQty(e.target.value)} className={`${inputCls} fc-num text-right`} placeholder="0" />
         </label>
         <label className="block text-[11px] text-[#84787D]">
@@ -182,11 +202,13 @@ function ManualInbound({ clients, items }: { clients: ClientOpt[]; items: Invent
       <button
         type="button"
         onClick={submit}
-        disabled={pending}
+        disabled={locked||!date||!clientId||!qty||(!itemId&&(!newName.trim()||!unit.trim()))}
         className="w-full rounded-full bg-[#E9F056] text-[#666C14] text-[13px] font-extrabold py-2.5 disabled:opacity-40 hover:brightness-95"
       >
         {pending ? '記録中…' : 'この内容で入庫する'}
       </button>
+      </fieldset>
+      </fieldset>
     </div>
   )
 }

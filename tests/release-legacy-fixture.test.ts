@@ -4,13 +4,34 @@ import { PGlite } from '@electric-sql/pglite'
 import { readFile, readdir } from 'node:fs/promises'
 const root=new URL('../supabase/migrations/',import.meta.url)
 const id=(n:number)=>`${String(n).padStart(8,'0')}-2222-4222-8222-222222222222`
+type Invitation={invitationId:string;formToken:string}
+type Issued={invitations:Invitation[]}
+
+async function addSpecification(db:PGlite) {
+ await db.exec(`insert into deal_products(id,deal_id,product_no,description) values('${id(40)}','${id(6)}',1,'Synthetic new specification');
+ insert into deal_product_variants(id,product_id,variant_label) values('${id(41)}','${id(40)}','New A');
+ insert into deal_quotes(deal_id,variant_id,quantity,status) values('${id(6)}','${id(41)}',1234,'drafting');`)
+}
+async function unreviewedRfq(db:PGlite) {
+ return (await db.query<{r:Issued}>('select create_rfq_atomic($1,$2,$3,$4,$5) r',[id(42),id(6),[id(40)],[],[{name:'Synthetic pending respondent'}]])).rows[0].r
+}
+async function importOnce(db:PGlite,rfq:Issued,reviewed:Record<string,unknown>={}) {
+ const invitation=rfq.invitations[0]
+ const answer={products:[{product_id:id(40),variant_id:id(41),...reviewed,unit_price_usd:0.2,moq:100,pcs_per_carton:200,carton_w_cm:10,carton_h_cm:20,carton_d_cm:30,gross_weight_kg:12,production_lead_days:15}]}
+ await db.exec('set role anon');await db.query('select ext_submit_rfq($1,$2)',[invitation.formToken,answer]);await db.exec('reset role')
+ assert.equal((await db.query<{n:number}>("select count(*)::int n from deal_quotes where source_type='rfq_response'")).rows[0].n,0)
+ await db.query('select import_pending_rfq_answer($1,$2,$3)',[id(6),invitation.invitationId,id(98)])
+ await db.query('select import_pending_rfq_answer($1,$2,$3)',[id(6),invitation.invitationId,id(98)])
+ const imported=(await db.query<{quantity:number;factory_id:string}>("select quantity,factory_id from deal_quotes where source_type='rfq_response'")).rows
+ assert.deepEqual(imported,[{quantity:1234,factory_id:id(98)}])
+}
 test('real source migrations 038–052 preserve six unbound adopted quotes and deny inherited anonymous internal RPC grants',async()=>{
  const db=new PGlite();try{
  await db.exec(`create role anon;create role authenticated;create role service_role;
  create schema auth;create table auth.users(id uuid primary key,email text,raw_user_meta_data jsonb);
  create function auth.uid() returns uuid language sql stable as $$select nullif(current_setting('test.actor',true),'')::uuid$$;
  create schema storage;create table storage.buckets(id text primary key,name text,public boolean,file_size_limit bigint,allowed_mime_types text[]);
- create table storage.objects(id uuid primary key default gen_random_uuid(),bucket_id text,name text,owner_id text);alter table storage.objects enable row level security;`)
+ create table storage.objects(id uuid primary key default gen_random_uuid(),bucket_id text,name text,owner_id text,metadata jsonb,user_metadata jsonb,version text,updated_at timestamptz);alter table storage.objects enable row level security;`)
  const files=(await readdir(root)).sort().filter(f=>f.endsWith('.sql')&&!['011','015'].some(n=>f.startsWith(n)))
  for(const file of files.filter(f=>f<'038'))await db.exec(await readFile(new URL(file,root),'utf8'))
  await db.exec(`insert into auth.users(id,email) values('${id(99)}','synthetic@example.test');update profiles set role='sales' where id='${id(99)}';set test.actor='${id(99)}';
@@ -31,7 +52,20 @@ test('real source migrations 038–052 preserve six unbound adopted quotes and d
  await db.exec('alter default privileges in schema public grant execute on functions to anon,authenticated;')
  // D6 実行時のみ、既存の更新トリガーが案件の更新日を変更する。
  const originalDeals=before.get('deals') as {row:Record<string,unknown>}[]
+ const cutover='20261230090000_phase1_specifications.sql'
+ assert.ok(files.includes(cutover))
  for(const file of files.filter(f=>f>='038')){
+  if(file===cutover){
+   // 043で旧リンクを発行し、全移行後に匿名回答・取込・再試行まで確認する。
+   // この分岐だけを巻き戻し、続く既存6件の移行検証に合成の明細を混ぜない。
+   await db.exec('begin')
+   try{
+    await addSpecification(db)
+    const pending=await unreviewedRfq(db)
+    for(const upgrade of files.filter(f=>f>=cutover)) await db.exec(await readFile(new URL(upgrade,root),'utf8'))
+    await importOnce(db,pending)
+   }finally{await db.exec('rollback')}
+  }
   const migrate=file==='20261122000000_process_redesign_stage1.sql'
   if(migrate){
    const times=await db.query<{at:string}>('select to_jsonb(updated_at) at from deals order by id')
@@ -69,19 +103,21 @@ test('real source migrations 038–052 preserve six unbound adopted quotes and d
  const checklistRows=checklist.find(result=>result.rows.some(row=>'case_no' in row))!.rows
  assert.equal(checklistRows.length,6)
  for(const row of checklistRows){assert.equal(row.automatically_bind_old_quote,false);assert.equal(row.existing_factory_retained,true);assert.equal(Object.keys(row).some(key=>key.endsWith('_id')),false)}
- // Exercise pending replies through real 043 → 045 → 048 against the full source schema.
- await db.exec(`insert into deal_products(id,deal_id,product_no,description) values('${id(40)}','${id(6)}',1,'Synthetic new specification');
- insert into deal_product_variants(id,product_id,variant_label) values('${id(41)}','${id(40)}','New A');
- insert into deal_quotes(deal_id,variant_id,quantity,status) values('${id(6)}','${id(41)}',1234,'drafting');`)
- const rfq=(await db.query<{r:{invitations:{invitationId:string;formToken:string}[]}}>('select create_rfq_atomic($1,$2,$3,$4,$5) r',[id(42),id(6),[id(40)],[],[{name:'Synthetic pending respondent'}]])).rows[0].r
- const invitation=rfq.invitations[0]
- const answer={products:[{product_id:id(40),variant_id:id(41),unit_price_usd:0.2,moq:100,pcs_per_carton:200,carton_w_cm:10,carton_h_cm:20,carton_d_cm:30,gross_weight_kg:12,production_lead_days:15}]}
- await db.exec('set role anon');await db.query('select ext_submit_rfq($1,$2)',[invitation.formToken,answer]);await db.exec('reset role')
- assert.equal((await db.query<{n:number}>("select count(*)::int n from deal_quotes where source_type='rfq_response'")).rows[0].n,0)
- await db.query('select import_pending_rfq_answer($1,$2,$3)',[id(6),invitation.invitationId,id(98)])
- await db.query('select import_pending_rfq_answer($1,$2,$3)',[id(6),invitation.invitationId,id(98)])
- const imported=(await db.query<{quantity:number;factory_id:string}>("select quantity,factory_id from deal_quotes where source_type='rfq_response'")).rows
- assert.deepEqual(imported,[{quantity:1234,factory_id:id(98)}])
+ // 移行後は未確認の旧APIで新規発行できない。現行の仕様確認を通してから同じ未登録工場の取込を検証。
+ await addSpecification(db)
+ await assert.rejects(unreviewedRfq(db),/仕様を固定/)
+ assert.equal((await db.query('select id from rfq_requests')).rows.length,0)
+ await assert.rejects(db.query("select phase1_customer_request($1,$2,phase1_confirmation_state($2)->>'reviewKey',null)",[id(44),id(6)]),/取引先/)
+ await db.query("select phase1_customer_request($1,$2,phase1_confirmation_state($2)->>'reviewKey',$3)",[id(43),id(6),'Synthetic confirmation'])
+ assert.equal((await db.query<{kept:boolean}>("select bool_and(status='confirmed' and confirmed_via='staff' and not (customer_confirmation_by_token(token)?'snapshot')) as kept from customer_confirmations where deal_id=$1",[id(6)])).rows[0].kept,true)
+ const args=[id(6),[{product_id:id(40),variant_id:id(41),quantities:[1234]}],[],[{name:'Synthetic pending respondent'}]]
+ const expected=(await db.query<{r:{requested_lines:{spec_revision:string;quantity_unit:string}[]}}>(
+   'select phase1_preview_rfq($1,$2,$3,$4) r',args)).rows[0].r
+ const current=(await db.query<{r:Issued}>('select phase1_create_rfq($1,$2,$3,$4,$5,$6) r',
+   [id(44),args[0],args[1],expected,args[2],args[3]])).rows[0].r
+ const {spec_revision,quantity_unit}=expected.requested_lines[0]
+ assert.equal(quantity_unit,'個')
+ await importOnce(db,current,{spec_revision,quantity_unit,quantity:1234})
  // Default privileges for future tables created by the same migration owner also reject TRUNCATE.
  await db.exec('create table future_local_probe(id integer);set role authenticated')
  await assert.rejects(db.exec('truncate future_local_probe'),/permission denied/)

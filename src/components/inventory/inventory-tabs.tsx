@@ -13,14 +13,15 @@ import type { InventoryItemRow, OutboundHistoryRow } from '@/lib/actions/invento
 import type { InboundShipmentRow } from '@/lib/actions/inbound'
 import type { ShipmentRequestRow } from '@/lib/actions/shipment-requests'
 
-interface ClientOpt {
+export interface ClientOpt {
   id: string
   email?: string | null
   company_name: string
   short_name: string | null
   storage_rate_config?: Record<string, unknown> | null
 }
-interface DealOpt {
+export interface DealOpt {
+  client_id:string|null
   id: string
   deal_code: string
   deal_name: string | null
@@ -29,6 +30,7 @@ interface DealOpt {
 export type InventoryTab = 'stock' | 'inbound' | 'requests' | 'shipping' | 'fees'
 
 interface Props {
+  actor:string
   initialTab: InventoryTab
   focus: InboundFocus | null
   items: InventoryItemRow[]
@@ -41,6 +43,7 @@ interface Props {
 
 export function InventoryTabs({
   initialTab,
+  actor,
   focus,
   items,
   clients,
@@ -76,7 +79,7 @@ export function InventoryTabs({
 
       </header>
       <SectionNavigation label="在庫管理の表示" items={TABS} value={tab} onChange={setTab} />
-      {tab === 'stock' && <InventoryClient items={items} clients={clients} deals={deals} />}
+      {tab === 'stock' && <InventoryClient actor={actor} items={items} clients={clients} deals={deals} />}
       {tab === 'inbound' && (
         <InboundSection
           shipments={shipments}

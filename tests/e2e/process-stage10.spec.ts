@@ -55,6 +55,9 @@ test('トーク欄: 届いた連絡を記録し、AIの下書きを直して記�
   await expect(talk(page).getByRole('button', { name: 'メールで送る' })).toBeDisabled()
   await expect(talk(page)).toContainText('メール送信の設定がありません')
   await talk(page).getByLabel('本文').fill('お世話になっております。1週間の前倒しは難しい状況です。')
+  await page.getByRole('button',{name:'トークを閉じる',exact:true}).press('Enter')
+  await page.getByRole('button',{name:'会話・連絡記録を開く',exact:true}).press('Enter')
+  await expect(talk(page).getByLabel('本文')).toHaveValue('お世話になっております。1週間の前倒しは難しい状況です。')
   await talk(page).getByRole('button', { name: '記録する' }).click()
   await expect(thread(page).getByRole('listitem')).toHaveCount(3)
   await expect(thread(page)).toContainText('BAO ・ メール')
@@ -226,4 +229,34 @@ test('設定 > AIの使い分け: 用途ごとにAIを選んで保存すると�
   await talk(page).getByRole('button', { name: '顧客あての下書きをAIでつくる' }).click()
   await expect(talk(page).getByLabel('本文')).toHaveValue(/確認のうえご連絡します/)
   expect((await state(request)).ai_requests[0].model).toBe('gpt-6.2-astra')
+})
+
+test('別ページの見積先も選択可能、複数工場の原価を返信の下書きに混ぜない',async({page,request})=>{
+  expect((await request.post(fixture+'/__cap_quote_pages')).ok()).toBe(true)
+  const first='a1111111-0000-4000-8000-000000000001',last='b1111111-0000-4000-8000-000000000002'
+  await post(request,'factories',[
+    {id:first,factory_name:'一件目の工場',contact_email:'first@example.test'},
+    {id:last,factory_name:'最終ページの工場',contact_email:'last@example.test'},
+  ])
+  await post(request,'deals',{id:deal,deal_code:'PF-TEST-010',deal_name:'紙カップ',client_id:clientId,
+    client_name_text:'検証用カフェ',simple_status:'quoting',waiting_on:'us',process_stage:2})
+  const result=await post(request,'deal_quotes',Array.from({length:1001},(_,i)=>({
+    id:'aaa01111-1111-4000-8000-'+String(i).padStart(12,'0'),deal_id:deal,factory_id:i===1000?last:first,
+    quantity:i+1,version:1,status:'draft',
+  })))
+  expect(result.ok()).toBe(true)
+  await post(request,'deal_communications',Array.from({length:205},(_,i)=>({
+    deal_id:deal,author_role:'factory',body:'他工場の単価 BN-'+i,occurred_at:'2026-12-01T10:00:00Z',channel:'wechat',
+  })))
+  await page.goto('/deals/'+deal+'?panel=talk')
+  await expect(thread(page).getByRole('listitem')).toHaveCount(205)
+  await talk(page).getByRole('button',{name:'工場',exact:true}).click()
+  await talk(page).getByLabel('送り先の工場').selectOption(last)
+  await expect(talk(page)).toContainText('last@example.test')
+  await talk(page).getByRole('button',{name:'工場あての下書きをAIでつくる'}).click()
+  await expect(talk(page).getByLabel('本文')).toHaveValue(/日本語訳/)
+  const {ai_requests:ai,deal_communications:records}=await state(request)
+  expect(ai).toHaveLength(1)
+  expect(ai[0].text).not.toContain('BN-')
+  expect(records).toHaveLength(205)
 })

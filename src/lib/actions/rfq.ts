@@ -1,10 +1,13 @@
 'use server'
+import { submitReservedMail } from '@/lib/process/mail-transport'
 
 // Sprint 8-6: 見積依頼 (RFQ) 作成。複数工場へ同条件で依頼。
 
 import { revalidatePath } from 'next/cache'
 import { createClient } from '@/lib/supabase/server'
 import { requireSalesAccess } from './deal-access'
+import type { ChoosingFactory } from '@/lib/process/factory-review'
+import { readPages } from '@/lib/supabase/read-pages'
 
 interface CreateRfqInput {
   requestId: string
@@ -48,7 +51,7 @@ async function sendRfqEmail(args: {
   const from = process.env.RFQ_MAIL_FROM
   if (!key || !from || !args.to) return { status: 'rejected' }
   try {
-    const res = await fetch('https://api.resend.com/emails', {
+    const res = await submitReservedMail(fetch, {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', 'Idempotency-Key': `rfq-invitation/${args.invitationId}` },
       body: JSON.stringify({
@@ -65,9 +68,7 @@ async function sendRfqEmail(args: {
           <p>(bao) — Packaging procurement service</p>`,
       }),
     })
-    if (!res.ok) return { status: 'rejected' }
-    const result = await res.json()
-    return typeof result.id === 'string' && result.id ? { status: 'accepted', providerId: result.id } : { status: 'unknown' }
+    return res
   } catch {
     return { status: 'unknown' }
   }
@@ -135,18 +136,16 @@ export async function listFactoriesForRfq() {
   const supabase = await createClient()
   const accessError = await requireSalesAccess(supabase)
   if (accessError) throw new Error(accessError)
-  const { data, error } = await supabase
-    .from('factories')
-    .select('id, factory_name, name_cn, basic_info_completed, contact_email')
-    .order('factory_name', { ascending: true })
-  if (error) throw new Error('工場一覧を取得できませんでした')
-  return (data || []) as Array<{
-    id: string
-    factory_name: string
+  type Choice = ChoosingFactory & {
     name_cn: string | null
     basic_info_completed: boolean
     contact_email: string | null
-  }>
+  }
+  const { rows, error } = await readPages<Choice>((from,to) =>
+    supabase.rpc('phase1_factory_choices', {}, { count: 'exact' })
+      .order('factory_name').order('id').range(from,to))
+  if (error || rows.some(row => !row.marks)) throw new Error('工場と評価を取得できませんでした')
+  return rows
 }
 
 

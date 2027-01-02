@@ -1,9 +1,12 @@
+import * as mailTransport from '../src/lib/process/mail-transport'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { createHash } from 'node:crypto'
 import ts from 'typescript'
+import { quantityUnit, quoteCandidates } from '../src/lib/process/package-spec'
+import { canonicalRfqInput } from '../src/lib/deals/rfq-preview'
 import { requireSalesAccess } from '../src/lib/actions/deal-access'
 
 const env = {RESEND_API_KEY: 'synthetic-placeholder-no-secret', RFQ_MAIL_FROM: 'bao@verified.example.test', NEXT_PUBLIC_APP_URL: 'https://app.example.test'}
@@ -33,11 +36,13 @@ function harness(settings: Record<string, string | undefined> = env, formChanges
     sent.push(JSON.parse(options.body))
     return {ok: true, json: async () => ({id: 'synthetic-provider-id'})}
   }, require: (name: string) => {
+    if(name==='@/lib/process/mail-transport')return mailTransport
     if (name === 'node:crypto') return {createHash}
-    if (name.includes('supabase/server')) return {createClient: async () => db}
-    if (name.includes('deal-access')) return {requireSalesAccess}
-    if (name.includes('rfq-preview')) return {canonicalRfqInput: () => {throw Error('Unexpected RFQ creation')}}
-    throw Error('Unexpected test import')
+    if (name === '@/lib/supabase/server') return {createClient: async () => db}
+    if (name === './deal-access') return {requireSalesAccess}
+    if (name === '@/lib/deals/rfq-preview') return {canonicalRfqInput}
+    if (name === '@/lib/process/package-spec') return {quantityUnit, quoteCandidates}
+    throw Error('Unexpected test import: ' + name)
   }})
   return {actions: exports, rpcCalls, sent}
 }

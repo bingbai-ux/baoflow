@@ -1,6 +1,8 @@
 // Sprint 13: 在庫証明書 (印刷用)。保管料タブの「在庫証明書」ボタンから開く。
 // 番号は documents (inventory_cert) で発行済みのものをクエリで受け取る。
 
+import { readPages } from '@/lib/supabase/read-pages'
+import type { InventoryItemRow } from '@/lib/actions/inventory'
 import { createClient } from '@/lib/supabase/server'
 import { redirect, notFound } from 'next/navigation'
 import { PrintToolbar } from '@/components/print/print-toolbar'
@@ -21,21 +23,26 @@ export default async function StockCertificatePage({ params, searchParams }: Pro
   } = await supabase.auth.getUser()
   if (!user) redirect('/login')
 
-  const [{ data: client }, { data: items }, { data: settings }] = await Promise.all([
+  type Row = Pick<InventoryItemRow,'id'|'item_name'|'item_code'|'unit'|'quantity_on_hand'|'cartons_on_hand'|'cartons_verified'|'warehouse_name'>
+  const [{ data: client }, { rows: items, error }, { data: settings }] = await Promise.all([
     supabase.from('clients').select('company_name, short_name, address').eq('id', clientId).single(),
-    supabase
-      .from('inventory_items')
-      .select('item_name, item_code, unit, quantity_on_hand, cartons_on_hand, warehouse_name')
-      .eq('client_id', clientId)
-      .order('item_name'),
+    readPages<Row>((from,to) => supabase.from('inventory_items')
+      .select('id, item_name, item_code, unit, quantity_on_hand, cartons_on_hand, cartons_verified, warehouse_name',{count:'exact'})
+      .eq('client_id',clientId).order('item_name').order('id').range(from,to).returns<Row[]>()),
     supabase.from('system_settings').select('company_info_phase1').single(),
   ])
   if (!client) notFound()
   const company = (settings?.company_info_phase1 || {}) as CompanyInfoPhase1
   const today = new Date().toISOString()
 
-  const totalQty = (items || []).reduce((s, i) => s + i.quantity_on_hand, 0)
-  const totalCtn = (items || []).reduce((s, i) => s + (i.cartons_on_hand || 0), 0)
+  if(error || items.some(i=>!i.unit?.trim() || !Number.isSafeInteger(i.quantity_on_hand))) {
+    return <p role="alert">在庫を照合できません。印刷を中止し、在庫一覧を再読込してください。</p>
+  }
+  const totals=new Map<string,number>()
+  for(const row of items)totals.set(row.unit,(totals.get(row.unit) ?? 0)+row.quantity_on_hand)
+  const verified=(i:Row) => i.cartons_verified===true && i.cartons_on_hand!=null && Number.isSafeInteger(i.cartons_on_hand)
+  const totalCtn = items.length>0 && items.every(verified)
+    ? items.reduce((s,i)=>s+i.cartons_on_hand!,0).toLocaleString('ja-JP') : '未確認'
 
   return (
     <div>
@@ -76,14 +83,14 @@ export default async function StockCertificatePage({ params, searchParams }: Pro
           </tr>
         </thead>
         <tbody>
-          {(items || []).map((i, idx) => (
-            <tr key={idx} className="border-b border-[#E2E1DA]">
+          {items.map(i => (
+            <tr key={i.id} className="border-b border-[#E2E1DA]">
               <td className="py-2 px-2">{i.item_name}</td>
               <td className="py-2 px-2 fc-num">{i.item_code || '—'}</td>
               <td className="py-2 px-2 text-right fc-num">
                 {i.quantity_on_hand.toLocaleString()} {i.unit}
               </td>
-              <td className="py-2 px-2 text-right fc-num">{i.cartons_on_hand ?? '—'}</td>
+              <td className="py-2 px-2 text-right fc-num">{verified(i) ? i.cartons_on_hand!.toLocaleString('ja-JP') : '未確認'}</td>
               <td className="py-2 px-2">{i.warehouse_name || '—'}</td>
             </tr>
           ))}
@@ -93,7 +100,8 @@ export default async function StockCertificatePage({ params, searchParams }: Pro
             <td className="py-2 px-2" colSpan={2}>
               合計
             </td>
-            <td className="py-2 px-2 text-right fc-num">{totalQty.toLocaleString()}</td>
+            <td className="py-2 px-2 text-right fc-num">{totals.size ? Array.from(totals,([unit,quantity])=>
+              <div key={unit}>{quantity.toLocaleString('ja-JP')} {unit}</div>) : '該当なし'}</td>
             <td className="py-2 px-2 text-right fc-num">{totalCtn}</td>
             <td />
           </tr>
@@ -101,7 +109,7 @@ export default async function StockCertificatePage({ params, searchParams }: Pro
       </table>
 
       <p className="text-[10.5px] text-[#84787D] mt-8">
-        ※ 本証明書は発行日時点の在庫数量を示すものです。
+        ※ 表示時点の現在庫です。出荷承認済みで未出庫の数量を含みます。箱数が未確認の行がある場合は箱数を合計しません。
       </p>
     </div>
   )

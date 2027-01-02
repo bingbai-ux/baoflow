@@ -1,6 +1,7 @@
 'use client'
 
 import { useRef, useState, useTransition } from 'react'
+import { filePreview } from '@/lib/process/file-preview'
 import { useRouter } from 'next/navigation'
 import { Trash2, Upload, X } from 'lucide-react'
 import {
@@ -56,7 +57,7 @@ export function DesignGallery({ dealId, initial }: DesignGalleryProps) {
     if (!confirm('この画像を削除しますか？')) return
     setError(null)
     startDelete(async () => {
-      const r = await deleteDesignImage(id)
+      const r = await deleteDesignImage(id,initial.find(f=>f.id===id)?.version_number)
       if (!r.success) {
         setError(r.error || '削除に失敗しました')
         return
@@ -218,7 +219,7 @@ function DesignCard({
       >
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
-          src={file.file_url}
+          src={filePreview(file.file_url)}
           alt={file.file_name || ''}
           className="w-full h-full object-cover"
           loading="lazy"
@@ -311,7 +312,7 @@ function Lightbox({
         <div className="flex-1 overflow-auto bg-[#351E28] flex items-center justify-center min-h-0">
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
-            src={file.file_url}
+            src={filePreview(file.file_url)}
             alt={file.file_name || ''}
             className="max-w-full max-h-[60vh] object-contain"
           />

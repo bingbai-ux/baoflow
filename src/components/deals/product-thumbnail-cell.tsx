@@ -14,6 +14,29 @@ interface Props {
   thumbnailUrl: string | null
 }
 
+// A thumbnail is the display copy. Do not serve uploaded SVG markup from
+// the same origin. Draw it in the browser's isolated image context instead.
+async function thumbnailSource(file:File) {
+  if(file.type!=='image/svg+xml'&&!/\.svg$/i.test(file.name))return file
+  if(file.size>52428800)throw Error('size')
+  const url=URL.createObjectURL(file)
+  try{
+    const image=new Image()
+    image.src=url
+    await image.decode()
+    if(!image.naturalWidth||!image.naturalHeight)throw Error('size')
+    const canvas=document.createElement('canvas')
+    const scale=Math.min(1,1600/Math.max(image.naturalWidth,image.naturalHeight))
+    canvas.width=Math.max(1,Math.round(image.naturalWidth*scale))
+    canvas.height=Math.max(1,Math.round(image.naturalHeight*scale))
+    const context=canvas.getContext('2d')
+    if(!context)throw Error('preview')
+    context.drawImage(image,0,0,canvas.width,canvas.height)
+    const blob=await new Promise<Blob>((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(Error('preview')),'image/png'))
+    return new File([blob],'thumbnail.png',{type:'image/png'})
+  }finally{URL.revokeObjectURL(url)}
+}
+
 /**
  * Sprint 7-4-2-A (§0.5-1): スプレッド画像列のサムネイルセル。
  *
@@ -44,11 +67,14 @@ export function ProductThumbnailCell({ productId, thumbnailUrl }: Props) {
     e.target.value = '' // reset so the same file can be picked again later
     if (!file) return
     startTransition(async () => {
-      const r = await uploadProductThumbnail(productId, file)
+      let source:File
+      try{source=await thumbnailSource(file)}
+      catch{toast('画像の表示用コピーを作れません。PNGまたはJPEGを選択してください。','warn');return}
+      const r = await uploadProductThumbnail(productId, source, thumbnailUrl)
       if (r.error) {
         toast(r.error, 'warn')
       } else {
-        toast('商品画像を更新しました')
+        toast(source!==file?'表示用のPNGを保存しました':'商品画像を更新しました')
         router.refresh()
       }
     })
@@ -57,11 +83,11 @@ export function ProductThumbnailCell({ productId, thumbnailUrl }: Props) {
   const handleClear = (e: React.MouseEvent) => {
     e.stopPropagation()
     if (pending) return
-    if (!confirm('この商品の画像を削除しますか?')) return
+    if (!confirm('この商品の画像を表示から外しますか？')) return
     startTransition(async () => {
-      const r = await clearProductThumbnail(productId)
+      const r = await clearProductThumbnail(productId,thumbnailUrl)
       if (r.success) {
-        toast('画像を削除しました')
+        toast('画像を表示から外しました')
         router.refresh()
       } else {
         toast(r.error || '削除に失敗しました', 'warn')

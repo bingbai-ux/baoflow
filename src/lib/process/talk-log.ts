@@ -8,6 +8,6 @@ export async function logSentMail(supabase: SupabaseClient, dealId: string, subj
   const { error } = await supabase.from('deal_communications').insert({
     deal_id: dealId, author_user_id: user?.id || null, author_role: 'staff', channel: 'email', subject: subject.slice(0, 200), body: body.slice(0, 4000), occurred_at: new Date().toISOString(),
   })
-  if (error) console.error('[talk-log] 送信メールをトーク欄に残せませんでした', error.message)
+  if (error) console.error('[talk-log] 送信メールをトーク欄に残せませんでした')
   return !error
 }

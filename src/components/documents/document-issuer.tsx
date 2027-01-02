@@ -18,6 +18,7 @@ import {
 } from './document-templates'
 import { issueDocument, type DocumentRow } from '@/lib/actions/documents'
 import type { CompanyInfoPhase1, BankAccountPhase1 } from '@/lib/types'
+import { documentQuantity } from '@/lib/calc/document-quantity'
 import { documentTotals } from '@/lib/calc/document-totals'
 import { formatJPY, formatDate } from '@/lib/utils/format'
 
@@ -160,10 +161,11 @@ export function DocumentIssuer({
   // 全テキストコピー: 帳票の主要内容をプレーンテキストで生成
   const fullText = useMemo(() => {
     const tabLabel = TABS.find((t) => t.id === active)?.label || active
+    const title=snapshot?.deal ?? deal
     const lines: string[] = [
       `[${tabLabel}] No. ${previewNumber}`,
-      `案件: ${deal.deal_name || '(未設定)'} (${deal.deal_code})`,
-      `クライアント: ${deal.client_name_text || '-'}`,
+      `案件: ${title.deal_name || '(未設定)'} (${title.deal_code})`,
+      `クライアント: ${title.client_name_text || '-'}`,
       '',
     ]
     if (active !== 'rfq') {
@@ -172,13 +174,13 @@ export function DocumentIssuer({
         const variant = (snapshot?.variants || variants).find(v => v.id === q.variant_id)
         const product = (snapshot?.products || products).find(p => p.id === variant?.product_id)
         const spec = (snapshot?.specs || specs).find(s => s.id === q.spec_id)
-        lines.push(`${product?.description || spec?.product_name || '商品'} ${variant?.variant_label || ''} / ${q.quantity?.toLocaleString()}個 × ${formatJPY(q.selling_price_jpy || 0)} = ${formatJPY(q.total_billing_jpy || 0)}`)
+        lines.push(`${product?.description || spec?.product_name || '商品'} ${variant?.variant_label || ''} / ${documentQuantity(q,true)} × ${formatJPY(q.selling_price_jpy || 0)} = ${formatJPY(q.total_billing_jpy || 0)}`)
       }
       lines.push(`別途費用: ${formatJPY(totals.feesTotal)}`, `消費税: ${formatJPY(totals.tax)}`, `合計(税込): ${formatJPY(totals.grandTotal)}`)
     }
     if (meta.notes) lines.push(meta.notes, '')
     return lines.join('\n')
-  }, [active, deal.deal_code, deal.deal_name, deal.client_name_text, meta.notes, previewNumber, snapshot, quotes, fees, variants, products, specs])
+  }, [active, deal, meta.notes, previewNumber, snapshot, quotes, fees, variants, products, specs])
 
   const handleCopyAll = async () => {
     try {

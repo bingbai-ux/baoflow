@@ -22,7 +22,7 @@ const localOnly = (context: import('@playwright/test').BrowserContext) => contex
 async function customerPage(browser: Browser, width = 1280) { const context = await browser.newContext({ viewport: { width, height: 844 } }); await localOnly(context); return { context, page: await context.newPage() } }
 async function ask(page: Page) {
   await panel(page).getByRole('button', { name: '到着を記録して確認を依頼' }).click()
-  await page.getByRole('dialog', { name: '到着を記録して確認を依頼' }).getByRole('button', { name: '依頼する' }).click()
+  await page.getByRole('dialog', { name: '到着を記録して確認を依頼' }).getByRole('button', { name: 'リンクを発行する', exact: true }).click()
   await expect(panel(page).getByRole('alert')).toContainText('メール送信の設定がありません') // テスト環境は送信設定なし → リンクを手渡しできる
   const link = await panel(page).getByRole('link', { name: /external\/receipt/ }).getAttribute('href')
   expect(link).toMatch(/^http:\/\/127\.0\.0\.1:3100\/external\/receipt\/[0-9a-f]{64}$/)
@@ -55,7 +55,7 @@ test('到着を記録 → 顧客が「受領しました」→ 案件完了。�
   await expect(panel(page).getByRole('table', { name: '納品の内容' }).getByRole('row')).toHaveCount(2) // 見出し + 承認済みの数量だけ
   expect((await page.request.get(`/deals/${deal}/delivery-note`)).status()).toBe(409) // 受領の前は納品書を開けない
   const link = await ask(page)
-  await expect(panel(page)).toContainText('メール未送信・共有を確認'); await expect(panel(page)).toContainText('納品書 PF-TEST-009-D1')
+  await expect(panel(page)).toContainText('メール受付の記録なし・共有を確認'); await expect(panel(page)).toContainText('納品書 PF-TEST-009-D1')
 
   const customer = await customerPage(browser)
   await customer.page.goto(link); await customer.page.waitForLoadState('networkidle')
@@ -68,6 +68,8 @@ test('到着を記録 → 顧客が「受領しました」→ 案件完了。�
   expect((await state(request)).deal_receipts[0].status).toBe('sent') // 開いただけでは受領にならない
   await customer.page.getByRole('button', { name: '受領しました' }).click()
   await expect(customer.page.getByRole('status')).toContainText('受領のご確認ありがとうございました')
+  await expect(customer.page.getByRole('status')).toContainText('納品書メールの受付を確認できません')
+  await shot(customer.page,'receipt-link-unconfirmed')
   const note = await customer.page.request.get(link + '/delivery-note')
   expect(note.status()).toBe(200); expect(note.headers()['content-type']).toBe('application/pdf')
   expect((await PDFDocument.load(await note.body())).getPageCount()).toBe(1)
@@ -147,6 +149,8 @@ test('取り消して依頼し直せる。電話での受領は営業が記録�
   const gone = await customerPage(browser, 390)
   await gone.page.goto(first)
   await expect(gone.page.getByRole('status')).toContainText('取り消されました')
+  await expect(gone.page.getByRole('table')).toHaveCount(0)
+  await expect(gone.page.locator('body')).not.toContainText('検証用カフェ')
   await expect(gone.page.getByRole('button', { name: '受領しました' })).toHaveCount(0)
   await gone.page.goto(`/external/receipt/${'0'.repeat(64)}`)
   await expect(gone.page.getByRole('heading', { name: 'ページが見つかりません' })).toBeVisible()
@@ -167,7 +171,8 @@ test('取り消して依頼し直せる。電話での受領は営業が記録�
   await panel(page).getByRole('button', { name: '受領済みとして記録' }).click()
   await page.getByRole('dialog', { name: '受領済みとして記録' }).getByRole('button', { name: '記録する' }).click()
   await expect(panel(page)).toContainText('（営業が記録）'); await expect(panel(page)).toContainText('案件完了')
-  await expect(panel(page).getByRole('alert')).toContainText('メール送信の設定が無いため、納品書はメールで送っていません')
+  await expect(panel(page).getByRole('alert')).toContainText('受領は記録しました。')
+  await expect(panel(page).getByRole('alert')).toContainText('メール設定がないため納品書の送付は保留中です。')
   const s = await state(request)
   expect(s.deal_receipts.map((r: { seq: number; status: string; received_via: string | null }) => [r.seq, r.status, r.received_via])).toEqual([[1, 'cancelled', null], [2, 'received', 'staff']])
   expect((s.notifications || []).filter((n: { deal_id: string }) => n.deal_id === deal)).toHaveLength(0) // 営業自身の記録ではお知らせを出さない

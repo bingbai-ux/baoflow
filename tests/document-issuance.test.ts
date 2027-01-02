@@ -82,3 +82,25 @@ test('saved document issuance recovery grants no other staff or customer access 
   assert.equal((await db.query('select request_id from document_issue_requests')).rows.length,0)
  }finally{await db.close()}
 })
+
+test('typed sales documents preserve the adopted quantity unit and revision across rejection, retry and later edits',async()=>{
+ const db=await setup()
+ try {
+   await db.exec(`create schema bao_spec;
+     alter table deal_quotes add column quantity_unit text,add column variant_id uuid,add column spec_revision uuid;
+     update deal_quotes set quantity_unit='kg',variant_id='${actor}',spec_revision='${requestId}'`)
+   await db.exec(await readFile('supabase/migrations/20261230125000_phase1_document_units.sql','utf8'))
+   const line={...snapshot.quotes[0],quantity_unit:'kg',variant_id:actor,spec_revision:requestId}
+   for(const stale of [snapshot.quotes[0],{...line,quantity_unit:'個'},{...line,spec_revision:deal},{...line,variant_id:deal}]){
+     await assert.rejects(issue(db,{snapshot:{...snapshot,quotes:[stale]}}),/DOCUMENT_SPEC_CHANGED/)
+   }
+   const saved={...snapshot,quotes:[line]}
+   const first=(await issue(db,{snapshot:saved})).rows[0].document
+   assert.match(String(first.document_number),/-001$/)
+   assert.deepEqual((first.metadata as {snapshot:unknown}).snapshot,saved)
+   await db.exec("update deal_quotes set quantity_unit='m'")
+   assert.deepEqual((await issue(db,{snapshot:saved})).rows[0].document,first)
+   await db.exec("update deal_quotes set quantity_unit=null,spec_revision=null")
+   assert.match(String((await issue(db,{id:actor})).rows[0].document.document_number),/-002$/)
+ } finally { await db.close() }
+})

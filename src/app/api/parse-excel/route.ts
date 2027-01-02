@@ -103,8 +103,8 @@ export async function POST(request: NextRequest) {
       rows,
       summary,
     })
-  } catch (error) {
-    console.error('Excel parse error:', error)
+  } catch {
+    console.error('[excel] parse failed')
     return NextResponse.json(
       { error: 'Failed to parse Excel file' },
       { status: 500 }

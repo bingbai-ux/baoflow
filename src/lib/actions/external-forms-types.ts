@@ -89,6 +89,9 @@ export interface LogisticsPartnerPayload {
 }
 
 export interface RfqResponseProductLine {
+  supply_terms?: import('../process/supply-terms').SupplyDraft
+  quantity_unit?: import('../process/package-spec').QuantityUnit | null
+  spec_revision?: string | null
   product_id: string
   variant_id?: string | null
   quantity?: number

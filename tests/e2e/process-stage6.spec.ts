@@ -55,7 +55,13 @@ test('顧客がデータを用意: ファイル登録 → 受領 → 工場へ �
   await attach(page, '入稿データのファイルを選ぶ', 'デザイン final.pdf')
   await expect(panel(page).getByRole('list', { name: '入稿データのファイル' })).toContainText('デザイン final.pdf')
   const s1 = await state(request)
-  expect(s1.storage_objects).toHaveLength(1); expect(s1.storage_objects[0]).toMatch(new RegExp(`^deal-images/${deal}/[0-9a-f-]{36}_.*final\\.pdf$`))
+  expect(s1.storage_objects).toHaveLength(1)
+  expect(s1.storage_objects[0]).toMatch(new RegExp('^bao-work-files/'+deal+'/work/[0-9a-f-]{36}$'))
+  const original=s1.deal_design_files.find((f:{deal_id:string})=>f.deal_id===deal)
+  expect(original.file_url).toBe('/api/case-files/'+original.id)
+  const downloaded=await page.request.get(original.file_url)
+  expect(downloaded.status()).toBe(200)
+  expect(downloaded.headers()['cache-control']).toContain('no-store')
   expect(s1.deal_design_files.find((f: { deal_id: string }) => f.deal_id === deal)).toMatchObject({ category: 'intake_artwork', file_name: 'デザイン final.pdf' })
   await record(page, '顧客から入稿データを受け取る')
   await expect(panel(page).getByRole('button', { name: /を削除$/ })).toHaveCount(0) // 受領を記録したファイルは消せない
@@ -105,7 +111,11 @@ test('工場の雛形を使う: 5つの手順を順に記録。直前の記録�
   await expect(templates.getByRole('listitem')).toHaveCount(2)
   await panel(page).getByRole('button', { name: 'wrong.ai を削除' }).click()
   await expect(templates.getByRole('listitem')).toHaveCount(1)
-  expect((await state(request)).storage_objects).toHaveLength(1) // 保管場所からも消える
+  const withdrawn=await state(request)
+  expect(withdrawn.deal_design_files.map((f:{file_name:string})=>f.file_name)).toEqual(['template.ai'])
+  expect(withdrawn.storage_objects).toHaveLength(2) // 取り消しは復元可能。元のURLではダウンロードできない。
+  const id=withdrawn.storage_objects[1].split('/').pop()
+  expect((await page.request.get('/api/case-files/'+id)).status()).toBe(404)
   await record(page, '工場から雛形を受け取る'); await record(page, '雛形を顧客へ渡す')
   expect((await state(request)).deals.find((d: { id: string }) => d.id === deal).waiting_on).toBe('client')
   await panel(page).getByRole('button',{name:/全5手順/}).click()

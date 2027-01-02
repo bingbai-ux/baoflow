@@ -2,8 +2,10 @@
 
 import { useEffect, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
+import { reviewSummary } from '@/lib/process/factory-review'
 import { listFactoriesForRfq, type CreatedRfq } from '@/lib/actions/rfq'
 import { getRfqSelectionOptions, previewRfq, createConfirmedRfq, previewRfqEmail, sendConfirmedRfqEmail, type RfqMailPreview } from '@/lib/actions/rfq-v2'
+import { quantityUnit, sharedFields } from '@/lib/process/package-spec'
 import { canonicalRfqInput, rfqDimensions, rfqEmailStatus, type RfqPreview } from '@/lib/deals/rfq-preview'
 import { useWorkflowRequest } from '@/lib/hooks/use-workflow-request'
 import { useUi } from '@/components/ui/ui-store'
@@ -49,6 +51,7 @@ export function RfqConfirmFlow({ dealId, products, onClose }: { dealId: string; 
     const invites = recovery.recovered?.invitations
     if (Array.isArray(invites)) setCreated(invites.map(i => ({ ...i, factoryId: null, formUrl: `/external/${i.formToken}` })))
   }, [recovery.recovered])
+  const chosen = options.filter(v => v.quantities.some(q => selected.has(v.id + '/' + q)))
   const input = canonicalRfqInput({ dealId, selection: options.map(v => ({ product_id: v.product_id, variant_id: v.id, quantities: v.quantities.filter(q => selected.has(`${v.id}/${q}`)) })).filter(v => v.quantities.length), factoryIds: [...factoryIds], pendingFactories: name.trim() ? [{ name: name.trim(), email: email.trim() }] : [], responseDeadline: deadline || null, requestMessage: message })
   const signature = JSON.stringify(input)
   useEffect(() => { setPreview(null); setRecipient(0) }, [signature])
@@ -104,7 +107,10 @@ export function RfqConfirmFlow({ dealId, products, onClose }: { dealId: string; 
 <p className="font-bold">商品{l.product_no} · {l.product_description} / {l.variant_label}</p>
 <p>{rfqDimensions(l)} mm · {l.material || '素材未登録'}</p>
 <p>{[l.color_description, l.pantone_colors, l.print_color_count, l.print_method, l.processing].filter(Boolean).join(' / ')}</p>
-<p>依頼数量: {l.quantities.map(q => q.toLocaleString()).join(' / ')} 個</p>
+<p>依頼数量: {l.quantities.map(q => q.toLocaleString()).join(' / ')} {quantityUnit(l.quantity_unit)}</p>
+{l.spec_revision&&<p>固定する仕様版　{l.spec_revision.slice(0,8)}{l.diagram?' ・ 図面 '+l.diagram.version:''}</p>}
+{sharedFields(l).length>0&&<p className="whitespace-pre-wrap break-words">{sharedFields(l).join(' ／ ')}</p>}
+{!!l.pending_fields?.length&&<p className="text-[var(--amber)]">未確認 {l.pending_fields.length}件。質問付きの見積依頼です。製造前に確定してください。</p>}
 </div>)}<p className="text-[12px] whitespace-pre-wrap">工場へ伝える内容: {preview.request_message || 'なし'}</p>
 </section>
 <p className="text-[12px] text-[#84787D]">顧客・案件名、売値、他工場の情報は共有しません。ここでは回答リンクを作成するだけで、メールは送信しません。</p>
@@ -123,13 +129,15 @@ export function RfqConfirmFlow({ dealId, products, onClose }: { dealId: string; 
 <legend className="text-[12px]">
 <button type="button" disabled={!v.quantities.length} onClick={() => toggleGroup(v.quantities.map(q => `${v.id}/${q}`))} className="min-h-11 underline">仕様全体を選択 / 解除</button> 仕様{v.variant_label} · {rfqDimensions(v)} mm · {v.material || '素材未登録'}</legend>
 <div className="flex flex-wrap gap-3">{v.quantities.map(q => <label key={q} className="min-h-11 inline-flex items-center gap-2 text-[12px]">
-<input type="checkbox" aria-label={`${p.description} 仕様${v.variant_label} ${q}個`} checked={selected.has(`${v.id}/${q}`)} onChange={() => toggle(`${v.id}/${q}`)} />{q.toLocaleString()}個</label>)}</div>{!v.quantities.length && <p className="text-[12px]">数量未登録。商品仕様で数量候補を登録してください。</p>}</fieldset>)}{!options.some(v => v.product_id === p.id) && <p className="text-[12px]">仕様未登録。商品仕様に戻って登録してください。</p>}</section>)}{!products.length && <p>商品仕様を登録してください。</p>}</section>
+<input type="checkbox" aria-label={`${p.description} 仕様${v.variant_label} ${q}${quantityUnit(v.quantity_unit)}`} checked={selected.has(`${v.id}/${q}`)} onChange={() => toggle(`${v.id}/${q}`)} />{q.toLocaleString()}{quantityUnit(v.quantity_unit)}</label>)}</div>{!v.quantities.length && <p className="text-[12px]">数量未登録。商品仕様で数量候補を登録してください。</p>}</fieldset>)}{!options.some(v => v.product_id === p.id) && <p className="text-[12px]">仕様未登録。商品仕様に戻って登録してください。</p>}</section>)}{!products.length && <p>商品仕様を登録してください。</p>}</section>
       <section>
 <h3 className="font-bold text-[13px]">依頼先工場</h3>
 <label className="block text-[12px]">工場名で検索<input type="search" value={factorySearch} onChange={e => setFactorySearch(e.target.value)} className="min-h-11 w-full border rounded p-2" />
 </label>
 <div className="flex flex-col gap-1">{factories.filter(f => f.factory_name.toLowerCase().includes(factorySearch.toLowerCase())).map(f => <label key={f.id} className="min-h-11 inline-flex gap-2 items-center text-[12px]">
-<input type="checkbox" checked={factoryIds.has(f.id)} disabled={!f.basic_info_completed} onChange={() => toggle(f.id, true)} />{f.factory_name}{!f.basic_info_completed ? ' — 基本情報を登録してから選択できます' : !f.contact_email ? ' — 宛先未登録（リンク共有可）' : ''}</label>)}</div>{!loading && !factories.length && <p className="text-[12px]">登録工場がありません。工場を登録するか、下の未登録工場を指定してください。</p>}</section>
+<input type="checkbox" checked={factoryIds.has(f.id)} disabled={!f.basic_info_completed || f.marks.all?.decision === 'hold'} onChange={() => toggle(f.id, true)} />
+<span>{f.factory_name}{!f.basic_info_completed ? ' — 基本情報を登録してから選択できます' : !f.contact_email ? ' — 宛先未登録（リンク共有可）' : ''}
+<small className="block text-xs text-[#68595F]">{reviewSummary(f.marks, chosen)}</small></span></label>)}</div>{!loading && !factories.length && <p className="text-[12px]">登録工場がありません。工場を登録するか、下の未登録工場を指定してください。</p>}</section>
       <details>
 <summary className="min-h-11 text-[12px] cursor-pointer">未登録工場への依頼 (任意)</summary>
 <p className="text-[12px]">回答は保存され、登録工場を選んだ後に明示的に取り込めます。</p>

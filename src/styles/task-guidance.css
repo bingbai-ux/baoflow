@@ -250,6 +250,7 @@
 
 @media screen {
 .client-journey {display:grid;gap:12px;padding:16px;border:var(--rule);border-radius:12px;background:white;overflow-wrap:anywhere;font-size:13px}
+.client-journey[hidden] {display:none}
 .client-journey>div,.client-journey details>div {display:flex;flex-wrap:wrap;align-items:center;gap:5px 12px}
 .client-journey h2 {font-size:15px;font-weight:650}
 .client-journey small,.client-journey p,.client-journey details>div {color:var(--muted);line-height:1.65}
@@ -262,6 +263,7 @@
 .client-journey time {font-weight:600;font-variant-numeric:tabular-nums}
 .client-journey .journey-next {border-top:var(--rule);padding-top:10px}
 .journey-next p {flex:1 1 240px}
+.client-journey .journey-next a.work-primary {color:white;min-height:44px}
 .client-journey a {display:inline-flex;align-items:center;min-height:44px;color:var(--accent);font-weight:600}
 .client-journey a:hover {text-decoration:underline}
 .intake-amounts>div {display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px}

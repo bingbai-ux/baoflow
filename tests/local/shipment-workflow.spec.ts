@@ -50,7 +50,12 @@ test('real manufacturing/QC → China food/export/manual tracking → partial re
  const assets=await checked(admin.from('factory_qc_assets').select('*').eq('order_id',order));expect(assets).toHaveLength(3)
  for(const id of assets.map((a:any)=>a.id)){const own=await context.request.get(`/api/factory-qc-assets/${id}`);expect(own.status()).toBe(200)}
  await expect.poll(()=>page.locator('video').evaluate((v:HTMLVideoElement)=>v.videoWidth)).toBeGreaterThan(0)
- const submit=async()=>{for(const cb of await page.getByLabel('この提出版に使用する',{exact:true}).all())await cb.check();await page.getByLabel('実際の累計完工数量（発注 100個まで）').fill('100');await page.getByLabel('実際の完工日').fill(dates.start);await page.getByLabel('完工・修正内容').fill('Synthetic full order QC evidence');await page.getByLabel('累計完工数量と選択した3種類の証跡を確認した').check();await page.getByRole('button',{name:'この完工版を提出する'}).click();await expect(page.getByText('BAO QC判断待ち',{exact:true})).toBeVisible()}
+ const submit=async()=>{for(const cb of await page.getByLabel('この提出版に使用する',{exact:true}).all())await cb.check();await page.getByLabel('実際の累計完工数量（発注 100個まで）').fill('100');await page.getByLabel('実際の完工日').fill(dates.start);await page.getByLabel('完工・修正内容').fill('Synthetic full order QC evidence');await page.getByLabel('累計完工数量と選択した3種類の証跡を確認した').check();await page.getByRole('button',{name:'この完工版を提出する'}).click();await expect(page.getByText('BAO QC判断待ち',{exact:true})).toBeVisible()
+   await expect(page.getByRole('button',{name:'この完工版を提出する'})).toHaveCount(0)
+   const fresh=await checked(clients.get('factory')!.rpc('factory_qc_context',{p_order_id:order}))
+   expect(fresh.submissions[0]).toMatchObject({quantity:100,note:'Synthetic full order QC evidence'})
+   await expect(page.getByRole('heading',{name:'最新提出 第'+fresh.submissions[0].version+'版'})).toBeVisible()
+ }
  await submit();await mkdir('artifacts/shipment-stage7/preconditions',{recursive:true});await page.evaluate(()=>window.scrollTo(0,0));await page.screenshot({path:'artifacts/shipment-stage7/preconditions/factory-pending-390.png'})
  await role('sales');await page.goto(`/deals/${deal}/production?order=${order}`);await page.getByRole('combobox',{name:'QC判断',exact:true}).selectOption('rejected');await page.getByLabel('判断根拠・修正指示').fill('Synthetic packing proof correction');await page.getByLabel('最新提出版の数量・全体写真・梱包写真・動画を確認した').check();await page.getByRole('button',{name:'この版のQC判断を保存する'}).click();await expect(page.getByText('BAO QC不承認・修正待ち',{exact:true})).toBeVisible()
  expect((await sales.rpc('set_deal_simple_status',{p_deal_id:deal,p_to:'shipped',p_note:'Synthetic prohibited shipment',p_expected:'in_production'})).error).not.toBeNull()

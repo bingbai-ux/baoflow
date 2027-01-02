@@ -285,6 +285,7 @@ export async function submitRfqResponse(
  */
 export interface RfqContext {
   schema_version?: number
+  stale?:boolean
   rfq: {
     id: string
     rfq_number: string | null
@@ -304,6 +305,11 @@ export interface RfqContext {
       print_color_count: string | null
       pcs_per_carton: number | null
       requested_quantities?: number[]
+      quantity_unit?:import('../process/package-spec').QuantityUnit|null
+      spec_revision?:string|null
+      supply_terms_required?:boolean
+      specification?:import('../process/package-spec').PackageSpec|null
+      diagram?:import('../process/artwork').Drawing|null
     }>
   }>
 }
@@ -312,7 +318,7 @@ export async function getRfqContext(
   token: string
 ): Promise<{ context: RfqContext | null; error: string | null }> {
   const supabase = await createClient()
-  const { data, error } = await supabase.rpc('ext_rfq_context', { p_token: token })
+  const { data, error } = await supabase.rpc('phase1_rfq_context', { p_token: token })
   if (error) return { context: null, error: error.message }
   const r = data as (RfqContext & { error?: string }) | null
   if (!r || r.error) return { context: null, error: r?.error || 'データ取得に失敗しました' }

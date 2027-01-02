@@ -12,6 +12,7 @@ import { updateClientStorageRate } from '@/lib/actions/inventory'
 import { issueStandaloneDocument } from '@/lib/actions/documents'
 import { useUi } from '@/components/ui/ui-store'
 import { formatJPY } from '@/lib/utils/format'
+import { quantityGroups } from '@/lib/warehouse/stock-ledger'
 import { StorageInvoices } from './storage-invoices'
 
 interface ClientOpt {
@@ -20,6 +21,12 @@ interface ClientOpt {
   short_name: string | null
   email?: string | null
   storage_rate_config?: Record<string, unknown> | null
+}
+
+function storageRate(raw: unknown): number | null {
+  if (typeof raw !== 'number' && !(typeof raw === 'string' && raw.trim())) return null
+  const value = Number(raw)
+  return Number.isFinite(value) && value >= 0 ? value : null
 }
 
 export function StorageFeeSection({
@@ -36,45 +43,51 @@ export function StorageFeeSection({
   const [drafts, setDrafts] = useState<Record<string, string>>({})
 
   const rows = useMemo(() => {
-    const byClient = new Map<
-      string,
-      { clientId: string | null; name: string; itemCount: number; qty: number; cartons: number; savedRate: number }
-    >()
+    const byClient = new Map<string, InventoryItemRow[]>()
+    const directory = new Map(clients.map(c => [c.id, c]))
     for (const i of items) {
       const key = i.client_id || 'none'
-      const c = clients.find((x) => x.id === i.client_id)
-      const savedRate = Number(
-        (c?.storage_rate_config as { monthly_per_carton?: number } | null)?.monthly_per_carton ?? 0
-      )
-      const cur = byClient.get(key) || {
-        clientId: i.client_id,
-        name: c ? c.short_name || c.company_name : '(クライアント未設定)',
-        itemCount: 0,
-        qty: 0,
-        cartons: 0,
-        savedRate,
-      }
-      cur.itemCount += 1
-      cur.qty += i.quantity_on_hand
-      cur.cartons += i.cartons_on_hand || 0
-      byClient.set(key, cur)
+      const group = byClient.get(key) ?? []
+      group.push(i)
+      byClient.set(key, group)
     }
-    return Array.from(byClient.values()).sort((a, b) => b.cartons - a.cartons)
+    return Array.from(byClient, ([key, group]) => {
+      const c = directory.get(key)
+      const cartons = group.reduce<number | null>((sum, i) =>
+        sum == null || !i.cartons_verified || i.cartons_on_hand == null ? null : sum + i.cartons_on_hand, 0)
+      return {
+        key, clientId: c?.id ?? null,
+        name: c ? c.short_name || c.company_name : '(クライアント未設定)',
+        itemCount: group.length,
+        quantities: quantityGroups(group),
+        cartons,
+        savedRate: storageRate(c?.storage_rate_config?.monthly_per_carton),
+      }
+    }).sort((a, b) => (b.cartons ?? -1) - (a.cartons ?? -1))
   }, [items, clients])
 
-  const rateOf = (r: (typeof rows)[number]) =>
-    Number(drafts[r.clientId || 'none'] ?? (r.savedRate || '')) || 0
-
-  const total = rows.reduce((s, r) => s + r.cartons * rateOf(r), 0)
+  const estimate = (r: (typeof rows)[number]) => {
+    const rate = storageRate(drafts[r.key] ?? r.savedRate)
+    return rate == null || r.cartons == null ? null : rate * r.cartons
+  }
+  const total = rows.reduce<number | null>((sum, r) => {
+    const fee = estimate(r)
+    return sum == null || fee == null ? null : sum + fee
+  }, rows.length ? 0 : null)
 
   const saveRate = (clientId: string | null, value: number) => {
     if (!clientId) return
     startTransition(async () => {
-      const res = await updateClientStorageRate(clientId, value)
-      if (res.success) {
-        toast('単価を保存しました')
+      try {
+        const res = await updateClientStorageRate(clientId, value)
+        if (res.success) toast('単価を保存しました')
+        else toast(res.error || '保存に失敗しました', 'warn')
+      } catch {
+        toast('保存の結果を確認できません。再読込して単価を確認してください。', 'warn')
+      } finally {
+        setDrafts(d => { const next = { ...d }; delete next[clientId]; return next })
         router.refresh()
-      } else toast(res.error || '保存に失敗しました', 'warn')
+      }
     })
   }
 
@@ -112,7 +125,7 @@ export function StorageFeeSection({
       </div>}
       {certRecovery.unfinished && !certRecovery.recovered && <button type="button" className="underline text-[12px]" onClick={certRecovery.complete}>発行履歴を確認済み・新しい発行を始める</button>}
       <p className="text-[12px] text-[#84787D] font-body">
-        現在庫のカートン数 × クライアント別の月額単価で概算します(簡易版)。単価は保存され、次回もそのまま使われます。
+        実際の箱数 × 月額単価で概算します。単価を入力して欄を離れると保存されます。空欄にしても保存済みの単価は変わりません。
       </p>
 
       <div className="bg-white rounded-[16px] border border-[#E2E1DA] overflow-x-auto">
@@ -121,7 +134,7 @@ export function StorageFeeSection({
             <tr className="bg-[#FBFAF6] text-[#84787D] text-[10.5px] font-bold border-b border-[#E2E1DA]">
               <th className="text-left px-4 py-2">クライアント</th>
               <th className="text-right px-3 py-2">品目数</th>
-              <th className="text-right px-3 py-2">総数量</th>
+              <th className="text-right px-3 py-2">単位別の数量</th>
               <th className="text-right px-3 py-2">カートン</th>
               <th className="text-right px-3 py-2">単価(円/CTN・月)</th>
               <th className="text-right px-3 py-2">保管料(月・概算)</th>
@@ -130,30 +143,38 @@ export function StorageFeeSection({
           </thead>
           <tbody>
             {rows.map((r, i) => {
-              const key = r.clientId || 'none'
+              const { key } = r
+              const fee = estimate(r)
               return (
                 <tr key={key} className={`border-b border-[#EFEFEA] last:border-b-0 ${i % 2 ? 'bg-[#FBFAF6]' : ''}`}>
                   <td className="px-4 py-2 font-bold text-[#351E28]">{r.name}</td>
                   <td className="px-3 py-2 text-right fc-num">{r.itemCount}</td>
-                  <td className="px-3 py-2 text-right fc-num">{r.qty.toLocaleString()}</td>
-                  <td className="px-3 py-2 text-right fc-num font-bold">{r.cartons}</td>
+                  <td className="px-3 py-2 text-right fc-num">{r.quantities.map(g =>
+                    <div key={g.unit}>{g.quantity.toLocaleString('ja-JP')}{g.unit}</div>)}</td>
+                  <td className="px-3 py-2 text-right fc-num font-bold">{r.cartons?.toLocaleString('ja-JP') ?? '未確認'}</td>
                   <td className="px-3 py-2 text-right">
                     <input
                       type="number"
                       min={0}
-                      value={drafts[key] ?? (r.savedRate || '')}
+                      step="any"
+                      aria-label={r.name + ' の保管単価（円/CTN・月）'}
+                      value={drafts[key] ?? r.savedRate ?? ''}
                       onChange={(e) => setDrafts((d) => ({ ...d, [key]: e.target.value }))}
                       onBlur={(e) => {
-                        const v = Number(e.target.value)
-                        if (r.clientId && Number.isFinite(v) && v !== r.savedRate) saveRate(r.clientId, v)
+                        const v = storageRate(e.currentTarget.value)
+                        if (v != null && v !== r.savedRate) saveRate(r.clientId, v)
+                        else {
+                          if (v == null && (e.currentTarget.value || e.currentTarget.validity.badInput)) toast('単価は0以上で入力してください', 'warn')
+                          setDrafts(d => { const next = { ...d }; delete next[key]; return next })
+                        }
                       }}
                       disabled={!certRecovery.ready || !r.clientId || pending}
                       className="w-[90px] text-right fc-num bg-[#EFEFEA] rounded-[10px] px-2.5 py-1.5 border border-transparent outline-none focus:border-[#351E28] disabled:opacity-40"
-                      placeholder="0"
+                      placeholder="未設定"
                     />
                   </td>
                   <td className="px-3 py-2 text-right fc-num font-bold text-[#351E28]">
-                    {formatJPY(r.cartons * rateOf(r))}
+                    {fee == null ? '未確認' : formatJPY(fee)}
                   </td>
                   <td className="px-4 py-2 text-right">
                     <button
@@ -175,7 +196,7 @@ export function StorageFeeSection({
                 合計
               </td>
               <td className="px-3 py-2 text-right fc-num font-extrabold text-[#33566F]">
-                {formatJPY(total)}
+                {total == null ? '未確認' : formatJPY(total)}
               </td>
               <td />
             </tr>
@@ -183,7 +204,7 @@ export function StorageFeeSection({
         </table>
       </div>
       <p className="text-[10.5px] text-[#84787D] font-body">
-        ※ カートン数が未入力の商品は 0 として計算。正式な料金体系(日割り・坪単価等)が決まったら精緻化します。
+        実際の箱数や単価を確認できない場合は、概算と合計を「未確認」と表示します。正式な請求には倉庫台帳と契約内容を使います。
       </p>
         </div>
       </details>

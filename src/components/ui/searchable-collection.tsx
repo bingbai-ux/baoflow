@@ -3,8 +3,9 @@
 import { useState, type ReactNode } from 'react'
 import { SearchField, matchesSearch } from './search-field'
 
-export function SearchableCollection({ label, rows, empty, categories = [], pageSize, locale }: {
+export function SearchableCollection({ label, rows, empty, categories = [], pageSize, locale, hideSingle = false }: {
   label: string
+  hideSingle?: boolean
   locale?: 'ja' | 'zh-CN'
   pageSize?: number
   rows: { id: string; text: string; category?: string; content: ReactNode }[]
@@ -16,7 +17,7 @@ export function SearchableCollection({ label, rows, empty, categories = [], page
   const visible = rows.filter(row => (!category || row.category === category) && matchesSearch(query, [row.text]))
   const zh = locale === 'zh-CN'
   return <section aria-label={label} lang={locale}>
-    {rows.length > 0 && <>
+    {(rows.length>1||rows.length===1&&(!hideSingle||!!query||!!category)) && <>
       <SearchField locale={locale} label={label} value={query} onChange={q=>{setQuery(q);setLimit(pageSize)}} count={visible.length} />
       {categories.length > 0 && <label className="inline-flex items-center gap-2 mb-3 text-[12px]">{zh ? '状态' : '種別'}
         <select value={category} onChange={e => {setCategory(e.target.value);setLimit(pageSize)}} className="min-h-[44px] rounded-input border border-[#E2E1DA] bg-[#EFEFEA] px-3">

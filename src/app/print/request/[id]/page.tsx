@@ -39,6 +39,9 @@ export default async function ShippingInstructionPage({ params }: Props) {
     supabase.from('system_settings').select('company_info_phase1').single(),
   ])
   if (!req) notFound()
+  if (req.status === 'requested' || req.status === 'cancelled') {
+    return <p role="alert">{req.status === 'cancelled' ? '取消済み' : '承認前'}のため出荷指示書は発行できません。出荷依頼一覧を確認してください。</p>
+  }
   const company = (settings?.company_info_phase1 || {}) as CompanyInfoPhase1
   const items = (req.items || []) as Array<{
     quantity: number

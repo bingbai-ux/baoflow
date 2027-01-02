@@ -10,6 +10,8 @@ test('historical paid status cannot conceal current reapproval or old-price invo
 })
 test('net refund shortfall blocks next work, while agreed half/postpaid are not falsely held for full payment',()=>{
  assert.match(financeNextAction([quote,{...invoice,payment_totals:{net_jpy:'450'}}])!.label,/実着金/)
+ assert.equal(financeNextAction([quote,{...invoice,payment_totals:{net_jpy:'450'}}])?.funds,true)
+ assert.equal(financeNextAction([quote])?.funds,undefined)
  assert.equal(financeNextAction([quote,invoice]),undefined)
  assert.equal(financeNextAction([quote,{...invoice,upfront_jpy:'0',payment_totals:{net_jpy:'0'}}]),undefined)
  assert.match(financeNextAction([quote])!.label,/請求書/)

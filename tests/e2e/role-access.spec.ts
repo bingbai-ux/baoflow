@@ -37,6 +37,40 @@ for(const role of Object.keys(homes) as Array<keyof typeof homes>){
   })
 }
 
+test('認証・権限取得失敗で顧客へ振り替えず、操作を転送せずに再確認できる',async({page,request,context})=>{
+  await page.setViewportSize({width:320,height:620})
+  const fail=(kind:string|null)=>request.post(fixture+'/__access_failure',{data:{kind}})
+  try{
+    for(const kind of ['profile','auth']){
+      await fail(kind)
+      const res=await page.goto('/portal?tab=deals')
+      expect(res?.status()).toBe(503)
+      expect(res?.headers()['cache-control']).toContain('no-store')
+      await expect(page.getByRole('heading',{name:'利用権限を確認できませんでした'})).toBeVisible()
+      expect(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth)).toBeLessThanOrEqual(1)
+      const btn=page.getByRole('link',{name:'もう一度確認する'})
+      await page.keyboard.press('Tab')
+      await expect(btn).toBeFocused()
+      if(kind==='profile'){
+        const write=await context.request.post('/portal',{data:{probe:'do not replay'},maxRedirects:0})
+        expect(write.status()).toBe(503)
+        expect(write.headers().location).toBeUndefined()
+        expect((await write.json()).error).toBe('利用権限を確認できませんでした')
+      }
+      await fail(null)
+      await btn.press('Enter')
+      await expect(page).toHaveURL(new URL('/',page.url()).href)
+    }
+    for(const kind of ['unknown','missing']){
+      await fail(kind)
+      const res=await page.goto(deal)
+      expect(res?.status()).toBe(403)
+      await expect(page.getByRole('heading',{name:'利用権限が設定されていません'})).toBeVisible()
+      expect((await page.goto('/login'))?.status()).toBe(200)
+    }
+  }finally{await fail(null)}
+})
+
 test('unauthenticated users are sent to the matching role login',async({page,context})=>{
   await context.clearCookies()
   for(const [path,login] of [[deal,'/login'],['/portal','/portal/login'],['/factory','/factory/login'],['/logistics','/logistics/login']]){

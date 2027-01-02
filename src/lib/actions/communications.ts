@@ -2,6 +2,7 @@
 
 import { createClient } from '@/lib/supabase/server'
 import { revalidatePath } from 'next/cache'
+import { requireSalesAccess } from './deal-access'
 import type { DealCommunication, CommChannel, CommAuthorRole } from '@/lib/types'
 
 export interface CommInput {
@@ -90,6 +91,19 @@ export async function createCommunication(
 
   revalidatePath(`/deals/${dealId}`)
   return { data: row as DealCommunication, error: null }
+}
+
+/** Change only one shared flag, and only on the exact record reviewed. */
+export async function reviewTalkFlag(dealId:string,previous:DealCommunication,action:'clear'|'read') {
+  const supabase=await createClient()
+  const denied=await requireSalesAccess(supabase)
+  if(denied)return {error:denied}
+  const changed='記録が変わりました。最新の内容を確認し直してください。'
+  if(!previous?.id||!dealId||dealId!==previous.deal_id||!['read','clear'].includes(action))return {error:changed}
+  const {data,error}=await supabase.rpc('phase1_review_talk_flag',{p_deal:dealId,p_previous:previous,p_action:action})
+  if(error||data!==previous.id)return {error:error?.message==='TALK_CHANGED'?changed:'保存結果を確認できません。履歴を読み直してください。'}
+  revalidatePath(`/deals/${dealId}`)
+  return {error:null}
 }
 
 export async function markCommRead(

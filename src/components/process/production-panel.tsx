@@ -11,12 +11,13 @@ import { useState, useTransition } from 'react'
 import { CaseStepLink } from './case-step-link'
 import { useRouter } from 'next/navigation'
 import { saveProduction, type DealProduction, type ProductionAction, type SampleRound } from '@/lib/actions/deal-production'
+import { filePreview } from '@/lib/process/file-preview'
 import { deleteDesignImage } from '@/lib/actions/designs'
 import { uploadProcessFiles } from '@/lib/process/upload'
 import { WorkDialog } from '@/components/ui/work-dialog'
 import { useUi } from '@/components/ui/ui-store'
 
-export interface ProductionFile { id: string; category: string; name: string; url: string; sizeBytes: number | null; createdAt: string }
+export interface ProductionFile { id: string; version?: number; category: string; name: string; url: string; sizeBytes: number | null; createdAt: string }
 
 const ghost = 'min-h-[44px] inline-flex items-center justify-center rounded-full border border-[#E2E1DA] bg-white px-4 text-[12px] font-bold text-[#351E28] hover:bg-[#FBFAF6] disabled:opacity-40'
 const dark = 'min-h-[44px] inline-flex items-center justify-center rounded-full bg-[#351E28] px-4 text-[12px] font-bold text-[#C9A2B8] hover:brightness-95 disabled:opacity-40'
@@ -29,7 +30,8 @@ const ymd = (d: string | null) => d ? d.replace(/-/g, '/') : ''
 const size = (n: number | null) => n == null ? '' : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`
 export { addDays, diffDays } from '@/lib/process/delivery'
 
-export function ProductionPanel({ dealId, production, outlook, files, sampleRequired, intakeStarted, desiredDate, today, readOnly }: {
+export function ProductionPanel({ dealId, production, outlook, files, sampleRequired, intakeStarted, desiredDate, today, readOnly, sampleOnly=false }: {
+  sampleOnly?:boolean
   dealId: string; production: DealProduction; outlook: DeliveryOutlook; files: ProductionFile[]; sampleRequired: boolean; intakeStarted: boolean; desiredDate: string | null; today: string; readOnly?: boolean
 }) {
   const router = useRouter()
@@ -80,7 +82,7 @@ export function ProductionPanel({ dealId, production, outlook, files, sampleRequ
     try { toast(`${await uploadProcessFiles(dealId, category, picked)}件のファイルを登録しました`) } catch (err) { setError(err instanceof Error ? err.message : 'アップロードできませんでした') } finally { setUploading(null); router.refresh() }
   }
   const remove = (f: ProductionFile) => { setError(null); startTransition(async () => {
-    const r = await deleteDesignImage(f.id)
+    const r = await deleteDesignImage(f.id,f.version)
     if (!r.success) { setError(r.error || '削除できませんでした'); return }
     toast('ファイルを削除しました'); router.refresh()
   }) }
@@ -112,7 +114,7 @@ export function ProductionPanel({ dealId, production, outlook, files, sampleRequ
     <section aria-label="サンプルと本製造" className="space-y-3"
       data-case-unsaved={!!(changedDates || (canStartSample && expectedOn) || (ask === 'revise' && feedback.trim()) || uploading) || undefined}>
       {!intakeStarted && <p className="rounded-[16px] border border-[#E2E1DA] bg-[#FBFAF6] p-3 text-[12.5px]">入稿と前払いを済ませて「製作開始へ進む」を押すと始められます<CaseStepLink dealId={dealId} step={9} className="ml-2 underline">入稿を開く</CaseStepLink></p>}
-      {!locked && (!started || editing) && <TaskChecklist compact title={started ? '製造予定の変更' : '本製造の開始'} items={[
+      {!sampleOnly&&!locked && (!started || editing) && <TaskChecklist compact title={started ? '製造予定の変更' : '本製造の開始'} items={[
         ...(!started && (sampleRequired || open || approved) ? [{
           label: 'サンプルの確認', done: approved,
           detail: !open ? 'サンプルを依頼して、顧客の承認まで記録します。'
@@ -188,7 +190,7 @@ export function ProductionPanel({ dealId, production, outlook, files, sampleRequ
         </div>
       </WorkDetails>}
 
-      <WorkDetails fold={!started && !canStartProduction} title="サンプルの承認後に本製造へ">
+      {!sampleOnly&&<WorkDetails fold={!started && !canStartProduction} title="サンプルの承認後に本製造へ">
         <div className="rounded-[16px] border border-[#E2E1DA] bg-white p-4">
           {(!started || finished) && <h3 id="production-dates" tabIndex={-1} className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">2</span>本製造
             {finished ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>製造完了 {day(production.finishedAt)}</span> : started ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>製造中</span> : <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>{canStartProduction ? '未開始' : 'サンプルの承認後'}</span>}</h3>}
@@ -230,7 +232,7 @@ export function ProductionPanel({ dealId, production, outlook, files, sampleRequ
             <button type="button" disabled={pending} className={main} onClick={() => setAsk('finish')}>製造完了 → 発送へ進む</button>
           </WorkDetails>}
         </div>
-      </WorkDetails>
+      </WorkDetails>}
 
       {ask && (
         <WorkDialog title={{ approve: '顧客が承認した', revise: '修正の指示があった', finish: '製造完了' }[ask]} closeLabel="確認画面を閉じる" close={() => setAsk(null)}>
@@ -265,7 +267,7 @@ function ReviewPhoto({round,files}:{round:SampleRound; files:ProductionFile[]}) 
     </select>}
     {photo && failed !== photo.id ?
       // eslint-disable-next-line @next/next/no-img-element
-      <img key={photo.id} src={photo.url} alt={`第${round.round}回　${photo.name}`} onError={() => setFailed(photo.id)} referrerPolicy="no-referrer"/>
+      <img key={photo.id} src={filePreview(photo.url)} alt={`第${round.round}回　${photo.name}`} onError={() => setFailed(photo.id)} referrerPolicy="no-referrer"/>
       : <p role="status">{!files.length ? '写真・動画は未登録です。' : photo ? '写真を読み込めません。原本を開いて確認してください。' : '以下の原本を開いて確認してください。'}</p>}
     {files.map(f => <a key={f.id} target="_blank" rel="noreferrer" href={f.url}>{f.name} ↗</a>)}
   </section>

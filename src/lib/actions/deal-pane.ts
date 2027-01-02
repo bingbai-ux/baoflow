@@ -54,7 +54,7 @@ export async function getDealPaneData(dealId: string): Promise<DealPaneData | nu
     supabase
       .from('deal_design_files')
       .select(
-        'id, deal_id, file_url, storage_path, file_name, file_type, comment, category, created_at, file_extension, file_size_bytes, thumbnail_generated'
+        'id, deal_id, version_number, file_url, storage_path, file_name, file_type, comment, category, created_at, file_extension, file_size_bytes, thumbnail_generated'
       )
       .eq('deal_id', dealId)
       .order('created_at', { ascending: false }),

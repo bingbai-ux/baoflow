@@ -9,7 +9,7 @@ import { deleteDesignImage } from '@/lib/actions/designs'
 import { uploadProcessFiles } from '@/lib/process/upload'
 import { useUi } from '@/components/ui/ui-store'
 
-export interface ProcessFile { id: string; category: string; name: string; url: string; sizeBytes: number | null; createdAt: string }
+export interface ProcessFile { id: string; version?: number; category: string; name: string; url: string; sizeBytes: number | null; createdAt: string }
 const size = (n: number | null) => n == null ? '' : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`
 const link = 'min-h-[44px] inline-flex items-center px-2 text-[12px] underline disabled:opacity-40'
 
@@ -26,7 +26,7 @@ export function ProcessFiles({ dealId, category, title, files, editable, onError
     try { toast(`${await uploadProcessFiles(dealId, category, picked)}件のファイルを登録しました`) } catch (err) { onError(err instanceof Error ? err.message : 'アップロードできませんでした') } finally { setUploading(false); router.refresh() }
   }
   const remove = (f: ProcessFile) => { onError(null); startTransition(async () => {
-    const r = await deleteDesignImage(f.id)
+    const r = await deleteDesignImage(f.id,f.version)
     if (!r.success) { onError(r.error || '削除できませんでした'); return }
     toast('ファイルを削除しました'); router.refresh()
   }) }

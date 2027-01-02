@@ -1,6 +1,14 @@
 'use client'
 
+import { useLinkStatus } from 'next/link'
 import { usePathname } from 'next/navigation'
+
+export function WorkspacePending() {
+  const { pending } = useLinkStatus()
+  return pending ? <span role="status" className="fixed inset-x-0 top-0 z-50 h-1 animate-pulse bg-current motion-reduce:animate-none">
+    <span className="sr-only">画面を読み込んでいます…</span>
+  </span> : null
+}
 
 export default function Loading() {
   const path = usePathname()
