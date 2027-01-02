@@ -38,7 +38,7 @@ function Numbers({data}:{data:[string,string,string][]}){
 }
 function Packing({stale=false}){
   return <div className="five-diff">
-    <div><span>{stale?'表示中':'変更前'}</span><strong>100個 × 1箱</strong><small>合計100個</small></div>
+    <div><span>{stale?'旧版':'変更前'}</span><strong>100個 × 1箱</strong><small>合計100個</small></div>
     <div aria-hidden="true">→</div>
     <div><span>変更後</span><strong>20個 × 5箱</strong><small>合計100個</small></div>
   </div>
@@ -111,13 +111,14 @@ function History({state}:{state:Exercise}){
 
 function Timeline({state,back}:{state:Exercise;back:()=>void}){
   const {step,selected}=display(state)
+  const current=state.unknown?'出庫結果の確認待ち':selected?step.title:'担当者の作業中'
   return <section className="five-box five-progress"><h2>案件の進行状況</h2>
     <p>工程の番号は共通です。便ごとの受領と倉庫の残りは別に確認します。</p>
     <ol>{stageNames.map(s=>{
       const now=s.n===step.stage
       return <li key={s.n} aria-current={now?'step':undefined}>
         <span className="five-step">0{s.n}</span><b>{s.label}</b>
-        <span>{now?(selected?step.title:'担当者の作業中'):s.n<step.stage?'引き継ぎ済み':'これから'}</span>
+        <span>{now?current:s.n<step.stage?'引き継ぎ済み':'これから'}</span>
         {now&&<button className="five-secondary" onClick={back}>{selected?'作業に戻る':'状況を見る'}</button>}
       </li>
     })}</ol>
@@ -232,15 +233,16 @@ export default function Five({cup}:{cup:Cup}){
         {tab===tabs[2]?<History state={state}/>:tab===tabs[1]?<Timeline state={state} back={()=>go(primary)}/>:
           listing?<section className="five-box five-list">
             <span className="five-caption">表示中 1件</span><h2>BA-0350　紙カップ 350 mL</h2>
-            {selected&&<b>{step.title}　／　{step.due}</b>}
+            {selected&&!unknown&&<b>{step.title}　／　{step.due}</b>}
+            {showUnknown&&<b>出庫の結果を照会　／　依頼 R-10</b>}
             {selected&&index===point('quote')&&<Packing/>}
-            <button className="five-primary" onClick={()=>go(primary)}>{selected?'この作業を開く':'状況を見る'}</button>
+            <button className="five-primary" onClick={()=>go(primary)}>{selected&&!unknown?'この作業を開く':'状況を見る'}</button>
           </section>:
           <div className="five-page">
             {showUnknown?<section className="five-box five-wait">
               <span className="five-pill warn">結果が不明です</span>
-              <h2>依頼 R-10 の出庫をもう一度行わないでください</h2>
-              <p>保存後に通信が途切れました。追加で依頼できる数だけでは、確保中か出庫済みかを判断できません。</p>
+              <h2>再出庫せず、依頼 R-10 を確認</h2>
+              <p>保存後に通信が途切れました。追加依頼できる数は出庫の前後とも30個です。依頼番号で出庫記録を確認してください。</p>
               <button className="five-primary" onClick={()=>{set({...state,unknown:false});done(true);focus()}}>同じ依頼の記録を照会する</button>
             </section>:receipt&&previous?<section className="five-box five-wait" role="status">
               <span className="five-caption">{previous.ref}　／　{roleName(previous.owner)}</span><h2>{previous.done}</h2>

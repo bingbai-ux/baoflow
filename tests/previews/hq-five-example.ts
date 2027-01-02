@@ -89,7 +89,7 @@ export function display(s:Exercise){
   // While the acknowledgement is missing nobody sees an inferred ledger result.
   const known=s.unknown?point('release'):index
   const receipts=series.slice(0,known).filter(visible).reverse()
-  const selected=step.owner===viewer
+  const selected=!s.unknown&&step.owner===viewer
   const stock=isStock&&known>=point('request')&&(privateOffer||viewer==='日本ロジ')?
     known===terminal?[30,0,30]:known===point('release')?[40,10,30]:[40,0,40]:null
   return {step,selected,receipts,stock,privateOffer,operator,buyer,
