@@ -121,6 +121,38 @@ test('本人の再注文は別々に確定した2つの単一明細と自力注�
   assert.ok(joined.initial.invalidated.aborted&&joined.repeat.invalidated.aborted)
 })
 
+test('初回と再注文の各20個×5箱を照合。原本不一致でも注文事実は残し、再注文の成立判定だけ保留',async()=>{
+  for(const first of [true,false]){
+    const f=confirmedReorderExample()
+    const rows=first?f.origin:f.next,approval=first?f.initial:f.repeat
+    const {line}=rows.quote.factory_response,po=rows.purchase.snapshot
+    const {packing}=approval.factory
+    const pair=await f.read()
+    assert.ok(pair)
+    assert.equal((first?pair.initial:pair.repeat).line.quantity,5*packing.unitsPerCarton)
+    line.pcs_per_carton=25
+    assert.equal(await f.read(),null)
+    line.pcs_per_carton=20
+    po.carton_depth_cm=23
+    assert.equal(await f.read(),null)
+    po.carton_depth_cm=27.5
+    line.spec_revision=id(271)
+    assert.equal(await f.read(),null)
+    line.spec_revision=paperCup.specRevision
+    packing.packingRevision=id(272)
+    assert.equal(await f.read(),null)
+    packing.packingRevision=approval.price.packingRevision
+    assert.ok(await f.read())
+    // An internally consistent replacement of the order and reply still
+    // cannot substitute for the independently retained adoption.
+    po.pcs_per_carton=line.pcs_per_carton=25
+    po.specification.fields.packing=rows.variant.specification.fields.packing='25個箱入り'
+    assert.equal(await f.read(),null)
+    assert.equal(confirmedReorderLine(buyer,approval.ref,'record',rows).tier.quantity,100)
+    assert.equal(f.issued.rows[0].status,'accepted')
+  }
+})
+
 test('営業本人と個別に任命済みの管理者だけが初回または再注文から同じ2件を照会',async()=>{
   const f=confirmedReorderExample()
   const manager={role:'admin',actorId:id(246)} as const

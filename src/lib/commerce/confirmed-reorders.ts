@@ -3,18 +3,18 @@ import type { OrderRef } from '../contracts/operations'
 import type { ClientScope, LeadRef, StaffScope } from '../contracts/work'
 import { validQuantity } from '../process/offer-format'
 import { sameBuyer, stableStamp } from './checkout'
-import { confirmedReorderLine, type ReorderRecords } from './confirmed-line'
+import { confirmedReorderLine } from './confirmed-line'
 import { isRecord, requestNumber } from './draft'
 import { acceptedHistoryProof, type HistoryTransaction, type IssuedReceipt } from './history'
 import { portalBuyerSql, portalOrderSql, type PortalPublicationRecords, type PortalPublications } from './portal-originals'
-import { checkAdoptedTiers } from './portal-pricing'
+import { checkAdoptedCarton, checkAdoptedTiers, type PortalPricingRecords } from './portal-pricing'
 
 type Sql=Parameters<Parameters<PortalPublications['ownerDb']>[1]>[0]
 type Snapshot<T>=Readonly<{record:T;invalidated:AbortSignal}>
 type Adoption=PortalPublicationRecords['adoption']
 // Historical adoption only. Do not reconstruct a cart line, require a new
 // destination or turn the adopted price into a grant to buy again.
-type Signed=Pick<Adoption,'ref'|'product'|'price'|'status'|'revision'> & {
+type Signed=Pick<Adoption,'ref'|'product'|'factory'|'price'|'status'|'revision'> & {
   subject:Omit<Adoption['subject'],'assignment'>
 }
 type SelfOrder=Readonly<{buyer:ClientScope;channel:'self';from:OrderRef;ref:OrderRef}> &
@@ -91,7 +91,7 @@ export async function readConfirmedReorderPair(owner:ClientScope,repeatRef:Order
           check(from.clientId===buyer.clientId&&from.dealId!==ref.dealId&&from.agreementId!==ref.agreementId)
           if(appointment)check(appointment.dealId===ref.dealId||appointment.dealId===from.dealId)
         }
-        const lines=await sql.query<{records:ReorderRecords}>(portalOrderSql,params)
+        const lines=await sql.query<{records:PortalPricingRecords['records']}>(portalOrderSql,params)
         active()
         check(lines.rows.length===1)
         const {records}=lines.rows[0]
@@ -103,9 +103,8 @@ export async function readConfirmedReorderPair(owner:ClientScope,repeatRef:Order
         check(approval.agreementRevision===revision&&subject.agreementRevision===revision&&
           subject.agreementId===ref.agreementId&&subject.orderId===fact.purchaseId&&
           subject.variantId===fact.variantId&&subject.specRevision===tier.specRevision&&subject.quoteId===tier.quoteId&&
-          product.catalogId===fact.productId&&
-          product.basis.kind==='approved'&&product.basis.reference.trim()&&sameProduct(product,price)&&
-          product.specRevision===tier.specRevision&&product.unit===tier.unit)
+          sameProduct(product,price))
+        checkAdoptedCarton(records,adoption,fact)
         checkAdoptedTiers(price,fact)
         // #9's agreement line may omit spec_revision. The matched approved
         // option, variant and purchase all carry the same exact revision.

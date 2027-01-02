@@ -77,6 +77,25 @@ export function checkAdoptedTiers(price:Book,signed:ReturnType<typeof confirmedR
   check(same(price.tiers.find(row=>row.quantity===tier.quantity),tier))
 }
 
+// The buyer's purchase and the historical order reader use the same frozen
+// carton. Checking that record does not grant a current price or reuse right.
+export function checkAdoptedCarton(records:PortalPricingRecords['records'],
+  adoption:Pick<NonNullable<PortalPricingRecords['adoption']>,'product'|'factory'|'price'>,
+  signed:ReturnType<typeof confirmedReorderLine>){
+  const {units,width,depth,height,kg}=checkedCarton(records)
+  const {product,factory:{packing,factoryId},price}=adoption
+  const spec=records.variant.specification
+  check(product.catalogId===signed.productId && product.material===records.purchase.snapshot.material &&
+    text(product.material) && product.basis.kind==='approved' && text(product.basis.reference) &&
+    product.specRevision===signed.tier.specRevision && product.unit===signed.tier.unit &&
+    same(product.specification,spec) && !specIssues(spec).length && same(cleanSpec(spec),spec) &&
+    factoryId===signed.factoryId && packing.basis.kind==='approved' && text(packing.basis.reference) &&
+    text(packing.packingRevision) && price.packingRevision===packing.packingRevision &&
+    packing.sku===product.sku && packing.unit===product.unit && packing.specRevision===product.specRevision &&
+    packing.unitsPerCarton===units && packing.outerMm.width/10===width && packing.outerMm.length/10===depth &&
+    packing.outerMm.height/10===height && packing.grossGrams/1000===kg)
+}
+
 async function project(owner:Args[1],key:Args[2],input:PortalPricingRecords,nowMs:number):Promise<Evidence>{
   const {invalidated,recheck,...data}=input
   const {assignment,destination,records,stamp,inspectionEdition,proof,adoption,pricing,reuse}=structuredClone(data)
@@ -86,7 +105,7 @@ async function project(owner:Args[1],key:Args[2],input:PortalPricingRecords,nowM
     inspectionEdition===key.edition && text(stamp) && adoption && pricing && reuse)
   const {ref,product,diagram}=adoption
   const original=confirmedReorderLine(owner,ref,'record',records)
-  const {order,tier,revision,variantId,productId,factoryId,offeredUntil,agreementUntil}=original
+  const {order,tier,revision,variantId,factoryId,offeredUntil,agreementUntil}=original
   const spec=records.variant.specification,po=records.purchase.snapshot
   const subject={assignment,orderId,agreementId,agreementRevision:revision,variantId,
     specRevision:records.variant.spec_revision,quoteId:tier.quoteId}
@@ -114,17 +133,10 @@ async function project(owner:Args[1],key:Args[2],input:PortalPricingRecords,nowM
     reuse.purpose==='reorder' && design.id===latest.id && design.revision===diagram.version &&
     design.clientId===owner.clientId && design.rights==='cleared')
 
-  const {units,width,depth,height,kg}=checkedCarton(records)
+  checkAdoptedCarton(records,adoption,original)
   const {sku,specRevision,unit}=product
   const packing=adoption.factory.packing
-  check(product.catalogId===productId && product.standard===true && product.material===po.material &&
-    product.basis.kind==='approved' && text(product.basis.reference) && text(product.name) && text(product.material) &&
-    specRevision===subject.specRevision && unit===tier.unit && same(product.specification,spec) &&
-    !specIssues(spec).length && same(cleanSpec(spec),spec) && adoption.factory.factoryId===factoryId &&
-    packing.basis.kind==='approved' && text(packing.basis.reference) && packing.sku===sku &&
-    packing.unit===unit && packing.specRevision===specRevision && packing.unitsPerCarton===units &&
-    packing.outerMm.width/10===width && packing.outerMm.length/10===depth &&
-    packing.outerMm.height/10===height && packing.grossGrams/1000===kg)
+  check(product.standard===true && text(product.name) && specRevision===subject.specRevision)
   const {price,addressId,deliveryPriceRevision,direct,deliveryTaxPercent}=pricing
   check(price.sku===sku && price.packingRevision===packing.packingRevision &&
     validDeadline(price.expiresAt) && adoption.price.expiresAt===offeredUntil &&

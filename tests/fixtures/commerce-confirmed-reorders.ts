@@ -3,7 +3,7 @@ import type {ReorderRecords} from '../../src/lib/commerce/confirmed-line'
 import {readConfirmedReorderPair,type ConfirmedReorderSources} from '../../src/lib/commerce/confirmed-reorders'
 import type {IssuedReceipt} from '../../src/lib/commerce/history'
 import {portalBuyerSql,portalOrderSql} from '../../src/lib/commerce/portal-originals'
-import {buyer,order100,paperCup,priceBook} from './standard-cup'
+import {buyer,carton,order100,paperCup,priceBook} from './standard-cup'
 
 const {clientId,dealId,offerId,agreementId,seq,round,invoice}=order100
 const expected={clientId,dealId,offerId,agreementId,seq,round}
@@ -34,9 +34,20 @@ export function saved(){
 
 export const originalLine={expected,id,revision,purchaseId,factoryId,variantId,tier,option}
 
+const specification={...paperCup.specification,fields:{...paperCup.specification.fields,packing:'20個箱入り'}}
+function packed(rows:ReturnType<typeof saved>){
+  const {variant,quote,purchase}=rows
+  return structuredClone({...rows,variant:{...variant,specification},
+    quote:{...quote,factory_response:{line:{product_id:variant.product_id,variant_id:variant.id,
+      spec_revision:paperCup.specRevision,quantity:100,quantity_unit:'個',pcs_per_carton:20,
+      carton_w_cm:23,carton_d_cm:27.5,carton_h_cm:33,gross_weight_kg:1.38}}},
+    purchase:{...purchase,snapshot:{...purchase.snapshot,material:'紙',specification:structuredClone(specification),
+      pcs_per_carton:20,carton_width_cm:23,carton_depth_cm:27.5,carton_height_cm:33,gross_weight_kg:1.38}}})
+}
+
 // Synthetic orders only. No login, traffic, database or real sales attribution.
 export function confirmedReorderExample(projects?:Readonly<{first:string;repeat:string}>){
-  const origin=saved(),next=saved()
+  const origin=packed(saved()),next=packed(saved())
   const first={clientId,dealId:projects===undefined?dealId:projects.first,agreementId,seq}
   const second={clientId,dealId:projects===undefined?id(231):projects.repeat,agreementId:id(232),seq:1}
   for(const [rows,ref] of [[origin,first],[next,second]] as const){
@@ -49,18 +60,21 @@ export function confirmedReorderExample(projects?:Readonly<{first:string;repeat:
   next.offer.snapshot.revision=next.agreement.snapshot.revision=next.purchase.snapshot.agreement_revision=id(235)
   next.offer.choices[0]=next.offer.snapshot.items[0].options[1].quote_id=next.agreement.snapshot.lines[0].quote_id=
     next.purchase.source_quote_id=next.quote.id=id(236)
-  next.offer.snapshot.items[0].product_id=next.variant.product_id=id(237)
+  next.offer.snapshot.items[0].product_id=next.variant.product_id=next.quote.factory_response.line.product_id=id(237)
   next.offer.snapshot.items[0].options[0].quote_id=id(241)
-  next.variant.id=next.quote.variant_id=next.purchase.snapshot.variant_id=id(242)
+  next.variant.id=next.quote.variant_id=next.purchase.snapshot.variant_id=next.quote.factory_response.line.variant_id=id(242)
   next.agreement.snapshot.lines[0].price_revision=next.offer.snapshot.items[0].options[1].price_revision=
     next.quote.price_revision=id(243)
-  const product={...paperCup,basis:{kind:'approved' as const,reference:'in-memory historical product'}}
+  const product={...paperCup,specification:structuredClone(specification),basis:{kind:'approved' as const,reference:'in-memory historical product'}}
+  const packingRevision=id(264)
+  const factory={factoryId,packing:{...carton,packingRevision,unitsPerCarton:20,
+    outerMm:{length:275,width:230,height:330},basis:{kind:'approved' as const,reference:'in-memory historical carton'}}}
   // These synthetic archived approvals stay fixed even when the buyer-side
   // packet, agreement, offer and purchase are replaced together.
-  const price={...priceBook,basis:{kind:'approved' as const,reference:'in-memory historical price'}}
-  const initial={ref:{...first,offerId,round},product,price:structuredClone(price),status:'approved' as const,revision:id(261),
+  const price={...priceBook,packingRevision,basis:{kind:'approved' as const,reference:'in-memory historical price'}}
+  const initial={ref:{...first,offerId,round},product,factory,price:structuredClone(price),status:'approved' as const,revision:id(261),
     subject:{orderId:purchaseId,agreementId,agreementRevision:revision,variantId,specRevision:paperCup.specRevision,quoteId:tier.quoteId}}
-  const repeat={ref:{...second,offerId:id(233),round:1},product:{...product,catalogId:id(237)},
+  const repeat={ref:{...second,offerId:id(233),round:1},product:{...structuredClone(product),catalogId:id(237)},factory:structuredClone(factory),
     price:{...price,priceRevision:id(243),tiers:[{...tier,quoteId:id(236),priceRevision:id(243)}]},
     status:'approved' as const,revision:id(262),subject:{orderId:id(234),agreementId:id(232),agreementRevision:id(235),
       variantId:id(242),specRevision:paperCup.specRevision,quoteId:id(236)}}
