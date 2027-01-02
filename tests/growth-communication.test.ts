@@ -724,6 +724,57 @@ test('営業受付 | 予定保存後も元の引取と発注だけで受付・�
   assert.ok(s.sql.every(sql=>!/(?:for update|insert into|update bao|save_sales_lead|->'draft')/i.test(sql)))
 })
 
+test('営業予定 | 工場が同じリンクで返信しても、発注・投稿と対応版を照合できた本人だけに返す',async()=>{
+  const {s,ownerDb,identify}=exercise(true)
+  const linkId=id(907),assigned=new AbortController(),posted=new AbortController()
+  const message={id:reply.id,updatedAt:reply.updatedAt,matchedBy:actorId,channel:'link',linkId} as const
+  s.evidence={...s.evidence,approved:factory,recorded:factory,linkId,reply:message}
+  const order={orderId:factory.orderId,factoryId:factory.recipientId,agreementRevision:id(978),
+    specRevision:id(979),attributionVersion:1,handoffSource:null,attempt:null,linkId}
+  const issued={key,attributionVersion:1,revision:2,invalidated:assigned.signal,matchedBy:actorId,
+    orderId:factory.orderId,factoryId:factory.recipientId,linkId,communication_id:message.id,updatedAt:message.updatedAt}
+  const attribution=async()=>({...s.evidence,reply:null})
+  const closed=async():Promise<never>=>assert.fail('照会のみ')
+  const source:AssignedSales={ownerId:actorId,dealId,db:{...ownerDb,transaction:run=>run(ownerDb)},
+    policy:pilot,planner:mockPlanner,current:()=>assigned.signal,evidence:closed,budget:closed,expense:closed,delivery:null,
+    scheduledContact:async()=>({key,revision:1,scheduleId,rightsUntil:date(3600000),invalidated:assigned.signal,order}),
+    communication:{attribution,linkMatch:async()=>issued}}
+  const resolve=async()=>bindIssuedSales(assignment,()=>source)
+  const record=()=>readCaseSalesRecord(dealId,()=>resolve,identify)
+  const read=createAssignedSalesCase(resolve,identify)
+  const saved=await record()
+  assert.ok(saved.state==='recorded'&&saved.schedule.requestId===scheduleId)
+  assert.equal(saved.history,null) // public message and order without the private post
+  source.communication=async()=>({...s.evidence,reply:{...message,postId:id(975)}})
+  assert.deepEqual(await record(),saved) // no independently issued match edition
+  let orderId=factory.orderId,revision=issued.revision,replace=false
+  source.communication={attribution,linkMatch:bindFactoryLinkMatch({
+    async order(scope){
+      assert.deepEqual(scope,key)
+      return {...issued,orderId,revision}
+    },
+    async post(scope,communicationId){
+      assert.deepEqual([scope,communicationId],[key,message.id])
+      if(replace)revision++
+      return {id:id(975),link_id:linkId,deal_id:dealId,message:message.id,invalidated:posted.signal}
+    },
+  })}
+  const history={...empty,link:'created',reply:'matched'}
+  assert.deepEqual(await record(),{...saved,history})
+  assert.deepEqual(await read({dealId,action:'communication'}),{...restrictions,state:'review',
+    next:'案件の連絡履歴を確認',history})
+  orderId=id(976)
+  assert.deepEqual(await record(),saved)
+  orderId=factory.orderId
+  replace=true
+  assert.deepEqual(await record(),saved)
+  replace=false
+  posted.abort()
+  assert.deepEqual(await record(),saved)
+  assigned.abort()
+  assert.deepEqual(await record(),{state:'hold',action:null})
+})
+
 test('営業受付 | 同一案件・同じ宛先への別メールがあっても、原稿に帰属した受付だけで到達・返信を照合',async()=>{
   for(const audience of [client,factory]){
     const session=exercise(),{s,reader}=session

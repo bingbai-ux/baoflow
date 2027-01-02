@@ -363,6 +363,12 @@ async function history(db:Session['db'],file:Evidence,saved?:Pick<ScheduledConta
         pin.factoryId===a.recipientId&&pin.orderId===a.orderId&&pin.attributionVersion===file.version&&
         same(pin.attempt,attempt)&&pin.linkId===linkId&&
         (attempt?canonicalId(pin.handoffSource??''):pin.handoffSource===null&&linkId!==null))
+      // A factory link can be reused for another order. After scheduling,
+      // a public message alone must not count as this order's reply. Keep
+      // the match edition and the private post ID from bindFactoryLinkMatch
+      // inside both reads, never in the case projection.
+      if(reply)check(Number.isSafeInteger(file.replyRevision)&&(file.replyRevision??0)>0&&
+        (reply.channel!=='link'||canonicalId(reply.postId??'')))
     }
   }else check(!saved?.order&&a.party==='client'&&a.purpose==='growth'&&a.language==='ja'&&a.recipientId===lead.contactId)
   const receipts=await talkStatus(db,dealId)
