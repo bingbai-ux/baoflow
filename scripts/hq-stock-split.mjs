@@ -357,6 +357,8 @@ ${enter}`)
   answer=change(answer,'paymentFlow(page,role,dealId,invoice.id,','paymentFlow(buyerPage,role,dealId,invoice.id,')
   example=prefix+`  const {prepareOtherQuote}=await import('../hq-pair-agreement.mjs')
   const {watchOtherQuote}=await import('../hq-five-resume')
+  await expect(buyerPage).toHaveURL('http://127.0.0.1:3200/portal/login')
+  await expect(buyerPage.getByRole('heading',{name:'クライアント様ログイン'})).toBeVisible()
   const otherQuote=await prepareOtherQuote({staff,client,external,supplier,company,dealId,cup,issuer,sellerId:issued.id,date,uuid})
   const actorId=sessions.get('client')?.user.id
   const check=await watchOtherQuote(buyerPage,staff,client,{company,actorId,dealId,signed,invoiceNumber:contract.snapshot.invoice_number,other:otherQuote})

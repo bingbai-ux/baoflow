@@ -15,9 +15,12 @@ type Scope={
 export async function watchOtherQuote(page:Page,staff:SupabaseClient,client:SupabaseClient,scope:Scope){
   const {company,actorId,dealId,signed,invoiceNumber,other}=scope
   const path=list+'/'+signed.id
-  if(page.url()!==origin+'/portal/login'||!actorId||!invoiceNumber||signed.snapshot.number!==invoiceNumber+'-Q'||
-    signed.snapshot.deal_name!=='コーヒースタンド 紙カップ'||!other.number||other.number===signed.snapshot.number||
-    other.dealId===dealId||other.packetId===signed.id)throw Error('HQ original contract number or case mismatch')
+  if(page.isClosed()||page.url()!==origin+'/portal/login')throw Error('HQ contract login page not retained')
+  if(!actorId)throw Error('HQ contract recipient not recorded')
+  if(!invoiceNumber||signed.snapshot.number!==invoiceNumber+'-Q')throw Error('HQ contract quotation number mismatch')
+  if(signed.snapshot.deal_name!=='コーヒースタンド 紙カップ')throw Error('HQ contract case name mismatch')
+  if(!other.number||other.number===signed.snapshot.number)throw Error('HQ contract quote numbers not distinct')
+  if(other.dealId===dealId||other.packetId===signed.id)throw Error('HQ contract cases not distinct')
   async function readOther(){
     const {data,error}=await client.from('client_document_packets')
       .select('id,status,document_type,approval_packet_id,snapshot')
