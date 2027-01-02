@@ -84,7 +84,7 @@ function publish(page,scope,trial,until=null,anotherSale=false){
   return {page,index,latest:{head,indexDigest},originals,close}
 }
 
-export async function verifyCashClose({staff,client,scope,offer,start,syntheticRecords,withInvoiceClock}){
+export async function verifyCashClose({staff,client,scope,offer,start,syntheticRecords,withInvoiceClock,costs}){
   const {ref,actorId,companyId,asOf,invoiceKey,orders}=scope
   const {order,data,key}=await collectionInvoice(staff,ref.dealId,asOf)
   const [report]=data.reports
@@ -269,13 +269,24 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     const dayInJapan=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo'}).format(Date.parse(row.observedAt))
     check(dayInJapan===asOf,'current Japan date')
     const before=[paymentReads,bankReads,journalReads,selectedBooks,lookups,dayReads]
-    const finance=bindAssignedInvoiceReview(staff,ref.dealId,session,ledgers(deposit))
+    const finance=bindAssignedInvoiceReview(staff,ref.dealId,session,{...ledgers(deposit),costs})
     const payment=await finance.collections(),position=await finance.cash()
     if(row.databaseDay===asOf){
       check(payment.state==='read'&&payment.invoice?.netJpy===5573&&same(payment.finance,settled.finance)&&
         same(position,closed)&&dayReads===before[5],'one clock for collections and case cash')
+      const lines=payment.orderCosts?.lines,storage=payment.finance?.statement?.storage
+      check(lines?.length===2&&orders.every(p=>lines.filter(l=>l.orderId===p.orderId&&l.state==='confirmed').length===1)&&
+        payment.orderCosts.tax==='excluded'&&payment.orderCosts.currency==='JPY'&&
+        same(lines.map(l=>l.costJpy).sort(),[1620,1680])&&storage?.scope==='company'&&
+        storage.matchedInvoiceJpy===407&&storage.orderShareJpy===null&&payment.finance.statement.profitJpy===null,
+        'same administrator and invoice for both posted costs, one company bill and no inferred shares')
+      const missing=bindCurrentCaseCollections(staff,{calendar:clock,...ledgers(deposit),costs:null})
+      const reread=await missing(ref.dealId)
+      check(!reread.orderCosts&&same(reread.invoice,payment.invoice)&&same(reread.payment?.bank,payment.payment?.bank)&&
+        reread.next==='発注ごとの原価と訂正履歴を確認してください','missing cost issuer keeps the independently reconciled invoice')
+      console.log('PASS HQ invoice costs / one invoice 5573, separate assigned costs 1620 and 1680, one corrected company record 407, no allocation or inferred profit.')
     }else{
-      check(payment.state==='held'&&!payment.payment&&!('finance' in payment)&&same(position,excluded)&&
+      check(payment.state==='held'&&!payment.payment&&!('finance' in payment)&&!payment.orderCosts&&same(position,excluded)&&
         same(before,[paymentReads,bankReads,journalReads,selectedBooks,lookups,dayReads]),
         'different DB date stops before contacting account and cash owners')
     }

@@ -383,6 +383,7 @@ async function verifyAssignedCosts(staff,client,scope,owners,supplier,purchases)
   const denied=createCostCheckedAccounting(client,{...records,sales:{...records.sales,
     revision:async()=>{consulted=true;return 8}}})
   check((await denied.inspect(...args)).need==='assignment'&&!consulted,'buyer cannot load the cost records')
+  return {period,records}
 }
 
 async function exercise({staff,client,supplier,company,dealId,agreementId,journalIds,asOf,withInvoiceClock},actorId){
@@ -490,7 +491,7 @@ async function exercise({staff,client,supplier,company,dealId,agreementId,journa
   authorityOnly(withdrawn,{atDecision:'matched',asOf:'withdrawn'})
   check(!/appointment-|synthetic-decision-|synthetic-first|synthetic-second/.test(JSON.stringify(withdrawn)),
     'no signer or appointment identifiers in the returned accounting view')
-  await verifyAssignedCosts(staff,client,scope,owners,owner,start.purchaseLines())
+  const costs=await verifyAssignedCosts(staff,client,scope,owners,owner,start.purchaseLines())
 
   // These are the same signed order lines before shipment. A supplier
   // acknowledgment is not a customer inspection, a stock count or POS usage.
@@ -509,7 +510,7 @@ async function exercise({staff,client,supplier,company,dealId,agreementId,journa
   await verifyCatalog({staff,client,actorId})
   console.log('PASS HQ catalog / pending sample retained. Later synthetic drawing and rights on a separate version. Admin adopted, buyer read only, revoked source held.')
   const {verifyCashClose}=await import('./hq-cash-close.mjs')
-  await verifyCashClose({staff,client,scope,offer,start,syntheticRecords,withInvoiceClock})
+  await verifyCashClose({staff,client,scope,offer,start,syntheticRecords,withInvoiceClock,costs})
 
   // Keep the two retained owners, including each independent correction.
   // The isolated browser exercise opts in only after the ordinary page read.
