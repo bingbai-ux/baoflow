@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { PurchaseStock } from '../src/lib/finance/purchase-stock'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase,
-  readPurchaseDeliveryReview, readPurchaseInboundAllocation, preparePurchaseInboundInput,
+  readPurchaseDeliveryReview, readPurchaseInboundAllocation, preparePurchaseInboundInput, readPurchaseInboundReceipt,
   readReplenishmentByPurchase } from '../src/lib/finance/delivery-balance'
 import { bindAssignedUsageCatalog, bindOrderedStockCatalog, bindStockUsageCatalog, createSupplyReader, issuedCaseSupply, issuedPurchaseSupply, readCaseSupply, readCaseUsageCatalog, readPurchaseSupply,
   type PurchaseSupplyRecords, type SupplyIssuer, type SupplyRecords } from '../src/lib/finance/supply-records'
@@ -337,6 +337,75 @@ test('入庫予定の原本 | 営業の移管・契約版違い・別会社・�
   }),held)
   source.inbound_shipments.push(structuredClone(current))
   assert.deepEqual(await run(),held)
+})
+
+test('入庫受付の再照会 | 同一発注の20個ずつを本人の受付だけで区別し、予定と倉庫の受領記録を分ける',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T10:00:00+09:00')})
+  const {actor,data,cancelled}=splitOrder()
+  const orderId=uuid(4),held={state:'held',canResend:false}
+  const make=(n:number)=>({
+    ...cancelled,id:uuid(n),created_by:actor,source_request_key:uuid(n+10),status:'in_transit',
+    updated_at:received+'T12:00:00Z',
+    inbound_shipment_items:[{...cancelled.inbound_shipment_items[0],shipment_id:uuid(n),id:uuid(n+20),expected_quantity:20}],
+  })
+  const a=make(50),b=make(51),key=a.source_request_key
+  const source={...data,inbound_shipments:[b,a]}
+  const run=async(request=key,hook?:Hook,order=orderId)=>{
+    const {db,requests}=local(structuredClone(source),hook,actor)
+    const result=await readPurchaseInboundReceipt(db,ref.dealId,order,request)
+    assert.ok(requests.every(r=>r.method==='GET' &&
+      !/source_input_digest|note|eta_date|shipped_on|tracking_number/.test(r.fields)))
+    if(result.state==='read'){
+      const plans=requests.filter(r=>r.table==='inbound_shipments')
+      assert.equal(plans.length,2)
+      assert.ok(plans.every(p=>p.fields.includes('source_request_key') && p.fields.includes('created_by')))
+      assert.equal(requests.filter(r=>r.table==='factory_purchase_orders').length,2)
+    }
+    return result
+  }
+  const expected=(p:typeof a)=>({state:'read',orderId,canResend:false,shipmentId:p.id,
+    lineId:p.inbound_shipment_items[0].id,status:'in_transit',unit:'個',expectedQuantity:20,receivedQuantity:null})
+  assert.deepEqual(await run(),expected(a))
+  assert.deepEqual(await run(b.source_request_key),expected(b))
+  assert.deepEqual(await run(uuid(90)),held)
+  assert.deepEqual(await run(key,undefined,uuid(40)),held)
+  const invalid=local(source,undefined,actor)
+  assert.deepEqual(await readPurchaseInboundReceipt(invalid.db,ref.dealId,orderId,'legacy-20'),held)
+  assert.equal(invalid.requests.length,0)
+  const other=local({...source,profiles:[{id:actor,role:'client'}]},undefined,actor)
+  assert.deepEqual(await readPurchaseInboundReceipt(other.db,ref.dealId,orderId,key),held)
+  assert.ok(!other.requests.some(r=>r.table==='inbound_shipments'))
+  const [line]=a.inbound_shipment_items
+  for(const change of [
+    {source_request_key:null},{created_by:null},{created_by:uuid(33)},{client_id:uuid(94)},{deal_id:uuid(93)},
+    {status:'cancelled'},{inbound_shipment_items:[]},{inbound_shipment_items:[line,{...line,id:uuid(99)}]},
+    {inbound_shipment_items:[{...line,quantity_unit:'巻'}]},{inbound_shipment_items:[{...line,expected_quantity:21}]},
+  ])assert.deepEqual(await run(key,(table,_n,rows)=>{
+    if(table==='inbound_shipments')rows[1]={...a,...change}
+  }),held)
+  assert.deepEqual(await run(key,(table,_n,rows)=>{
+    if(table==='inbound_shipments')rows[0]={...b,source_request_key:key}
+  }),held)
+  assert.deepEqual(await run(key,(table,n,rows)=>{
+    if(table==='inbound_shipments'&&n===2){
+      rows[0]={...b,source_request_key:key}
+      rows[1]={...a,source_request_key:b.source_request_key}
+    }
+  }),held)
+  for(const [name,change] of [
+    ['deals',{...data.deals[0],sales_user_id:uuid(94)}],
+    ['factory_purchase_orders',{...data.factory_purchase_orders[0],source_quote_id:'changed'}],
+    ['inbound_shipments',{...b,inbound_shipment_items:[{...b.inbound_shipment_items[0],id:uuid(92)}]}],
+  ] as const)assert.deepEqual(await run(key,(table,n,rows)=>{
+    if(table===name&&n===2)rows[0]=change
+  }),held)
+  Object.assign(a,{status:'received',received_by:uuid(23),received_at:a.updated_at})
+  Object.assign(line,{item_id:uuid(5),received_quantity:18})
+  assert.deepEqual(await run(),{...expected(a),status:'received',receivedQuantity:18})
+  assert.deepEqual(await run(b.source_request_key),expected(b))
+  const allocation=local(source,undefined,actor)
+  await readPurchaseInboundAllocation(allocation.db,ref.dealId,orderId)
+  assert.ok(!allocation.requests.some(r=>r.fields.includes('source_request_key')))
 })
 
 test('発注ごとの納品照合 | 直送検収60、倉庫40の確保・出庫・配達10。検収と納品書の不足を分ける',async t=>{

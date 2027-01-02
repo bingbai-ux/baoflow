@@ -154,15 +154,17 @@ function reconcile(item:Version,verified:boolean|null,{movements,lines}:Awaited<
 type Allocation=Readonly<{actor:string;orderId:string;due:number;unit:string}>
 type Link=Allocation & {reviewOn?:string;observedAt?:string;trackRemainder?:boolean;requestNumbers?:boolean}
 type Inbound={id:string;client_id:string;deal_id:string;purchase_order_id:string;status:string;
+  source_request_key?:string|null;created_by?:string|null;
   received_by:string|null;received_at:string|null;updated_at?:string;eta_date?:string|null;shipped_on?:string|null;
   inbound_shipment_items:Array<{id:string;shipment_id:string;item_id:string|null;quantity_unit:string;
     expected_quantity:number;received_quantity:number|null;received_cartons:number|null}>}
 
 // #9 reserves the expected units once per non-cancelled line, even after a
 // short receipt. The first booking can precede creation of an inventory item.
-async function bookings(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,link:Link,cutoff:bigint|null){
+async function bookings(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,link:Link,cutoff:bigint|null,receipt=false){
   const rows=await readPages<Inbound>((from,to)=>db.from('inbound_shipments').select(
     'id,client_id,deal_id,purchase_order_id,status,received_by,received_at,'+
+    (receipt?'source_request_key,created_by,':'')+
     (cutoff===null?'':link.reviewOn?'eta_date,shipped_on,updated_at,':'updated_at,')+
     'inbound_shipment_items(id,shipment_id,item_id,quantity_unit,expected_quantity,received_quantity,received_cartons)',
     {count:'exact'}).eq('purchase_order_id',link.orderId).order('id').range(from,to).returns<Inbound[]>())
@@ -204,17 +206,19 @@ async function bookings(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,lin
   return {plans:rows.rows,scheduled,cancelledCount}
 }
 
+type BookingPreparation={asOf:string;observe:NonNullable<Initial['observe']>}
+
 // Keep the two booking reads on either side of the signed PO recheck.
-export async function readBookedUnits(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,
+async function verifiedBookings(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,
   link:Allocation,observedAt:string,recheck:(scheduled:number)=>Promise<void>,
-  prepare?:{asOf:string;observe:NonNullable<Initial['observe']>}){
+  prepare?:BookingPreparation,lookup=false){
   check(typeof window==='undefined' && uuid(item.deal) && uuid(item.client) &&
     uuid(link.orderId) && isInventoryInteger(link.due,1),mismatch)
   const cutoff=instantNs(observedAt)
   const owner=await readStockDeal(db,item.deal,item.client)
   check(owner.actor===link.actor,mismatch)
   const target=prepare?{...link,observedAt,reviewOn:prepare.asOf,trackRemainder:true}:link
-  const first=await bookings(db,item,target,cutoff)
+  const first=await bookings(db,item,target,cutoff,lookup)
   // Only a posted receipt can establish the destination for the next load.
   // Reuse this same first read, then verify its item, postings and reverse links.
   if(prepare && first.scheduled>0 && first.scheduled<link.due){
@@ -222,12 +226,32 @@ export async function readBookedUnits(db:SupabaseClient,item:Pick<Version,'deal'
     const finish=await linkedStock(db,{deal:item.deal,client:item.client},target,receipt,prepare.observe)
     await recheck(first.scheduled)
     await finish()
-    return first.scheduled
+    return first
   }
   await recheck(first.scheduled)
-  check(stableSnapshot(first)===stableSnapshot(await bookings(db,item,target,cutoff)) &&
+  check(stableSnapshot(first)===stableSnapshot(await bookings(db,item,target,cutoff,lookup)) &&
     stableSnapshot(owner)===stableSnapshot(await readStockDeal(db,item.deal,item.client)),mismatch)
-  return first.scheduled
+  return first
+}
+
+export async function readBookedUnits(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,
+  link:Allocation,observedAt:string,recheck:(scheduled:number)=>Promise<void>,prepare?:BookingPreparation){
+  return (await verifiedBookings(db,item,link,observedAt,recheck,prepare)).scheduled
+}
+
+// Look up an existing receipt only. Keep all reservations in both reads to
+// check the PO limit, but never return another key, a creator or a digest.
+export async function readBookedReceipt(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,
+  link:Allocation,observedAt:string,recheck:()=>Promise<void>,requestKey:string){
+  check(uuid(requestKey),mismatch)
+  const {plans}=await verifiedBookings(db,item,link,observedAt,recheck,undefined,true)
+  const selected=plans.filter(p=>p.source_request_key===requestKey)
+  const [plan]=selected
+  check(selected.length===1 && plan.created_by===link.actor &&
+    (plan.status==='in_transit'||plan.status==='received'),mismatch)
+  const [line]=plan.inbound_shipment_items
+  return {shipmentId:plan.id,lineId:line.id,status:plan.status,
+    expectedQuantity:line.expected_quantity,receivedQuantity:line.received_quantity} as const
 }
 
 // A stock projection additionally requires a real item and matched postings.

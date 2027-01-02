@@ -8,7 +8,7 @@ import { completedNotes } from '../shipping/completed-notes'
 import { readPages } from '../supabase/read-pages'
 import { isInventoryInteger } from '../utils/inventory-validation'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
-import { closedReceiptPlans, readAllocatedStock, preparePurchaseStock, readBookedUnits, readStockDeal, type PurchaseRegister } from './stock-source'
+import { closedReceiptPlans, readAllocatedStock, preparePurchaseStock, readBookedReceipt, readBookedUnits, readStockDeal, type PurchaseRegister } from './stock-source'
 import { prepareReplenishment, type InboundItem, type PurchaseReplenishmentReader, type SupplyReader } from './replenishment'
 import { stockId } from '../warehouse/stock-ledger'
 import { readInvoicePackets, readReceiptScope } from './factory-receipts'
@@ -587,6 +587,26 @@ async function assignedCase<T>(db:SupabaseClient,dealId:string,
 // limit belong to #9. Do not derive arrival dates or cartons from this PO.
 export function readPurchaseInboundAllocation(db:SupabaseClient,dealId:string,orderId:string,mode?:'prepare'){
   return inboundAllocation(db,dealId,orderId,mode)
+}
+
+// After an interrupted response, show only the current booking on this PO.
+// Neither a match nor an absent row establishes the original write payload
+// or permits a retry. A warehouse receipt is not a customer inspection.
+export async function readPurchaseInboundReceipt(db:SupabaseClient,dealId:string,orderId:string,requestKey:string){
+  const held={state:'held',canResend:false} as const
+  if(!id(requestKey) || !stockId.test(requestKey) || !id(orderId) || !stockId.test(orderId))return held
+  const result=await assignedCase(db,dealId,async(ref,rows,periodFor,recheck)=>{
+    const matches=rows.filter(row=>row.order.id===orderId)
+    check(matches.length===1,reason)
+    const {line,link}=matches[0]
+    const period=periodFor(previousDay(todayInJapan()))
+    check(period.observedAt,reason)
+    const receipt=await readBookedReceipt(db,{deal:ref.dealId,client:ref.clientId},
+      link,period.observedAt,recheck,requestKey)
+    check(todayInJapan()===period.asOf,reason)
+    return {state:'read',canResend:false,orderId,unit:line.unit,...receipt} as const
+  },'inbound')
+  return result.state==='read'?result:held
 }
 
 // #17 owns the comparison. The composition root supplies readPackingCheck,
