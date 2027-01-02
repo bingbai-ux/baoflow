@@ -84,7 +84,7 @@ async function screenCase(config,dealId,reviewer,manager,sales,desk,campaign){
     !git('diff','--name-only','HEAD')&&git('hash-object','src/app/(main)/deals/[id]/page.tsx')==='85bc887a2bca8be7e3fa64f0fade72e81d65bb48'&&
     git('hash-object','src/lib/growth/case-publication-panels.tsx')==='7258b42511b941b2b113a4f910322093e49565b9'&&
     git('hash-object','src/lib/growth/case-publications.ts')==='fd32558e224088e2ad4133a81ccbdbb72c63ed2f'&&
-    git('hash-object','tests/growth-postgres.integration.mjs')==='a7f38a7f69301356351fb1c2460fd72c51a947cf')
+    git('hash-object','tests/growth-postgres.integration.mjs')==='c24a978516237b3f4781c30d0314b23ef3d75502')
   const runtime={
     BAO_TEST_PROJECT:project,BAO_TEST_REVIEW:'fixture',BAO_TEST_BUILT:'1',LOCAL_SUPABASE_URL:gate,
     NEXT_PUBLIC_APP_URL:base,NEXT_PUBLIC_SUPABASE_URL:gate,RESEND_API_KEY:'local-capture-only-no-provider-key',
