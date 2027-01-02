@@ -3,6 +3,7 @@
 // The separate --supply pair sends both approved orders to the warehouse.
 import {randomUUID} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
+import {readPartialDelivery,readDeliveredSource} from '../src/lib/commerce/delivered-source.ts'
 import {assignedAgreement} from '../src/lib/finance/factory-receipts.ts'
 import {accountingReview,mockAccounting} from '../src/lib/finance/accounting.ts'
 import {storageInvoiceAmounts} from '../src/lib/utils/storage-invoice.ts'
@@ -111,7 +112,16 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
       review.next.role==='sales' && review.next.record===(inTransit.length?'入庫予定':'顧客の利用同意'),
       'an inbound plan is not confirmed stock, consumption or a reorder')
   }
+  async function partial(){
+    const actual=await readPartialDelivery(client,dealId,orderId)
+    check(same(actual,{state:'read',scope:'partial',quantity:100,unit:'個',directAccepted:60,canReorder:false}),
+      'only the signed-in customer can inspect the three direct cartons')
+    held(await readDeliveredSource(client,dealId))
+  }
   if(warehouse){
+    await partial()
+    for(const db of [staff,foreign])held(await readPartialDelivery(db,dealId,orderId))
+    held(await readPartialDelivery(client,dealId,uuid()))
     await assignment(0)
     for(const db of [client,colleague,foreign])held(await readPurchaseInboundAllocation(db,dealId,orderId))
     held(await readPurchaseInboundAllocation(staff,dealId,uuid()))
@@ -122,7 +132,16 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
     // No quantity or existing item selector on #9's versioned shipping desk.
     // This setup remains a synthetic booking, never a staff UI confirmation.
     const {shipmentId}=await read(inbound(20,itemId),'book consignment')
-    if(warehouse)await assignment(itemId?40:20)
+    if(warehouse){
+      const booking=await read(staff.from('inbound_shipments').select('updated_at,received_at,status')
+        .eq('id',shipmentId).eq('purchase_order_id',orderId).eq('deal_id',dealId).eq('client_id',company)
+        .single(),'booked at source')
+      check(booking.status==='in_transit'&&booking.received_at===null,'before warehouse receipt')
+      const ahead=Date.parse(booking.updated_at)-Date.now()
+      await afterRecord(booking.updated_at)
+      await assignment(itemId?40:20)
+      console.log('PASS HQ booking / prior to receipt, observed clock offset ms',ahead)
+    }
     const receipt=()=>read(staff.from('inbound_shipment_items')
       .select('id,item_id,expected_quantity,quantity_unit,received_quantity,received_cartons').eq('shipment_id',shipmentId).single(),'receive line')
     const line=await receipt()
@@ -284,6 +303,8 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
   const posted=await snapshot()
   if(warehouse){
     await handoff(0,10,header.request_no)
+    await partial()
+    console.log('PASS HQ signed-in buyer / direct 60 of 100 before and after warehouse dispatch, no reorder')
     const ordinary=await readCurrentOrderSupply(staff,dealId,orderId)
     check(ordinary.state==='read'&&ordinary.stock.onHand===30&&!('outboundRequests' in ordinary)&&
       !JSON.stringify(ordinary).includes(header.request_no),'no request numbers on ordinary supply')
