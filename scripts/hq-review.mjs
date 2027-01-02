@@ -14,15 +14,18 @@ const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 // New, explicitly assigned slices of #9 and #11. Keep the inherited base
 // and performance snapshots intact. Pin both sides of every replacement.
 const owners=[
-  [phase1,'98ff33877fd37a1b2c6b20c8f7062a6e80456eca',{
+  [phase1,'57beed3c7e88ba61e9d6033d731600b48ec37441',{
+    'scripts/phase1/partial-inbound.sql':'d32c6113ffc53647e73162f6b405e1b522d2982a',
     'scripts/phase1/purchase-confirmation.sql':'0ecf3aa18fd7bb02964a2a1d1bb0e6c273259dfd',
     'scripts/phase1/sales-scope.sql':'ac7360d5390c036f7fd1fab292faaed56585a69c',
     'src/components/fulfillment/panel.tsx':'01ab7e316706391e696eaf0ee978c5e0dcd5e7e7',
     'src/components/fulfillment/plan.tsx':'2e551eb0a67e5ba19e90759c3309ffc0227d5edd',
     'src/lib/actions/fulfillment.ts':'21b22277d0280e0e9482c530c9fa97b65bc7053d',
+    'src/lib/actions/partial-inbound.ts':'c52314d14b765410b2d5c6e7e8ed2900a2a2df14',
     'src/lib/fulfillment/receipt.ts':'c1bc1c2c1077a92fcfff8e22000c0517c5552e45',
     'src/lib/process/reply-notices.ts':'d4641ef1f0915c8282b384125d488655b88334ed',
     'tests/phase1-fulfillment-receipt.test.ts':'4d5cf3357e803a1a107926f4b121ada955eeb903',
+    'tests/phase1-partial-inbound.test.ts':'f774c9a5669e8841ceb9dd5f73038a95b84b3199',
     'tests/phase1-purchase-confirmation.test.mjs':'02fca130c42c5f246ca9a675a4928a5ad3a81dba',
     'tests/phase1-reply-notices.test.ts':'58a1787d8c9cd73c58365a7c3e6148026ed82ae8',
   },{

@@ -15,7 +15,8 @@ const clock='tests/local/hq-stock-close.mjs'
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
 const resume=process.argv.length===3 && process.argv[2]==='--resume'
 const direct=process.argv.length===3 && process.argv[2]==='--direct'
-const five=direct||resume||process.argv.length===3 && process.argv[2]==='--five'
+const versioned=process.argv.length===3 && process.argv[2]==='--partial'
+const five=direct||resume||versioned||process.argv.length===3 && process.argv[2]==='--five'
 const usage=five||process.argv.length===3 && process.argv[2]==='--usage'
 const trial=process.argv.length===3 && process.argv[2]==='--trial'
 const business=usage||trial||process.argv.length===3 && process.argv[2]==='--business'
@@ -116,7 +117,7 @@ example+=`  await runFulfillmentFlow({orderId,admin,staff,client,factory,page})
       await showUsage({context,page,expect,folder:process.cwd()})
     }:undefined
     await verifyOrderStock({staff,quoteId:quote.id,colleague,client,foreign,orderId,company,dealId,agreementId:contract.id,today:date(),uuid,inspect,inspectUsage,
-      order:orders[0].snapshot,other,readAtClose,inspectTrial})
+      order:orders[0].snapshot,other,readAtClose,inspectTrial,versioned:${versioned}})
   }finally{process.chdir(workdir)}
   verifyRender()
 })

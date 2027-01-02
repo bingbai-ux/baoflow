@@ -98,10 +98,13 @@ const perf='e101c8297b90c0f60157662c3f9fb981ac2296c7'
 assert.equal(git('diff','--name-only',phase1,'HEAD','--','supabase','tests/local','tests/e2e'),'')
 const baseline=git('merge-tree','--write-tree',phase1,perf)
 assert.match(baseline,/^[a-f0-9]{40}$/)
-// Only the exact #9 recovery action has been reviewed. Routes, database
-// clients and job configuration still have no integration changes.
-const action='src/lib/actions/fulfillment.ts'
-assert.equal(git('diff','--name-only',baseline,'HEAD','--','src/app','src/lib/actions','src/lib/supabase','.github'),action)
+// Only the #9 recovery and offline partial adapter are included.
+// Routes, database clients and job configuration remain pinned.
+const action='src/lib/actions/fulfillment.ts',partialAction='src/lib/actions/partial-inbound.ts'
+assert.deepEqual(git('diff','--name-only',baseline,'HEAD','--','src/app','src/lib/actions','src/lib/supabase','.github').split('\n'),
+  [action,partialAction])
+assert.equal(git('ls-tree',baseline,'--',partialAction),'')
+assert.equal(git('rev-parse','HEAD:'+partialAction),'c52314d14b765410b2d5c6e7e8ed2900a2a2df14')
 assert.equal(git('rev-parse',baseline+':'+action),'f44830a6bd0d4ce15eeca8cbafa768501e553e7e')
 assert.equal(git('rev-parse','HEAD:'+action),'21b22277d0280e0e9482c530c9fa97b65bc7053d')
 const area=/^src\/(?:lib|components)\/(contracts|product|commerce|finance|growth)\//

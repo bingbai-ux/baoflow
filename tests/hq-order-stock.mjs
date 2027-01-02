@@ -141,8 +141,10 @@ async function isolatedStock({staff,colleague,client,foreign,company,dealId,agre
 }
 
 export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client,foreign,orderId,company,dealId,agreementId,today,uuid,inspect,
-  order,other,readAtClose,inspectUsage,inspectTrial}){
+  order,other,readAtClose,inspectUsage,inspectTrial,versioned=false}){
   const {ref,actors,plus,through,cutoff}=await isolatedStock({staff,colleague,client,foreign,company,dealId,agreementId,today})
+  check(!versioned || warehouse,'only the isolated five-person fixture may exercise the candidate')
+  const book=versioned?(await import('./hq-partial-inbound.mjs')).partialExercise(staff,colleague,actors.get(staff),afterRecord):null
   const verifySupply=verifyPurchaseSupply({staff,colleague,client,foreign,ref,orderId,order,other,
     salesId:actors.get(staff),buyerId:actors.get(client),from:today,through,cutoff,readAtClose,inspectUsage,inspectTrial})
   check(typeof order.item_name==='string' && order.item_name.trim() &&
@@ -356,13 +358,16 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
     // This setup remains a synthetic booking, never a staff UI confirmation.
     const prepared=warehouse?await prepare(itemId):selection(onFile(itemId),20)
     const requestKey=uuid()
-    const input=bookingInput(prepared,1,requestKey)
-    const {shipmentId,lineId}=warehouse?await recoverBooking(input):await read(inbound(input),'book consignment')
+    const booking=book?await book({dealId,company,orderId,agreementId,quoteId,requestKey,quantity:20,
+      view:previous,first:itemId?requests.values().next().value:null}):null
+    const input=book?booking.input:bookingInput(prepared,1,requestKey)
+    const {shipmentId,lineId}=book?booking:warehouse?await recoverBooking(input):await read(inbound(input),'book consignment')
     if(warehouse){
-      const booking=await read(staff.from('inbound_shipments').select('updated_at,received_at,status')
+      const booking=await read(staff.from('inbound_shipments').select('updated_at,received_at,status,shipped_on,eta_date')
         .eq('id',shipmentId).eq('purchase_order_id',orderId).eq('deal_id',dealId).eq('client_id',company)
         .single(),'booked at source')
       check(booking.status==='in_transit'&&booking.received_at===null,'before warehouse receipt')
+      if(book)check(booking.shipped_on===null && booking.eta_date===null,'the operator supplied no transport dates')
       const ahead=Date.parse(booking.updated_at)-Date.now()
       await afterRecord(booking.updated_at)
       await assignment(itemId?40:20)
@@ -401,16 +406,21 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
       held(await supply(foreign))
       held(await supply(staff,cutoff,uuid()))
       await consignment([{quantity:20,eta:null}])
-      // Same ETA edit as #9's updateInboundField, only on this synthetic PO.
-      const updated=await read(staff.from('inbound_shipments').update({eta_date:cutoff})
-        .eq('id',shipmentId).eq('purchase_order_id',orderId).eq('deal_id',dealId).eq('client_id',company)
-        .eq('status','in_transit').is('eta_date',null).select('eta_date,shipped_on,received_at,updated_at').single(),'confirm plan date')
-      check(updated.eta_date===cutoff && updated.shipped_on===today && updated.received_at===null,'plan date without a receipt')
-      await consignment([{quantity:20,eta:cutoff}])
-      await verifySupply(await snapshot(),{shipmentId,lineId:line.id,updatedAt:updated.updated_at})
-      if(inspect)await inspect('inbound',20,'125円',cutoff)
-      await consignment([{quantity:20,eta:cutoff}],plus(cutoff,1))
-      held(await selected(staff,orderId,cutoff,today))
+      if(book){
+        if(inspect)await inspect('inbound',20,'125円','未確認')
+        await consignment([{quantity:20,eta:null}],plus(cutoff,1))
+      }else{
+        // Same ETA edit as #9's updateInboundField, only on this synthetic PO.
+        const updated=await read(staff.from('inbound_shipments').update({eta_date:cutoff})
+          .eq('id',shipmentId).eq('purchase_order_id',orderId).eq('deal_id',dealId).eq('client_id',company)
+          .eq('status','in_transit').is('eta_date',null).select('eta_date,shipped_on,received_at,updated_at').single(),'confirm plan date')
+        check(updated.eta_date===cutoff && updated.shipped_on===today && updated.received_at===null,'plan date without a receipt')
+        await consignment([{quantity:20,eta:cutoff}])
+        await verifySupply(await snapshot(),{shipmentId,lineId:line.id,updatedAt:updated.updated_at})
+        if(inspect)await inspect('inbound',20,'125円',cutoff)
+        await consignment([{quantity:20,eta:cutoff}],plus(cutoff,1))
+        held(await selected(staff,orderId,cutoff,today))
+      }
     }
     // The warehouse must have recorded this exact delivery before the
     // office replays it. A failed floor action never falls through.
@@ -423,9 +433,11 @@ export async function verifyOrderStock({warehouse,quoteId,staff,colleague,client
       arrivals.set(shipmentId,20)
       await checkBookings()
     }
+    // The new path uses the warehouse's own receipt once; keep the older
+    // replay exercise separate from a check of how many writes are needed.
     const post=()=>read(staff.rpc('receive_inbound_shipment_atomic',{p_shipment_id:shipmentId,
       p_received:[{line_id:line.id,quantity_unit:'個',received_quantity:20,received_cartons:1}]}),'book inbound')
-    check((await post()).success && (await post()).success,'idempotent inbound confirmation')
+    if(!book)check((await post()).success && (await post()).success,'idempotent inbound confirmation')
     const arrived=await receipt()
     check(arrived.item_id && arrived.received_quantity===20 && arrived.received_cartons===1,'posted receipt')
     if(warehouse){
