@@ -55,6 +55,8 @@ export async function inspectShipment(page:Page,role:(name:string)=>Promise<void
     await expect(view).toContainText('未確認 20個')
     const expected:Inspection[]=[]
     async function save(recheck:boolean){
+      const attempt='第'+(index+1)+'便 '+(recheck?'再検収':'検収')
+      stage=attempt+' 対象の入力欄'
       const accepted=recheck?1:first?19:20,defective=first&&!recheck?1:0
       const evidence=recheck?rechecked:first?damaged:normal
       const total=20-defective
@@ -69,23 +71,33 @@ export async function inspectShipment(page:Page,role:(name:string)=>Promise<void
       }
       await form.getByLabel(recheck?'交換・修正の確認内容':'確認した内容・不良の詳細').fill(evidence)
       await form.getByRole('checkbox',{name:recheck?/該当の1個すべての解消/:/今回の受領日/}).check()
+      stage=attempt+' 保存直前の便'
       await selected()
+      stage=attempt+' 確定'
       await submit.click()
+      stage=attempt+' 保存直後の検収済み数量'
       await expect(view.getByRole('heading',{name:`検収済み ${total} / 20個`,exact:true})).toBeVisible({timeout:20000})
+      stage=attempt+' 記録の受付表示'
       await expect(view.getByRole('status').filter({hasText:'記録しました。'})).toBeVisible()
+      stage=attempt+' 記録済みの便と操作欄'
       await selected()
       await expect(submit).toHaveCount(0)
+      stage=attempt+' 本人の処理と記録'
       const p=await current(),rows=await records()
       const item=rows?.find(r=>r.evidence===evidence)
       if(!item||!uuid.test(item.id)||expected.some(row=>row.id===item.id))throw Error()
       expected.push({id:item.id,created_by:buyer!,plan_id:plan.id,received_on:day,accepted,defective,evidence,
         resolves:recheck?expected[0].id:null})
+      stage=attempt+' 保持した検収の内容'
       expect(rows).toHaveLength(expected.length)
       expect(rows).toEqual(expect.arrayContaining(expected))
+      stage=attempt+' 検収と発注の対応'
       expect(p.accepted).toBe(total)
       expect(p.inspections).toEqual(expected.map(r=>({accepted:r.accepted,defective:r.defective,
         received_on:day,evidence:r.evidence,recheck:r.resolves!==null})))
+      stage=attempt+' 不良の解消元'
       expect(p.open).toEqual(defective?[{id:item.id,defective,evidence,received_on:day}]:[])
+      stage=attempt+' 処理後の表示'
       if(defective)await expect(view).toContainText('不良保留中 1個')
       else await expect(view).toContainText('全数検収済み')
     }
@@ -110,5 +122,10 @@ export async function inspectShipment(page:Page,role:(name:string)=>Promise<void
       await expect(history).toContainText(day+'・'+(item.resolves?'再検収':'検収'))
       await expect(history).toContainText(`良品 ${item.accepted}個 ／ 不良 ${item.defective}個`)
     }
-  }catch{throw Error('合成直送便の検収を確認できません。'+stage)}
+  }catch{
+    // No customer names, links or original records in test failure logs.
+    const content=await page.getByRole('region',{name:'お届けと検収',exact:true}).innerText().catch(()=>'')
+    const flags=['記録しました。','不良保留中','全数検収済み','確認した数量を記録','検収済み 19','検収済み 20']
+    throw Error('合成直送便の検収を確認できません。'+stage+' '+flags.filter(flag=>content.includes(flag)).join(' / '))
+  }
 }
