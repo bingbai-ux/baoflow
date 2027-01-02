@@ -271,7 +271,7 @@ try{
     if(printing){
       assert.equal(git(['rev-parse',phase1+':src/app/external/packaging-file/route.ts']),'4c45de19130207baf66bbce3add623f25f19c0f5')
       checks.push(['print-route','src/app/external/packaging-file/route.ts','4c45de19130207baf66bbce3add623f25f19c0f5','775997f10fdee71bccf20443b74e188234af6823'])
-      checks.push(['print-issuer','src/lib/product/print-upload.ts','a2b21af6f0b8516a4bef1f2ca8ae5925694b3e6c','421d255123b203db5d0dec91f7438214adca8e4f'])
+      checks.push(['print-issuer','src/lib/product/print-upload.ts','a2b21af6f0b8516a4bef1f2ca8ae5925694b3e6c','ce421982bdb7460861628a5c237ceca391682f63'])
     }
     if(purchase){
       // The private test transport is never imported by an ordinary build.
