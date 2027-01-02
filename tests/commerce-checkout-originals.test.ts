@@ -240,6 +240,85 @@ test('本人が選んだ保存版だけで保管を比較し、旧版・撤回�
   assert.deepEqual(result,manual)
   assert.equal(reads,2)
   assert.doesNotMatch(JSON.stringify(result),/savedVersion|version|1\.000000|consentId|evidenceId|actorId/)
+  await t.test('購入比較を開いたまま同意版を選択。訂正・撤回と遅い応答は推奨だけを消す',async t=>{
+    t.mock.timers.enable({apis:['Date','setTimeout'],now:state.now})
+    const own=storageExample(),confirmation=custody(reviewedProof(initial(own)))
+    const consent=new AbortController()
+    let edition=new AbortController(),lookups=0
+    let record={...empty,...changeUsageDeclaration(context,empty,expected,
+      {kind:'share',agreed:true,usage:{text:'10',period:'day'}})}
+    let delay:Promise<void>|undefined,started:(()=>void)|undefined
+    const originals:UsageOriginals={
+      nowMs:()=>state.now,
+      permission:async()=>({record:permission,invalidated:consent.signal}),
+      async declaration(){
+        lookups++
+        const original={record,invalidated:edition.signal}
+        started?.()
+        await delay
+        return original
+      },
+    }
+    const checkout=bindOwnerCheckout(own.db,dealId,createCheckoutPublications(confirmation.sources),{originals})
+    assert.equal((await checkout.inspect()).state,'approved')
+    const prepared=await checkout.prepare(picks,'transfer')
+    assert.ok(prepared.state==='prepared'&&prepared.totalJpy===2787)
+    const shown:(typeof manual|null)[]=[]
+    const display=checkout.openComparison!(0,value=>shown.push(value))
+    const direct={planId:null,payment:'transfer',months:2} as const
+    const savedChoice=(savedVersion:string)=>({...direct,usage:{savedVersion}})
+    assert.equal((await display.compare(savedChoice(prior.version))).state,'held')
+    assert.equal((await display.compare({...direct,usage:null})).state,'shown')
+    assert.equal(shown.at(-1)?.demand.required,null)
+    assert.equal(lookups,0)
+    const ten=await display.readStatement()
+    assert.ok(ten.state==='read'&&ten.usage?.text==='10')
+    assert.equal(shown.at(-1),null)
+    assert.equal((await display.compare(savedChoice(ten.version))).state,'shown')
+    const previous=shown.at(-1)
+    assert.equal(previous?.demand.required,600)
+    const option=previous?.rows.find(row=>row.quantity===100)
+    assert.ok(option?.state==='estimate'&&option.coverage?.days===10&&option.totalJpy===2787)
+    const update=(text:string|null)=>{
+      record={...record,...changeUsageDeclaration(context,record,record.expected,text===null?{kind:'withdraw'}:
+        {kind:'share',agreed:true,usage:{text,period:'day'}})}
+      edition.abort()
+      edition=new AbortController()
+    }
+    update('20')
+    assert.equal(shown.at(-1),null)
+    assert.equal((await display.compare(savedChoice(ten.version))).state,'held')
+    const twenty=await display.readStatement()
+    assert.ok(twenty.state==='read'&&twenty.usage?.text==='20')
+    const fresh=savedChoice(twenty.version)
+    assert.equal((await display.compare(fresh)).state,'shown')
+    assert.equal(shown.at(-1)?.demand.required,1200)
+    const count=shown.filter(Boolean).length
+    let release!:()=>void
+    delay=new Promise(resolve=>{release=resolve})
+    const waiting=new Promise<void>(resolve=>{started=resolve})
+    const late=display.compare(fresh)
+    await waiting
+    update(null)
+    release()
+    assert.equal((await late).state,'held')
+    assert.equal(shown.filter(Boolean).length,count)
+    assert.equal(shown.at(-1),null)
+    const withdrawn=await display.readStatement()
+    assert.ok(withdrawn.state==='read'&&withdrawn.usage===null)
+    assert.equal((await display.compare(fresh)).state,'held')
+    const trial={planId:input.planId,payment:input.payment,months:input.months,usage}
+    assert.equal((await display.compare(trial)).state,'shown')
+    consent.abort()
+    assert.deepEqual(shown.at(-1),manual)
+    const receipt=await checkout.accept!(prepared.fingerprint)
+    assert.equal(receipt.state,'review')
+    assert.equal(shown.at(-1),null)
+    assert.equal((await display.compare(trial)).state,'held')
+    assert.deepEqual(await confirmation.open().receipt!(),receipt)
+    assert.deepEqual(confirmation.saved.rows.map(r=>r.draft.lines[0].quantity),[100])
+    assert.deepEqual([confirmation.saved.saves,confirmation.saved.cancels],[1,0])
+  })
   await t.test('読取専用の同意を再照合し、同じ量の再同意でも旧版だけを無効にする',async t=>{
     t.mock.timers.enable({apis:['Date'],now:state.now})
     const purchase=rows.purchase[0],offer=purchase.review?.offers[0]
@@ -272,9 +351,23 @@ test('本人が選んだ保存版だけで保管を比較し、旧版・撤回�
     assert.deepEqual(await quote.readStatement(0),prior)
     assert.deepEqual(await checkout.readStatement(0),prior)
     assert.deepEqual(await quote.compare(choice),manual)
+    const stored={months:input.months,planId:input.planId,payment:input.payment,usage:choice.usage}
+    const shown:(typeof manual|null)[]=[]
+    const open=()=>quote.openComparison!(0,value=>shown.push(value))
+    const first=open()
+    assert.deepEqual(await first.readStatement(),prior)
+    const late=first.compare(stored)
+    const second=open()
+    assert.equal((await late).state,'held')
+    assert.ok(shown.every(value=>value===null))
+    assert.deepEqual(await second.readStatement(),prior)
+    assert.equal((await second.compare(stored)).state,'shown')
+    assert.deepEqual(shown.at(-1),manual)
     const prepared=await checkout.prepare(picks,'transfer')
     assert.ok(prepared.state==='prepared'&&prepared.canAccept&&prepared.totalJpy===2787)
     consent.abort()
+    assert.equal(shown.at(-1),null)
+    second.close()
     assert.deepEqual(await checkout.readStatement(0),{state:'held'})
     consent=new AbortController()
     grant={...grant,consentRevision:consentRevision+1}

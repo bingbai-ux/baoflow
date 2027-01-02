@@ -43,6 +43,10 @@ export interface CheckoutIssuer {
 
 const blocked={state:'blocked',reason:'本人と案件の担当・受付を確認してください'} as const
 const quote={state:'quote',reason:'購入用途・利用権と現在の見積条件を確認してください'} as const
+type ComparisonView=NonNullable<ReturnType<typeof comparePurchase>>
+type Selection=Omit<PurchaseComparison,'item'|'usage'>&{usage:Exclude<PurchaseComparison['usage'],'actual'>}
+type Grant={version:string;invalidated:AbortSignal;remaining:()=>number}
+type GuardComparison=<T>(run:()=>Promise<T>)=>Promise<T|{state:'held'|'recheck'}>
 const same=(a:unknown,b:unknown)=>stableStamp([a])===stableStamp([b])
 function requireCase(ok:unknown):asserts ok { if(!ok)throw Error(blocked.reason) }
 function priced(shop:Shop,{netJpy,grossJpy}:{netJpy:number;grossJpy:number|null}){
@@ -93,8 +97,9 @@ export function approvedCheckout(ctx:CheckoutCase,nowMs:number){
 // One server session per displayed checkout. No catalog, private confirmation
 // data or role comes from the browser. No call submits an order or payment.
 export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,reader:CustomerCheckoutReader|null,
-  issuer?:CheckoutIssuer|null,demand?:BuyerDemandSources){
+  issuer?:CheckoutIssuer|null,demand?:BuyerDemandSources,guardComparison:GuardComparison=run=>run()){
   let owner:ClientScope|undefined,stamp:string|undefined,clock=-Infinity
+  let closeComparison:(()=>void)|undefined
   let prepared:{lines:CheckoutIntent['lines'];confirmation:Confirmation}|undefined
   let busy=false,lookupOnly=false
   const transact=issuer?.transact
@@ -193,7 +198,7 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
     return entry.choices[item]
   }
   const preparedFor=(fingerprint:string)=>!busy&&!lookupOnly&&prepared?.confirmation.fingerprint===fingerprint
-  async function readStatement(item:number,shop:Shop){
+  async function readStatement(item:number,shop:Shop,retain?:(grant:Grant)=>void){
     requireCase(sameIssuer())
     let active:((now:number)=>boolean)|undefined
     let saved
@@ -202,6 +207,13 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
       requireCase(original)
       active=original.current
       saved=original.view
+      if(retain&&saved.usage){
+        const until=Math.min(original.untilMs,Date.parse(shop.offer.price!.expiresAt))
+        retain({version:saved.version,invalidated:original.invalidated,remaining(){
+          const now=time(reader!.now())
+          return sameIssuer()&&original.current(now)?until-now:0
+        }})
+      }
     }else{
       const read=usageAction(shop,(signal,checkedAt,until)=>{
         active=now=>!signal.aborted&&checkedAt<=now&&now<until
@@ -218,7 +230,7 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
   }
   // The read-only route never accepts a buyer command. Both routes
   // recheck the displayed quote and use the same consent-bound version.
-  async function statement(item:number,command:BuyerUsageCommand){
+  async function statement(item:number,command:BuyerUsageCommand,retain?:(grant:Grant)=>void){
     const held={state:'held'} as const
     if(!stamp||busy||lookupOnly||!sameIssuer())return held
     busy=true
@@ -228,12 +240,12 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
       if(!shop)return held
       if(input.kind==='read'){
         requireCase(isRecord(input,['kind']))
-        return await readStatement(item,shop)
+        return await readStatement(item,shop,retain)
       }
       return await usageAction(shop)(input)
     }catch{return held}finally{busy=false}
   }
-  return {
+  const checkout={
     // The owner must not issue a request number while a recheck is in flight.
     preparedFor,
     async compare(input:PurchaseComparison){
@@ -264,13 +276,14 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
         return comparePurchase(shop,request,null)??quote
       }catch{return blocked}finally{busy=false}
     },
-    ...(records&&originals===undefined?{statement}:{}),
+    ...(records&&originals===undefined?{statement:(item:number,command:BuyerUsageCommand)=>statement(item,command)}:{}),
     ...(records||originals?{async readStatement(item:number){
       if(arguments.length!==1)return {state:'held'} as const
       return statement(item,{kind:'read'})
     }}:{}),
     async inspect(){
       if(busy||lookupOnly)return blocked
+      closeComparison?.()
       busy=true
       prepared=undefined
       stamp=undefined
@@ -320,6 +333,7 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
     async accept(requestId:string,fingerprint:string){
       if(!prepared||!preparedFor(fingerprint)||!owner||!paired()||!requestNumber(requestId))return blocked
       lookupOnly=true
+      closeComparison?.()
       const {lines,confirmation}=prepared
       prepared=undefined
       try{
@@ -331,4 +345,80 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
       try{return await receiver(false).status(requestId)}catch{return null}
     },
   }
+
+  // One server-side display per inspected checkout. Only the display sink
+  // receives estimates, so a superseded promise cannot republish a result.
+  function openComparison(item:number,show:(value:ComparisonView|null)=>void){
+    requireCase(typeof window==='undefined'&&stamp&&!lookupOnly&&Number.isSafeInteger(item)&&item>=0&&typeof show==='function')
+    closeComparison?.()
+    let turn=0,closed=false,chosen:Grant|undefined
+    let release:(()=>void)|undefined
+    const held={state:'held'} as const
+    function clear(){
+      turn++
+      release?.()
+      release=undefined
+      try{show(null);return true}catch{
+        // A detached display must never prevent acceptance of the buyer's
+        // independently prepared selection.
+        closed=true
+        chosen=undefined
+        closeComparison=undefined
+        return false
+      }
+    }
+    function close(){
+      if(closed)return
+      closed=true
+      chosen=undefined
+      closeComparison=undefined
+      clear()
+    }
+    closeComparison=close
+    return {
+      close,
+      async readStatement(){
+        if(closed||arguments.length||!clear())return held
+        chosen=undefined
+        const request=turn
+        let grant:Grant|undefined
+        try{
+          const result=await guardComparison(()=>statement(item,{kind:'read'},value=>{grant=value}))
+          if(request!==turn||result.state!=='read'||(result.usage&&(!grant||grant.remaining()<=0)))return held
+          chosen=grant
+          return result
+        }catch{return held}
+      },
+      async compare(selection:Selection){
+        if(closed||!clear())return held
+        const request=turn
+        try{
+          const input=structuredClone(selection)
+          requireCase(isRecord(input,['planId','payment','months','usage']))
+          const {usage}=input
+          const saved=usage&&typeof usage==='object'&&'savedVersion' in usage
+          const grant=saved?chosen:undefined
+          if(saved)requireCase(grant&&grant.version===usage.savedVersion&&grant.remaining()>0)
+          else requireCase(usage===null||typeof usage==='object')
+          const result=await guardComparison(()=>checkout.compare({...input,item}))
+          if(request!==turn||result.state!=='comparison')return held
+          if(grant){
+            const remaining=grant.remaining()
+            if(remaining<=0||grant.invalidated.aborted)return held
+            const invalidate=()=>{if(turn===request)clear()}
+            const expiry=setTimeout(invalidate,Math.min(remaining,2_147_483_647))
+            expiry.unref?.()
+            grant.invalidated.addEventListener('abort',invalidate,{once:true})
+            release=()=>{
+              clearTimeout(expiry)
+              grant.invalidated.removeEventListener('abort',invalidate)
+            }
+          }
+          show(result)
+          return {state:'shown'} as const
+        }catch{return held}
+      },
+    }
+  }
+  return {...checkout,...(originals&&records===undefined?{openComparison}:{})}
 }

@@ -314,5 +314,6 @@ export async function readComparisonUsage(owner:ClientScope,offer:Master,source:
   const {master,permission,row,current}=original
   const version=await usageVersion(owner,master,permission,row)
   if(!current())return null
-  return {current,view:{state:'read',unit:offer.product.unit,version,usage:declaredUsage(row.current)} as const}
+  return {current,invalidated:original.invalidated,untilMs:permission.untilMs,
+    view:{state:'read',unit:offer.product.unit,version,usage:declaredUsage(row.current)} as const}
 }

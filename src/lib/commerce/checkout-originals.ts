@@ -251,7 +251,7 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
       live=retained?()=>{retained();active()}:active
       return result
     },
-  }:null,issuer,demand)
+  }:null,issuer,demand,withUsage)
   // A lost reply pins this session's attempt. A new session requires
   // the owner's retained ticket. Never use the current purchase to find it.
   async function receipt(){
@@ -307,12 +307,14 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
       previous()
       started=true
       const result=await run()
+      if(!saving&&(!inspected||pending||attempted))return held
       previous()
       live()
       return result
     }catch{return started&&saving?{state:'recheck'} as const:held}
   }
   return {
+    ...(checkout.openComparison?{openComparison:checkout.openComparison}:{}),
     ...(issuer||recovery?{receipt}:{}),
     ...(issuer?{
       async accept(version:string){
