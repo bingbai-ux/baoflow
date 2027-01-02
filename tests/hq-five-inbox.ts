@@ -1,7 +1,7 @@
 import {type BrowserContext,type Page} from '@playwright/test'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {limitDesk} from './hq-five-login'
-import {observeDesk} from './hq-five-counts'
+import {observeDesk,observeInbox} from './hq-five-counts'
 import {watchRendering} from './local/local-session'
 
 const application='http://127.0.0.1:3200'
@@ -33,6 +33,7 @@ export async function visitCapturedLink(context:BrowserContext,letter:Letter,tar
     stage='受信一覧'
     const entry=await inbox.goto(mailbox+'/')
     if(!entry?.ok()||!(await inbox.title()).includes('Mailpit'))throw Error()
+    await observeInbox(inbox)
     const row=inbox.locator('a.message[href="/view/'+letter.id+'"]')
     await row.waitFor({state:'visible',timeout:9000})
     if(!(await row.innerText()).includes(letter.subject))throw Error()
@@ -51,7 +52,7 @@ export async function visitCapturedLink(context:BrowserContext,letter:Letter,tar
     const check=watchRendering(next)
     await next.waitForLoadState('domcontentloaded',{timeout:15000})
     if(next.url()!==target)throw Error()
-    if(staff)await observeDesk(next)
+    await observeDesk(next)
     check()
     return {next,check}
   }catch{

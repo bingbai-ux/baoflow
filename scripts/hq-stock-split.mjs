@@ -490,6 +490,11 @@ ${start}`)
 
 `+example.slice(footer)
 }
+// Report observed interactions only after the scenario's final readback.
+// Credentials, inbox navigation and direct fixture setup are not app events.
+if(five)example=change(example,'  verifyRender()',`  verifyRender()
+  const {reportJourney}=await import('../hq-five-counts')
+  await reportJourney(page)`)
 const generated=[[delivery,partial],[file,example],[clock,closedReader],...helpers]
 for(const [path,content] of generated)transformSync(content,{sourcefile:path,loader:'ts',logLevel:'silent'})
 const created=[]

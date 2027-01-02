@@ -118,6 +118,7 @@ export async function recordShipment(
 async function recordEvent(page: Page, role: (name: string) => Promise<void>, orderId: string,
   plan: Plan, [actor, kind, title]: typeof steps[number], dispatchedAt: string, assigned?: Assigned) {
   let stage = '担当者のログイン'
+  let submitted: {reference:string;when:number}|undefined
   try {
     await role(actor)
     if (new URL(page.url()).origin !== origin) throw Error('専用環境外')
@@ -153,7 +154,20 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
     stage = '同じ実績の未登録と他便の原本'
     const prior = assigned ? await reports(assigned, actor, kind, assigned.index) : []
     // Use the same isolated clock and browser timezone as the factory.
+    stage = '端末で実績時刻に達したこと'
     const stamp = await shipmentTimestamp(page, dispatchedAt)
+    // Do not replace the stack's timestamp. EventEntry rejects even a
+    // fractional lead over the browser clock. Wait only before the write.
+    const {when,ahead}=await page.evaluate(local=>{
+      const when=new Date(local).getTime()
+      return {when,ahead:when-Date.now()}
+    },stamp)
+    if(!Number.isFinite(when)||ahead>1000)throw Error()
+    if(ahead>0){
+      await new Promise(resolve=>setTimeout(resolve,ahead+1))
+      console.log('PASS HQ shipment / waited for actual browser time ms',ahead)
+    }
+    stage = '実績の入力'
     const reference = 'REF-' + randomUUID()
     await form.getByLabel('実際の日時（この端末の現地時間）').fill(stamp)
     await form.getByLabel('追跡番号・便名・許可番号など').fill(reference)
@@ -165,6 +179,10 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
     stage = '記録の保存'
     if (page.url() !== origin + path) throw Error()
     await expect(selected).toHaveValue(plan.id)
+    const actualTime=await form.getByLabel('実際の日時（この端末の現地時間）')
+      .evaluate(node=>new Date((node as HTMLInputElement).value).getTime())
+    if(actualTime!==when || !await page.evaluate(at=>at<=Date.now(),when))throw Error()
+    submitted={reference,when}
     await form.getByRole('button', { name: title + 'を記録', exact: true }).click()
     await expect(view.getByRole('status').filter({hasText:'記録しました。'})).toBeVisible({timeout:15000})
 
@@ -185,7 +203,6 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
       const saved = await reports(assigned, actor, kind, assigned.index + 1)
       expect(saved.slice(0,assigned.index)).toEqual(prior)
       const actual = saved[assigned.index]
-      const when = await page.evaluate(local => new Date(local).getTime(), stamp)
       if (actual.plan_id !== plan.id || actual.reference !== reference || Date.parse(actual.occurred_at) !== when)
         throw Error()
     }
@@ -196,11 +213,30 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
   } catch {
     // Playwright のエラーにログイン時の入力や配送先を含めない。
     const desk=page.getByRole('region',{name:'担当便の進み方',exact:true})
+    // A failed UI check never authorises resubmission. Observe just the
+    // original row and a fixed category, without logging the response.
+    let saved='not-sent'
+    if(submitted){
+      saved='unverified'
+      if(assigned)try{
+        const rows=await assigned.records()
+        if(rows){
+          const here=rows.filter(row=>row.plan_id===plan.id)
+          saved=here.length===0?'absent':here.length===1 && here[0].kind===kind &&
+            here[0].leg_id===plan.legs.find(l=>l.segment===actor)?.id && here[0].created_by===assigned.actorId &&
+            here[0].reference===submitted.reference && Date.parse(here[0].occurred_at)===submitted.when?'recorded':'conflict'
+        }
+      }catch{saved='read-failed'}
+    }
     const signals=await desk.evaluateAll(nodes=>nodes.map(el=>{
       const text=el.textContent||''
-      return [el.querySelectorAll('form :invalid').length,el.querySelectorAll('[role=alert]').length,
+      const alert=el.querySelector('[role=alert]')?.textContent?.trim() || ''
+      const message=['実際の日時を入力してください。','内容を確認してください。','実績日時を入力','結果が不明',
+        '既に記録済み','最新の担当区間','検品と着金','数量・日付','同じ番号','先に必要','担当者だけ','この区間']
+        .findIndex(needle=>alert.includes(needle))
+      return [message,el.querySelectorAll('form :invalid').length,el.querySelectorAll('[role=alert]').length,
         ...['記録しました','実績日時','実際の日時','先に必要','結果が不明','できません','有効な担当','期限'].map(v=>Number(text.includes(v)))]
     }))
-    throw Error(`${title}で「${stage}」を確認できません (${signals.join('/')})`)
+    throw Error(`${title}で「${stage}」を確認できません (${saved} / ${signals.join('/')})`)
   }
 }
