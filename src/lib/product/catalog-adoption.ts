@@ -596,7 +596,7 @@ export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
          original.carton.packing.packingRevision!==link.packingRevision)return held('decision')
       if(!same(line.specification,original.product.specification) || !same(line.diagram,original.drawing))return held('specification')
       if(!matchesCupCarton(line,original.carton.packing,original.minimumUnits))return held('packing')
-      if('order' in key && (await readProductionCheck(db,key)).packing.state!=='match')return held('packing')
+      if('order' in key && (await readProductionCheck(db,key,line)).packing.state!=='match')return held('packing')
       if(!same(links,await store.forQuote({...line.key})) || !await unchangedCup(entry,watch.catalog) ||
          !same(line,await selected()) || !same(selection,key) || !currentCatalog(original)||!watch.current())return held('changed')
       const view={state:'adopted',decisionId:decision.id,spec:checked.spec,...restricted} as const

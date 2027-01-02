@@ -6,6 +6,7 @@ import {quoteContext,validQuantity} from '../process/offer-format'
 import {specIssues} from '../process/package-spec'
 import {readSupply} from '../process/supply-terms'
 import type {CupReply} from './factory-reply'
+import type {selectedCupLine} from './catalog-selection'
 import type {CupRevision} from './catalog'
 import type {Finish} from './geometry'
 import {compareAdoptedCup,compareCupReuse} from './material-reuse'
@@ -29,6 +30,7 @@ type ProofReader={
   checked?:(receipt:ReturnType<typeof withProof>)=>void
 }
 type MaterialRequest={readCatalog?:ReadCupCatalog;finish:Finish|null;source?:ProofReader}
+type ReviewedCup=NonNullable<Awaited<ReturnType<typeof selectedCupLine>>>
 
 const id=(value:unknown):value is string=>typeof value==='string' && artworkId.test(value)
 const record=(value:unknown):value is Record<string,unknown>=>!!value && typeof value==='object' && !Array.isArray(value)
@@ -320,10 +322,30 @@ function proofMaterials(line:Selection,key:CatalogKey,record:Awaited<ReturnType<
     approve:false} as const
 }
 
-async function inspect(db:SupabaseClient,key:PackingKey|ProductionSelection,includeProof:boolean,materials?:MaterialRequest){
+// The adoption reader and the production reader independently resolve the PO.
+// Two otherwise valid answers for the same order number must not be combined.
+// compare() already ties the frozen quantity and carton to the signed line,
+// the customer's specification and the original factory answer.
+function matchesReview(review:ReviewedCup,owner:{actor:string;companyId:string},
+  {product,quote,order,confirmed}:Selection,proof:Proof|undefined){
+  return review.actor===owner.actor && review.confirmationId===confirmed.latestId &&
+    review.revision===confirmed.revision && review.status===quote.status && review.minimumUnits===quote.moq &&
+    (!('invitationId' in review)||review.invitationId===quote.invitation) &&
+    same(review.key,{dealId:order.deal_id,companyId:owner.companyId,factoryId:order.factory_id,
+      productId:product.id,variantId:order.variant_id,specRevision:order.spec_revision,
+      quoteId:order.source_quote_id,priceRevision:quote.price_revision,quantity:order.quantity}) &&
+    same(review.packing,{count:order.pcs_per_carton,widthCm:order.carton_width_cm,depthCm:order.carton_depth_cm,
+      heightCm:order.carton_height_cm,grossKg:order.gross_weight_kg}) &&
+    same(review.specification,order.specification) && same(review.diagram,single(confirmed.items)?.diagram) &&
+    same(review.diagram,proof?.diagram)
+}
+
+async function inspect(db:SupabaseClient,key:PackingKey|ProductionSelection,includeProof:boolean,
+  {materials,review}:{materials?:MaterialRequest;review?:ReviewedCup}={}){
   try{
     if(typeof window!=='undefined')return block()
     const selected={...key}
+    const reviewed=structuredClone(review)
     const page='id' in selected
     if((includeProof && !page) || page!==('order' in selected) || (page && Object.keys(selected).length!==2))return block()
     const dealId=page?selected.id:selected.dealId
@@ -363,6 +385,7 @@ async function inspect(db:SupabaseClient,key:PackingKey|ProductionSelection,incl
     const last=await read(db,dealId,includeProof,!!materials)
     if(!same(owner,await viewer(db,dealId)) || !same(selected,key))return block()
     if(!proofsUnchanged||!same(first,last)||!same(original,refreshed))return block('changed')
+    if(review!==undefined && (!same(reviewed,review)||!matchesReview(review,owner,selectedLine,proof)))return block('changed')
     if(packing.state==='held'){
       const current=single(selectedLine.product.variants)?.spec_revision
       return block(id(current) && id(pinned.specRevision) && current!==pinned.specRevision?'stale':'held')
@@ -387,8 +410,8 @@ export async function readPackingCheck(db:SupabaseClient,key:PackingKey|Producti
 }
 
 /** Same selection as the production page. Review status confers no release rights. */
-export async function readProductionCheck(db:SupabaseClient,selection:ProductionSelection){
-  const {packing,proof}=await inspect(db,selection,true)
+export async function readProductionCheck(db:SupabaseClient,selection:ProductionSelection,review?:ReviewedCup){
+  const {packing,proof}=await inspect(db,selection,true,{review})
   return {packing,proof}
 }
 
@@ -397,6 +420,6 @@ export async function readCupMaterialCheck(db:SupabaseClient,selection:Productio
   readCatalog?:ReadCupCatalog|ProofReader,finish:Finish|null=null){
   if(typeof readCatalog==='object'&&finish!==null)return noMaterial
   const request=typeof readCatalog==='object'&&readCatalog!==null?{source:readCatalog,finish:null}:{readCatalog,finish}
-  const result=await inspect(db,selection,true,request)
+  const result=await inspect(db,selection,true,{materials:request})
   return 'material' in result?result.material:noMaterial
 }

@@ -6,6 +6,7 @@ import {adoptedCup} from './fixtures/product-adoption'
 import {quoteArtwork} from '../src/lib/product/artwork'
 import {checkAdoptedMaster,reviewContent} from '../src/lib/product/catalog'
 import {bindCupCatalog} from '../src/lib/product/catalog-adoption'
+import {selectedCupLine} from '../src/lib/product/catalog-selection'
 import {readPurchaseSpec,type ResolvePurchaseSpec} from '../src/lib/product/purchase-spec'
 import {readProofMaterialCheck,type CupMaterialSource} from '../src/lib/product/material-proof'
 import {readCupMaterialCheck,readPackingCheck,readProductionCheck,type ReadCupCatalog,type PackingKey,type ProductionSelection} from '../src/lib/product/packing-check'
@@ -114,6 +115,29 @@ test('the signed one-line cup shows the three counts, never an approval, identit
   assert.deepEqual(await source(sample('100個箱入り')).read(),{...match,state:'mismatch',requested:100})
   s.po.pcs_per_carton=25
   assert.deepEqual(await source(s).read(),{...match,state:'mismatch',ordered:25})
+})
+
+test('20個入り5箱の採用明細を追加照会なしで校正と突合し、同じ発注番号でも別の数量・仕様版は保留',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-31T14:59:59.999Z')})
+  const s=sample()
+  Object.assign(s.item,{diagram:null})
+  Object.assign(s.po,{diagram:null})
+  const reviewed=await selectedCupLine(source(s).db,page)
+  assert.ok(reviewed)
+  assert.equal(reviewed.key.quantity,5*match.ordered)
+  const normal=source(s),bound=source(s)
+  const receipt=await normal.inspect()
+  assert.deepEqual(receipt.packing,match)
+  assert.deepEqual(await readProductionCheck(bound.db,page,reviewed),receipt)
+  assert.deepEqual(bound.calls,normal.calls)
+  for(const different of [
+    {...reviewed,key:{...reviewed.key,quantity:200}},
+    {...reviewed,key:{...reviewed.key,specRevision:id(49)}},
+    {...reviewed,packing:{...reviewed.packing,count:25}},
+    {...reviewed,confirmationId:id(48)},
+  ]){
+    assert.deepEqual((await readProductionCheck(source(s).db,page,different)).packing,held)
+  }
 })
 
 test('the production page identifies just the deal and displayed order without another round of queries',async()=>{
@@ -619,6 +643,13 @@ test('管理者採用と包装印刷の利用記録を選択発注に限定。�
     assert.deepEqual(await catalog.readForStock(page),expected)
     const display=await catalog.read(page)
     assert.ok(display.state==='adopted'&& !('key' in display)&& !('salesId' in display)&& !('originalId' in display))
+    // The independent proof reader can see a different diagram even when the
+    // surrounding two adoption reads agree. Preserve the historical receipt.
+    assigned.proofs[0].diagram={...drawing,id:id(57)}
+    assert.equal((await catalog.read(page)).state,'held')
+    assert.equal(await catalog.readForStock(page),null)
+    assert.equal((await readProductionCheck(db,page)).packing.state,'match')
+    assigned.proofs[0].diagram=drawing
     // The same unchanged signed PO crosses the inclusive Japanese deadline.
     t.mock.timers.tick(1)
     assert.deepEqual(await catalog.readForStock(page),expected)
