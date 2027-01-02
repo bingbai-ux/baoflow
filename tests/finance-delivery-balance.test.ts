@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { PurchaseStock } from '../src/lib/finance/purchase-stock'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase,
-  readPurchaseDeliveryReview, readPurchaseInboundAllocation, preparePurchaseInboundInput, readPurchaseInboundReceipt,
+  readPurchaseDeliveryReview, readPurchaseInboundAllocation, preparePurchaseInboundInput, prepareReviewedCarton, readPurchaseInboundReceipt,
   readReplenishmentByPurchase, readSubmittedInboundReceipt } from '../src/lib/finance/delivery-balance'
 import { bindAssignedUsageCatalog, bindOrderedStockCatalog, bindStockUsageCatalog, createSupplyReader, issuedCaseSupply, issuedPurchaseSupply, readCaseSupply, readCaseUsageCatalog, readPurchaseSupply,
   type PurchaseSupplyRecords, type SupplyIssuer, type SupplyRecords } from '../src/lib/finance/supply-records'
@@ -488,16 +488,13 @@ test('分納受付の原文照合 | 同じ受付・宛先・内容だけを読�
     assert.deepEqual(await run(input,change),held)
 })
 
-test('版付き分納受付 | 初便の元明細と次の同一品目を区別し、提出値・番号・担当を前後に照合',async t=>{
-  t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T10:00:00+09:00')})
+function cartonBookings(){
   const {actor,data,cancelled}=splitOrder()
   const orderId=uuid(4),item=uuid(5),agreement=uuid(44),price=uuid(45),quality='ab'.repeat(32)
   data.order_agreements[0].id=agreement
   for(const packet of data.client_document_packets)packet.snapshot.agreement_id=agreement
   data.order_agreements[0].snapshot.lines[0].price_revision=data.deal_quotes[0].price_revision=price
   Object.assign(data.factory_purchase_orders[0].snapshot,{item_name:'紙カップ'})
-  const held={state:'held',canResend:false}
-  type Input=Parameters<typeof readSubmittedInboundReceipt>[3]
   const booking=(second:boolean)=>{
     const key=uuid(second?62:61),lineId=uuid(second?72:71)
     const shipmentId=second?'abcde012-3456-4000-8000-000000000052':'12345abc-7890-4000-8000-000000000051'
@@ -522,6 +519,16 @@ test('版付き分納受付 | 初便の元明細と次の同一品目を区別�
     return {input,plan,expected}
   }
   const first=booking(false),second=booking(true)
+  const posted={...first.plan,status:'received',received_by:uuid(89),received_at:first.plan.updated_at,
+    inbound_shipment_items:[{...first.plan.inbound_shipment_items[0],item_id:item,received_quantity:20,received_cartons:1}]}
+  return {actor,data,orderId,agreement,quality,first,second,posted}
+}
+
+test('版付き分納受付 | 初便の元明細と次の同一品目を区別し、提出値・番号・担当を前後に照合',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T10:00:00+09:00')})
+  const {actor,data,orderId,first,second,posted}=cartonBookings()
+  const held={state:'held',canResend:false}
+  type Input=Parameters<typeof readSubmittedInboundReceipt>[3]
   type Saved=Omit<typeof first.plan,'source_input_digest'>&{source_input_digest:string|null}
   const run=async(input:Input,plans:Saved[],hook?:Hook)=>{
     const source={...data,inbound_shipments:plans}
@@ -545,8 +552,6 @@ test('版付き分納受付 | 初便の元明細と次の同一品目を区別�
   assert.deepEqual(await run(first.input,[first.plan],(table,n,rows)=>{
     if(table==='inbound_shipments'&&n===4)rows[0]={...first.plan,shipment_no:second.plan.shipment_no}
   }),held)
-  const posted={...first.plan,status:'received',received_by:uuid(89),received_at:first.plan.updated_at,
-    inbound_shipment_items:[{...first.plan.inbound_shipment_items[0],item_id:item,received_quantity:20,received_cartons:1}]}
   const plans=[posted,second.plan]
   assert.deepEqual(await run(first.input,plans),{...first.expected,status:'received',receivedQuantity:20})
   assert.deepEqual(await run(second.input,plans),second.expected)
@@ -559,6 +564,72 @@ test('版付き分納受付 | 初便の元明細と次の同一品目を区別�
   assert.deepEqual(await run({...second.input,partial:{...second.input.partial,approved:92}},plans),held)
   data.deals[0].sales_user_id=uuid(88)
   assert.deepEqual(await run(second.input,plans),held)
+})
+
+test('1箱の準備 | 同じ発注の選択、承認版、梱包と初便の実入庫が一致するときだけ次便へ渡す',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T10:00:00+09:00')})
+  const {actor,data,orderId,agreement,quality,first,second,posted}=cartonBookings()
+  const quoteId=uuid(46),dealId=ref.dealId,held={state:'held'}
+  data.order_agreements[0].snapshot.lines[0].quote_id=data.deal_quotes[0].id=
+    data.factory_purchase_orders[0].source_quote_id=quoteId
+  for(const packet of data.client_document_packets)packet.snapshot.lines[0].quote_id=quoteId
+  const source={...data,inbound_shipments:[] as (typeof first.plan)[],
+    inbound_shipment_items:[{...posted.inbound_shipment_items[0],inbound_shipments:posted}],
+    inventory_items:[{...data.inventory_items[0],quantity_on_hand:20,updated_at:posted.updated_at,
+      cartons_on_hand:1,cartons_verified:true}],
+    inventory_transactions:[{...data.inventory_transactions[0],quantity_delta:20,cartons_delta:1,created_by:posted.received_by}],
+    shipment_request_items:[]}
+  type Choice=Parameters<typeof prepareReviewedCarton>[1]
+  let evidence=quality,approved=100
+  const qc:Parameters<typeof prepareReviewedCarton>[3]=async(_db,key)=>{
+    const reserved=source.inbound_shipments.some(row=>row.status!=='cancelled')?80:60
+    return {state:'read',dispatch:false,orderId,specRevision:key.specRevision,unit:'個',quantity:100,
+      unallocated:100-reserved,reserved,approved,current:true,available:approved-reserved,evidence}
+  }
+  const view=()=>readPurchaseInboundAllocation(local(source,undefined,actor).db,dealId,orderId,qc)
+  const run=async(choice:Choice,units=20,hook?:Hook)=>{
+    const {db,requests}=local(structuredClone(source),hook,actor)
+    const result=await prepareReviewedCarton(db,choice,async()=>({state:'match',unit:'個',requested:units,
+      reply:units,ordered:units,purchase:false,manufacture:false}),qc)
+    assert.ok(requests.every(r=>r.method==='GET'))
+    if(result.state==='prepared')assert.equal(requests.filter(r=>r.table==='factory_purchase_orders').length,2)
+    return result
+  }
+  const start={actorId:actor,dealId,company:ref.clientId,orderId,agreementId:agreement,quoteId,
+    requestKey:first.input.request_key,quantity:20,view:await view(),first:null}
+  assert.deepEqual(await run(start),{state:'prepared',input:first.input})
+  assert.deepEqual(await run(start,12),held)
+  const dozen=await run({...start,quantity:12},12)
+  assert.ok(dozen.state==='prepared' && dozen.input.lines[0].expected_quantity===12)
+  const changed=structuredClone(start)
+  assert.deepEqual(await run(changed,20,(table,n)=>{
+    if(table==='factory_purchase_orders' && n===2)changed.quantity=12
+  }),held)
+  source.inbound_shipments.push({...first.plan,status:'cancelled'})
+  assert.deepEqual(await run(start),held)
+  source.inbound_shipments.pop()
+  for(const field of ['actorId','company','agreementId','quoteId','orderId'])
+    assert.deepEqual(await run({...start,[field]:uuid(93)}),held)
+  evidence='c'.repeat(64)
+  assert.deepEqual(await run(start),held)
+  evidence=quality
+  source.inbound_shipments.push(posted)
+  const original={shipmentId:posted.id,lineId:posted.inbound_shipment_items[0].id,input:first.input}
+  const next={...start,requestKey:second.input.request_key,first:original,view:await view()}
+  assert.deepEqual(await run(next),{state:'prepared',input:second.input})
+  for(const change of [{first:null},{view:start.view},{requestKey:start.requestKey},
+    {first:{...original,lineId:uuid(95)}},{first:{...original,shipmentId:uuid(96)}},
+    {first:{...original,input:{...first.input,request_key:uuid(97)}}}])
+    assert.deepEqual(await run({...next,...change}),held)
+  assert.deepEqual(await run(next,20,(table,n,rows)=>{
+    if(table==='inbound_shipments' && n===3)rows[0]={...posted,source_input_digest:null}
+  }),held)
+  assert.deepEqual(await run(structuredClone(next),20,(table,n,rows)=>{
+    if(table==='inbound_shipments' && n===2)rows[0]={...posted,inbound_shipment_items:[
+      {...posted.inbound_shipment_items[0],received_cartons:0}]}
+  }),held)
+  approved=92
+  assert.deepEqual(await run({...next,view:await view()}),held)
 })
 
 test('入庫受付の再照会 | 全量用は選択した発注の明示受付と直送なしの全量1便だけ',async t=>{
