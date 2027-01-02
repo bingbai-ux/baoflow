@@ -179,6 +179,7 @@ export async function preparePartialInbound<Choice extends CartonSelection>(
   readCarton: (client: SupabaseClient, selected: Choice) =>
     Promise<{ state: 'prepared'; input: PartialInboundInput } | { state: 'held' }>,
   readSubmittedInboundReceipt: Selection['readSubmittedInboundReceipt'],
+  stillSelected: () => boolean = () => true,
 ) {
   try {
     if (typeof window !== 'undefined' || !(stopped instanceof AbortSignal) || stopped.aborted ||
@@ -192,7 +193,8 @@ export async function preparePartialInbound<Choice extends CartonSelection>(
         first.input.deal_id !== dealId || first.input.purchase_order_id !== orderId ||
         first.input.partial.agreement_id !== agreementId || first.input.partial.booked !== 0 ||
         first.input.lines[0].expected_quantity !== quantity)) return held
-    const current = () => !stopped.aborted && isDeepStrictEqual(choice, snapshot)
+    const active = () => stillSelected() && isDeepStrictEqual(choice, snapshot)
+    const current = () => !stopped.aborted && active()
     async function rebuild() {
       if (!current()) return null
       const draft = await readCarton(db, choice)
@@ -207,7 +209,67 @@ export async function preparePartialInbound<Choice extends CartonSelection>(
     const input = await rebuild()
     if (!input || !current()) return held
     const service = bindPartialInbound(db, { actorId, dealId, orderId, clientId: company, requestKey,
-      input, stopped, rebuild, readSubmittedInboundReceipt, stillSelected: () => isDeepStrictEqual(choice, snapshot) })
+      input, stopped, rebuild, readSubmittedInboundReceipt, stillSelected: active })
     return { state: 'prepared', input, ...service } as const
+  } catch { return held }
+}
+
+// Internal composition for the assigned order. Only preview is a view model.
+// The receipt key and the earlier posted line belong to the server caller.
+// Losing the retained first request is a hold, not permission to recreate it.
+type SelectedOrder = Pick<CartonSelection, 'actorId' | 'dealId' | 'orderId' | 'requestKey' | 'first'>
+type ReviewedOrder = Omit<CartonSelection, 'requestKey' | 'first'> & { view: unknown }
+
+export async function reviewPartialInbound<Review extends ReviewedOrder>(
+  db: SupabaseClient, order: SelectedOrder, stopped: AbortSignal,
+  readSelection: (client: SupabaseClient, dealId: string, orderId: string) =>
+    Promise<{ state: 'reviewed'; selection: Review } | { state: 'held' }>,
+  readCarton: (client: SupabaseClient, choice: Review & SelectedOrder) =>
+    Promise<{ state: 'prepared'; input: PartialInboundInput } | { state: 'held' }>,
+  readSubmittedInboundReceipt: Selection['readSubmittedInboundReceipt'],
+) {
+  try {
+    if (typeof window !== 'undefined' || !(stopped instanceof AbortSignal) || stopped.aborted ||
+        typeof readSelection !== 'function') return held
+    const original = structuredClone(order)
+    const { actorId, dealId, orderId, requestKey, first } = original
+    if (![actorId, dealId, orderId, requestKey].every(uuid) || !record(order) ||
+        !exact(order, ['actorId','dealId','orderId','requestKey','first'])) return held
+    const result = await readSelection(db, dealId, orderId)
+    if (result.state !== 'reviewed' || result.selection.actorId !== actorId ||
+        result.selection.dealId !== dealId || result.selection.orderId !== orderId) return held
+    const snapshot = structuredClone(result.selection)
+    const selected = () => isDeepStrictEqual(order, original) && isDeepStrictEqual(result.selection, snapshot)
+    const ready = await preparePartialInbound(db, { ...snapshot, requestKey, first }, stopped,
+      readCarton, readSubmittedInboundReceipt, selected)
+    if (ready.state !== 'prepared' || stopped.aborted || !selected()) return held
+    const { submit, lookup, input } = ready
+    const { lines: [line], partial } = input
+    const preview = Object.freeze({ orderId, itemName: line.item_name, unit: line.quantity_unit,
+      quantity: line.expected_quantity, cartons: line.expected_cartons,
+      approved: partial.approved, direct: partial.direct, booked: partial.booked })
+    // Merely asking whether a second carton is available must not consume
+    // the first submission. An explicit lookup still disables all writes.
+    let matched: { shipmentId: string; lineId: string } | undefined
+    async function observe(operation: typeof lookup) {
+      const receipt = await operation()
+      if (receipt.state === 'read') {
+        if (matched && (matched.shipmentId !== receipt.shipmentId || matched.lineId !== receipt.lineId)) return held
+        matched = { shipmentId: receipt.shipmentId, lineId: receipt.lineId }
+      }
+      return receipt
+    }
+    // No browser storage. This handle can supply the exact W01 to the next
+    // server review only after a fresh read. The next review still verifies
+    // the posting, carton count, item and original request independently.
+    async function postedFirst() {
+      if (!matched || first !== null || stopped.aborted || !selected()) return held
+      const receipt = await observe(lookup)
+      if (stopped.aborted || !selected() || receipt.state !== 'read' || receipt.status !== 'received' ||
+          receipt.receivedQuantity !== line.expected_quantity) return held
+      return { state: 'posted', first: { shipmentId: receipt.shipmentId,
+        lineId: receipt.lineId, input: structuredClone(input) } } as const
+    }
+    return { state: 'reviewed', preview, submit: () => observe(submit), lookup: () => observe(lookup), postedFirst } as const
   } catch { return held }
 }

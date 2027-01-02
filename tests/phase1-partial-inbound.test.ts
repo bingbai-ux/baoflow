@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { bindPartialInbound, preparePartialInbound, type PartialInboundInput } from '../src/lib/actions/partial-inbound'
+import { bindPartialInbound, preparePartialInbound, reviewPartialInbound, type PartialInboundInput } from '../src/lib/actions/partial-inbound'
 
 const id = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0')
 const scope = { actorId: id(1), clientId: id(2), dealId: id(3), orderId: id(4), requestKey: id(5) }
@@ -177,5 +177,45 @@ test('担当発注を1回選ぶと最新の1箱だけを準備。中断・対象
     assert.equal(checks, reason === 'valid' ? 2 : 1)
     assert.deepEqual(await candidate.lookup(), receipt)
     assert.equal(f.writes.length, reason === 'valid' ? 1 : 0)
+  }
+})
+
+test('同じ発注から1箱を表示。営業の入力原文を出さず、入庫後だけ次の準備に渡す', async () => {
+  for (const step of ['post','switch','stale','other','short'] as const) {
+    const f = fixture()
+    const order = { actorId: scope.actorId, dealId: scope.dealId, orderId: scope.orderId,
+      requestKey: scope.requestKey, first: null }
+    const selection = { actorId: step === 'other' ? id(40) : scope.actorId, company: scope.clientId,
+      dealId: scope.dealId, orderId: scope.orderId, quoteId: id(15), agreementId: id(6),
+      quantity: 20, view: { revision: 5 } }
+    const review = await reviewPartialInbound(f.db, order, f.stop.signal,
+      async () => ({ state: 'reviewed', selection } as const),
+      async (_, choice) => choice.view.revision === 5 && choice.requestKey === first.request_key
+        ? { state: 'prepared', input: structuredClone(first) } as const : { state: 'held' } as const,
+      async () => f.state.receipt)
+    assert.equal(f.writes.length, 0)
+    if (step === 'other') {
+      assert.deepEqual(review, held)
+      continue
+    }
+    assert.equal(review.state, 'reviewed')
+    assert.deepEqual(review.preview, { orderId: order.orderId, itemName: '紙カップ', unit: '個',
+      quantity: 20, cartons: 1, approved: 100, direct: 60, booked: 0 })
+    assert.deepEqual(JSON.parse(JSON.stringify(review)), { state: 'reviewed', preview: review.preview })
+    if (step === 'switch' || step === 'stale') {
+      if (step === 'switch') order.orderId = id(20)
+      else selection.view.revision++
+      assert.deepEqual(await review.submit(), held)
+      assert.equal(f.writes.length, 0)
+      continue
+    }
+    assert.deepEqual(await review.postedFirst(), held)
+    assert.equal(f.reads.length, 0)
+    assert.deepEqual(await review.submit(), saved)
+    assert.deepEqual(await review.postedFirst(), held)
+    f.state.receipt = { ...saved, status: 'received', receivedQuantity: step === 'short' ? 19 : 20 }
+    assert.deepEqual(await review.postedFirst(), step === 'short' ? held : {
+      state: 'posted', first: { shipmentId: saved.shipmentId, lineId: saved.lineId, input: first } })
+    assert.equal(f.writes.length, 1)
   }
 })
