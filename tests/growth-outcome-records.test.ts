@@ -181,7 +181,7 @@ function issuedScenario(){
   Object.assign(s.statement,{costIssue,creative})
   const target={ref,period:{from:wonOn,through:wonOn},invoiceRevision:id(62),statementRevision:3,companyId}
   const issued={...structuredClone(target),directorId:director.actorId,ownerId:sales.actorId,saleRevision:7,evidenceId:'issued-case-costs',revision:12,
-    invalidated:live.signal,currency:'JPY' as const,tax:'excluded' as const,lines:[{
+    accessUntilMs:Date.now()+60000,invalidated:live.signal,currency:'JPY' as const,tax:'excluded' as const,lines:[{
       orderId:id(107),quoteId:priceBook.tiers[0].quoteId,priceRevision:priceBook.priceRevision,
       state:'confirmed' as const,costJpy:1800}]}
   let reads=0
@@ -196,6 +196,20 @@ function issuedScenario(){
     ownerId:sales.actorId,amountJpy:20,confirmed:true}])
   return {...s,read,issued,live,costIssue,signature:signed.costIssue,reads:()=>reads}
 }
+
+test('G07/K05 管理者の閲覧期限に達したら、発行元の通知前でも集計済みの採算を渡さない',async t=>{
+  const s=issuedScenario()
+  const {accessUntilMs}=s.issued
+  let now=accessUntilMs-1
+  t.mock.method(Date,'now',()=>now)
+  const posting=await s.read()
+  posting.confirm()
+  assert.doesNotMatch(JSON.stringify(posting),/accessUntilMs/)
+  now=accessUntilMs
+  assert.equal(s.issued.invalidated.aborted,false)
+  assert.throws(posting.confirm)
+  await assert.rejects(s.read())
+})
 
 test('G07 再注文の発注が照合中に差し替わるか取り消されたら、原価発行が有効でも保留',async()=>{
   const {records,issued,statement,reads}=issuedScenario()
@@ -253,6 +267,7 @@ test('G05/G07/K08 経理の発行原価・受注・営業の成約と集客費�
   assert.throws(current.confirm)
   const changes:Record<string,(row:typeof s)=>void>={
     missing:r=>{r.records.issuedCosts=null},
+    noDeadline:r=>{Reflect.deleteProperty(r.issued,'accessUntilMs')},
     unlinkedReferral:r=>{r.sale.link.term_revision=1;r.sale.link.referral_check='verify'},
     unknown:r=>{r.records.issuedCosts=async()=>null},
     unattributed:r=>{delete r.records.attribution},

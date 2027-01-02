@@ -175,7 +175,7 @@ test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で
     async issuedCosts(){
       if(revoke)stop.abort()
       return {...scope,directorId:director.actorId,ownerId:sales.actorId,saleRevision:5,evidenceId:id(974),
-        revision:1,currency:'JPY',tax:'excluded',invalidated:issuedStop.signal,
+        revision:1,currency:'JPY',tax:'excluded',accessUntilMs:Date.now()+60000,invalidated:issuedStop.signal,
         lines:[{orderId:id(975),quoteId:line.quote_id,priceRevision:line.price_revision,costJpy:1800,state:'confirmed'}]}
     },
   }}
@@ -187,6 +187,13 @@ test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で
   grant.companyId=companyId
   const view=await read(dealId)
   assert.equal(view.state,'matched')
+  assert.ok(view.displayForMs>0&&view.displayForMs<=60000)
+  assert.ok(!('accessUntilMs' in view))
+  function sameDisplay(next:typeof view){
+    assert.equal(next.state,'matched')
+    assert.ok(next.displayForMs>0&&next.displayForMs<=60000)
+    assert.deepEqual(next,{...view,displayForMs:next.displayForMs})
+  }
   assert.deepEqual(view.attribution,{basis:'signed',medium:'web',wonOn})
   assert.deepEqual(view.actual,{bookedJpy:2533,returnedNetJpy:0,caseMinutes:30,
     grossProfitJpy:733,acquisitionJpy:172,contributionJpy:561})
@@ -219,7 +226,7 @@ test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で
   const native=bindCampaignEdition(published,records,service,assignment)
   assert.ok(native)
   const joined=createCampaignCase(async()=>({...grant,source:{...source,records,outcome:native.outcome}}),login)
-  assert.deepEqual(await joined(dealId),view)
+  sameDisplay(await joined(dealId))
   otherMedium=true
   assert.deepEqual(await joined(dealId),hold)
   assert.ok(measurement>1)
@@ -268,7 +275,7 @@ test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で
   const credited=await seller()
   assert.ok(credited.status==='observed'&&credited.shares?.[0].stage==='paid'&&!credited.canPay)
   assert.doesNotMatch(JSON.stringify(credited),/Jpy|partnerId|receiptId|contractId/)
-  assert.deepEqual(await report(dealId),view)
+  sameDisplay(await report(dealId))
   available=false
   assert.equal((await seller()).status,'hold')
   assert.deepEqual(await report(dealId),hold)
@@ -320,7 +327,7 @@ test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で
   payment.ownerId=sales.actorId
   await withdrawn(()=>issuedStop.abort())
   issuedStop=new AbortController()
-  assert.deepEqual(await read(dealId),view)
+  sameDisplay(await read(dealId))
   const issued=source.outcome.issuedCosts
   source.outcome.issuedCosts=null
   assert.deepEqual(await read(dealId),hold)

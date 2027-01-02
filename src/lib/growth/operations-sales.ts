@@ -155,10 +155,10 @@ async function salesTask(resolve:CaseSource,session:Session,deal:Deal,
   const {find,previousFollow}=runtime.storage.registry
   const workflow=createSalesWorkflow(runtime,login)
 
-  // Prefer the actual current ticket over a previous follow. A missing
-  // receipt for a registered assignment is never a reason to go back.
+  // Both views follow the current ticket. Only the wording of a verified
+  // previous follow differs. A missing receipt never reopens older work.
   const load=async(tx:Transaction)=>{
-    const active=summary?await find(tx,actor,dealId):null
+    const active=await find(tx,actor,dealId)
     if(active)return {original:active,receipt:await draftReceipt(tx,active),current:true} as const
     const previous=source&&await previousFollow?.(tx,actor,dealId)
     return previous?{original:previous,receipt:null,current:false} as const:null
@@ -213,6 +213,10 @@ async function salesTask(resolve:CaseSource,session:Session,deal:Deal,
     }
     if(live.aborted||!await login())return operationsHold('changed')
     if(contact&&(!contact.current()||!await contact.reread()||!await login()||!contact.current()))
+      return operationsHold('changed')
+    // A new admission can supersede the saved follow without another #9
+    // revision while its queue date and consent are being read.
+    if(!first.current&&stableRecord(await db.transaction(load))!==stableRecord(first))
       return operationsHold('changed')
     requireActive(...grants)
     if(live.aborted||runtime.policy.disabled!==false||source&&(source.current!==current||

@@ -64,7 +64,7 @@ export type CampaignCaseResolver=(login:Login,dealId:string,assignment:Readonly<
   confirm():Promise<void>
 }>|null>
 type Matched=Extract<Awaited<ReturnType<typeof readCampaignDisplay>>,{state:'matched'}>
-export type CampaignCaseDisplay={state:'hidden'}|{state:'hold'}|Omit<Matched,'companyId'>
+export type CampaignCaseDisplay={state:'hidden'}|{state:'hold'}|(Omit<Matched,'companyId'>&{displayForMs:number})
 
 const hidden={state:'hidden'} as const
 
@@ -90,8 +90,13 @@ export async function caseCampaign(dealId:string,actor:string,source:CampaignSum
     if(!desk)return hidden
     let current:(()=>boolean)|undefined
     const view=await desk.summary(check=>{current=check})
-    if(!sameAssignment(before,await assigned(await identify(),dealId)))return hidden
-    return current&&!current()?hidden:view
+    const received=performance.now()
+    if(!sameAssignment(before,await assigned(await identify(),dealId))||current&&!current())return hidden
+    if(view.state!=='matched')return view
+    if(!Number.isSafeInteger(view.displayForMs))return hidden
+    const remaining=view.displayForMs-Math.ceil(performance.now()-received)
+    // Never exceed the browser's signed timer limit, even for a long grant.
+    return remaining>0?{...view,displayForMs:Math.min(remaining,2_147_483_647)}:hidden
   }catch{return hidden}
 }
 
@@ -121,7 +126,11 @@ export function createCampaignCase(resolve:CampaignCaseResolver|null,identify=st
         return current
       }
       let evidence:(()=>boolean)|undefined
-      const result=source&&await readCampaignDisplay(dealId,source,sameLogin,check=>{evidence=check})
+      let until:number|undefined
+      const result=source&&await readCampaignDisplay(dealId,source,sameLogin,(check,deadline)=>{
+        evidence=check
+        until=deadline
+      })
       if(!active())return hidden
       await grant.confirm()
       const final=await assigned(await sameLogin(),dealId)
@@ -135,7 +144,11 @@ export function createCampaignCase(resolve:CampaignCaseResolver|null,identify=st
       const {period,measurement,attribution,actual,costs}=result
       if(attribution.medium!=='web')return hold
       const {media,production,referral,appointment,closing}=costs
-      return {state:'matched',period,measurement,attribution,actual,estimate:null,
+      // Only a duration for hiding the result crosses the server boundary.
+      if(until===undefined)return hidden
+      const displayForMs=until-Date.now()
+      if(!Number.isSafeInteger(displayForMs)||displayForMs<=0)return hidden
+      return {state:'matched',displayForMs,period,measurement,attribution,actual,estimate:null,
         costs:{media,production,referral,...(appointment?{appointment}:{}),...(closing?{closing}:{})}}
     }catch{return hidden}
   }

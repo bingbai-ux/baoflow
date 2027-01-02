@@ -29,6 +29,7 @@ function example(){
     eventReads:0,observe:()=>{},company:lead.clientId as string,owner:owner as string,actor:owner as string,unresolved:false,stop:false,history:true,
     dealId,current:false,receipt:true,jobId:'41',opening:target.requestId,revision:version,cases:1,available:true,
     handed:true,proof:true,scheduleId:scheduleId as string|null,scheduled:dueOn,evidenceVersion:1,readSchedule:false,afterSchedule:()=>{},
+    duringIntake:()=>{},
     reads:0,snapshots:0,origins:0,channel:'assisted',source:'web',linked:lead.leadId as string,changed:()=>{},unexpected:[] as string[]}
   const client=createClient('https://operations.invalid','synthetic',{
     accessToken:async()=>null,global:{async fetch(input){
@@ -45,7 +46,10 @@ function example(){
       }
       if(table==='phase1_followup_review'||table==='factory_purchase_orders')
         return Response.json([],{headers:{'Content-Range':'*/0'}})
-      if(table==='phase1_lead_growth')return Response.json(decision)
+      if(table==='phase1_lead_growth'){
+        state.duringIntake()
+        return Response.json(decision)
+      }
       // A POST RPC with maybeSingle returns the one row, unlike a table GET.
       if(table==='sales_lead_companies_v1')return Response.json({id:lead.clientId})
       if(table==='phase1_lead_evidence')return Response.json({leadVersion:state.revision,revision:state.evidenceVersion,
@@ -236,6 +240,31 @@ test('担当外・別案件・元履歴欠測・照会中の停止と移管で�
 
 const guidance={status:'review',canContact:false,canSend:false,canOrder:false,reminder:null}
 const link={party:'us',path:'/leads/'+lead.leadId}
+
+test('営業本人も現行受付を優先。受付記録が欠けても前回の予定に戻らない',async()=>{
+  const f=example()
+  f.state.current=true
+  assert.deepEqual(await f.read(),{...guidance,next:{...link,reason:'原稿の準備中',
+    action:'同じ受付の状況を確認してください'}})
+  f.state.receipt=false
+  const result=await f.read()
+  assert.equal(result.status,'hold')
+  assert.equal(result.next,null)
+  assert.equal(f.state.readSchedule,false)
+  assert.deepEqual(f.state.unexpected,[])
+})
+
+test('前回の予定と相談の許可を照合中に新しい受付ができたら、本人・案件とも再照会まで保留',async()=>{
+  for(const route of ['read','assigned'] as const){
+    const f=example()
+    f.state.duringIntake=()=>{if(f.state.readSchedule)f.state.current=true}
+    const result=await f[route]()
+    assert.equal(f.state.current,true)
+    assert.equal(result.status,'hold')
+    assert.equal(result.next,null)
+    assert.deepEqual(f.state.unexpected,[])
+  }
+})
 
 test('案件の主操作は1つ。引継ぎ優先、解消後だけ同じ受付の予定を示し、自由記述は渡さない',async()=>{
   const f=example()

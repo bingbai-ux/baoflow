@@ -1460,6 +1460,11 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   assert.equal((await reopened.inbox.brief(dealId)).intake.permission,'allowed')
   assert.deepEqual(await reopened.caseTask(dealId),{...safe,note:'社内引取済み。送信・到達は未確認',
     action:'案件の連絡記録を確認してください',dueOn:null})
+  const nextWork=session=>{
+    const {createOperationsInbox}=require('../src/lib/growth/operations-inbox.ts')
+    const {bindSalesOperation}=require('../src/lib/growth/operations-sales.ts')
+    return createOperationsInbox({sales:bindSalesOperation(resolveSales)},session.identify).next(dealId)
+  }
   let readContact,attributions=0
   if(salesAssigned){
     assert.deepEqual(await submit(reentry,receiptState,null),{state:'receipts',handoff:handoffId,
@@ -1493,11 +1498,14 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
     const {createOperationsInbox}=require('../src/lib/growth/operations-inbox.ts')
     const operations=await createOperationsInbox({},reentry.identify).next(dealId)
     const summary=await caseNext(reentry)
+    const personal=await nextWork(reentry)
+    assert.deepEqual(personal,summary)
     if(operations.status==='clear'){
       // A closed shape keeps draft text, personal details and actual costs out.
       assert.deepEqual(summary,{...safe,canSend:false,status:'review',reminder:null,next:{
         party:'us',path:'/leads/'+lead.leadId,reason:'社内引取済み。送信・到達は未確認',
         action:'案件の連絡記録を確認してください'}})
+      console.log('PASS sales handoff / original owner sees the current intake before scheduling. No dispatch or delivery inferred.')
       step='case / a handed draft and an empty attributed history never establish dispatch'
       const {createCaseNext}=require('../src/lib/growth/operations-sales.ts')
       const read=createCaseNext(resolveContact,reentry.identify)
@@ -1696,15 +1704,9 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   assert.deepEqual(history.data,[{request_id:used,actor_id:sales.actorId,owner_id:sales.actorId,
     deal_id:null,version:revision,next_action:form.nextAction,due_on:form.dueOn}])
   assert.deepEqual(await submit(fresh,lookup),entry)
-  const nextWork=()=>{
-    const {createOperationsInbox}=require('../src/lib/growth/operations-inbox.ts')
-    const {bindSalesOperation}=require('../src/lib/growth/operations-sales.ts')
-    const sales=bindSalesOperation(resolveSales)
-    return createOperationsInbox({sales},fresh.identify).next(dealId)
-  }
   if(salesAssigned){
     step='case / fresh owner sees the recorded action and date on the original enquiry'
-    const personal=await nextWork()
+    const personal=await nextWork(fresh)
     assert.deepEqual(personal,{...safe,canSend:false,status:'review',reminder:null,
       next:{party:'us',action:form.nextAction,dueOn:form.dueOn,zone:'Asia/Tokyo',
         path:'/leads/'+lead.leadId,reason:'営業担当が記録した次の対応'}})
@@ -1763,7 +1765,7 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
     assert.deepEqual(await readContact(fresh),denied)
     assert.equal(attributions,beforeRead)
     const stopped={...safe,canSend:false,status:'hold',reason:'changed',next:null,reminder:null}
-    assert.deepEqual(await nextWork(),stopped)
+    assert.deepEqual(await nextWork(fresh),stopped)
     assert.deepEqual(await caseNext(fresh),stopped)
     step='case / only the ordinary owner page distinguishes an explicit shared-contact stop'
     assert.deepEqual(await ordinary(fresh),{...stopped,reason:'stopped',section:{kind:'contact-stopped'}})

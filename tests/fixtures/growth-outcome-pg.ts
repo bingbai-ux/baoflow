@@ -360,7 +360,7 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
         lines:[{...statement.lines[0],costJpy:1800}]}
       const issued={directorId,ownerId,companyId,ref:structuredClone(ref),period:structuredClone(period),
         evidenceId:costId,revision:1,statementRevision:2,saleRevision:2,invoiceRevision,currency:'JPY',tax:'excluded',
-        invalidated:issue.signal,lines:[{orderId:randomUUID(),quoteId:quote,priceRevision:price_revision,
+        accessUntilMs:Date.now()+3600000,invalidated:issue.signal,lines:[{orderId:randomUUID(),quoteId:quote,priceRevision:price_revision,
           costJpy:1800,state:'confirmed'}]} as const
       const publisher=production.issued
       let published:Issued|undefined
@@ -596,8 +596,13 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
                 return actual?.actor===actor?actual:null
               }
               const result=await session.summary(identify,publish,media,partnerEvidence)
-              assert.deepEqual(result,actor!==directorId||authorized.aborted?
-                {state:'hidden'}:available?expected:{state:'hold'})
+              if(actor!==directorId||authorized.aborted)assert.deepEqual(result,{state:'hidden'})
+              else if(!available)assert.deepEqual(result,{state:'hold'})
+              else{
+                assert.equal(result.state,'matched')
+                assert.ok(result.displayForMs>0&&result.displayForMs<=3600000)
+                assert.deepEqual(result,{...expected,displayForMs:result.displayForMs})
+              }
               return result
             }
             await showCase(read,event=>{

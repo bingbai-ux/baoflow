@@ -3,7 +3,6 @@
 import { dateInJapan } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
-import type { KeepCampaignCheck } from './campaign-case'
 import { campaignRecordCheck, type CampaignRecords } from './campaign-records'
 import type { CaseCreativeStore } from './case-creative'
 import type { CreativeApprovalReader } from './creative-approval'
@@ -27,6 +26,7 @@ const hold={state:'hold',observation:null,costs:null,canPublish:false,canContact
   canSpend:false,canOrder:false,canApprove:false} as const
 
 type Matched=Extract<Awaited<ReturnType<ReturnType<typeof createCaseCreativeHandoff>['reconcile']>>,{state:'matched'}>
+type KeepDisplay=(current:()=>boolean,accessUntilMs:number)=>void
 type Evidence={
   statement?:Pick<NonNullable<Awaited<ReturnType<OutcomeRecords['accounting']['statement']>>>,'partner'|'costIssue'>
   selected?:Pick<NonNullable<Awaited<ReturnType<OutcomeRecords['history']>>>['cases'][number],'contracts'|'outcome'>
@@ -36,7 +36,7 @@ type Evidence={
 // One case read. The ordinary handoff verifies both the current manager
 // and the placement before consulting any media, accounting or fee source.
 async function readSelected<T>(dealId:string,source:CampaignOutcomeSource|null,identify:typeof staffForLeads,
-  present:(result:Matched,scope:Selection,evidence:Evidence)=>T,keep?:KeepCampaignCheck){
+  present:(result:Matched,scope:Selection,evidence:Evidence)=>T,keep?:KeepDisplay){
   try{
     if(typeof window!=='undefined'||!source||!canonicalId(dealId))return hold
     const {store,records,outcome,approval,assets}=source
@@ -66,6 +66,15 @@ async function readSelected<T>(dealId:string,source:CampaignOutcomeSource|null,i
       if(keep&&row)checks.push(campaignRecordCheck(row))
       return row
     }
+    // Keep only the earliest deadline checked by the accounting owner.
+    // It can shorten an open display, never authorize a new read.
+    let until:number|undefined
+    const readIssue:typeof issuedCosts=async(...args)=>{
+      if(!current())return null
+      const row=await issuedCosts(...args)
+      if(row)until=until===undefined?row.accessUntilMs:Math.min(until,row.accessUntilMs)
+      return current()?row:null
+    }
     const evidence:Evidence={}
     let placement:(()=>void)|undefined
     let posting:(()=>void)|undefined
@@ -82,7 +91,7 @@ async function readSelected<T>(dealId:string,source:CampaignOutcomeSource|null,i
             return history
           }}
         },
-        get issuedCosts(){return current()?issuedCosts:null},
+        get issuedCosts(){return current()?readIssue:null},
         async signedConversion(...args){return retain(await signed(...args))},
         get exclusion(){return current()?exclusion:null},
         async revision(actor,id,range){
@@ -133,13 +142,14 @@ async function readSelected<T>(dealId:string,source:CampaignOutcomeSource|null,i
     if(!current()||result.state!=='matched'||!placement||!posting)return hold
     const verify=placement,confirm=posting
     confirm()
+    if(until===undefined||!Number.isSafeInteger(until)||until<=Date.now())return hold
     keep?.(()=>{
       if(!current())return false
       verify()
       confirm()
       for(const check of checks)check()
       return true
-    })
+    },until)
     return present(result,scope,evidence)
   }catch{return hold}
 }
@@ -181,6 +191,6 @@ function display({observation,costs}:Matched,{companyId,period}:Selection,{state
       production:split(costs.productionJpy,costs.additionalProductionJpy),referral,...support}} as const
 }
 
-export function readCampaignDisplay(dealId:string,source:CampaignOutcomeSource|null,identify=staffForLeads,keep?:KeepCampaignCheck){
+export function readCampaignDisplay(dealId:string,source:CampaignOutcomeSource|null,identify=staffForLeads,keep?:KeepDisplay){
   return readSelected(dealId,source,identify,display,keep)
 }

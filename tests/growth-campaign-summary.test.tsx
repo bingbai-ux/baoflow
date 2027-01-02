@@ -4,10 +4,10 @@ import { buildSync } from 'esbuild'
 import { chromium } from '@playwright/test'
 import type { CampaignSummaryView } from '../src/components/growth/campaign-summary'
 
-type Matched=Extract<CampaignSummaryView,{state:'matched'}>
+type Matched=Extract<CampaignSummaryView,{state:'matched'}>&{displayForMs:number}
 const from='2027-01-02',through='2027-01-04'
 const current:Matched={
-  state:'matched',period:{from,through},attribution:{basis:'signed',medium:'web',wonOn:'2027-01-03'},
+  state:'matched',displayForMs:60_000,period:{from,through},attribution:{basis:'signed',medium:'web',wonOn:'2027-01-03'},
   measurement:{executedOn:from,observedOn:through,impressions:28,clicks:2,visits:2,discussions:0},
   actual:{bookedJpy:2533,returnedNetJpy:118,caseMinutes:30,grossProfitJpy:733,acquisitionJpy:172,contributionJpy:561},
   estimate:null,costs:{media:{additionalJpy:100,inGrossJpy:0},production:{additionalJpy:12,inGrossJpy:8},
@@ -35,8 +35,8 @@ test('案件別の採算は照会中に古い金額を隠し、内訳と本体�
         document.body.dataset.reads=String(n)
         window.addEventListener('reply-'+n,e=>resolve(e.detail),{once:true})
       })
-      window.addEventListener('ledger',()=>flushSync(()=>root.render(
-        <div id="case-info"><details open><summary>案件情報</summary><CampaignLedger lookupAction={read}/></details></div>
+      window.addEventListener('ledger',e=>flushSync(()=>root.render(
+        <div id="case-info"><details open><summary>案件情報</summary><CampaignLedger lookupAction={e.detail==='switch'?()=>read():read}/></details></div>
       )))
       window.addEventListener('display',e=>flushSync(()=>root.render(
         <CampaignSummary initial={e.detail} lookupAction={lookup}/>
@@ -160,6 +160,83 @@ test('案件別の採算は照会中に古い金額を隠し、内訳と本体�
       assert.equal(await reads(),'7')
       await reply(7,{state:'hidden'})
       assert.equal(await section.locator('.impact-case').count(),0)
+    })
+    await t.test('閲覧期限は照会待ちを含み、内訳でも延長しない。失効と案件切替後に旧応答は戻らない',async()=>{
+      // Simulate elapsed time in this isolated page only.
+      await page.clock.install({time:'2027-01-02T01:00:00Z'})
+      await page.clock.pauseAt('2027-01-02T01:01:00Z')
+      const reads=async()=>Number(await page.locator('body').getAttribute('data-reads'))
+      const enter=async()=>{
+        const id=await reads()+1
+        await send('pagehide',null)
+        await send('pageshow',null)
+        assert.equal(await reads(),id)
+        return id
+      }
+      const absent=async()=>{
+        assert.equal(await page.locator('.impact-case,dialog').count(),0)
+        assert.doesNotMatch(await section.innerText(),/円|照合済み/)
+      }
+      const details=async()=>{
+        await button.evaluate(node=>(node as HTMLButtonElement).click())
+        return reads()
+      }
+      const start=await enter()
+      await page.clock.runFor(300)
+      await send('reply-'+start,{...current,displayForMs:1000})
+      await button.waitFor()
+      const detail=await details()
+      await send('reply-'+detail,corrected)
+      await dialog.waitFor()
+      await page.clock.runFor(699)
+      assert.equal(await section.locator('.impact-value').textContent(),'609円')
+      await page.clock.runFor(1)
+      await absent()
+      await send('pageshow',null)
+      assert.equal(await reads(),detail)
+
+      await send('reply-'+await enter(),current)
+      await button.waitFor()
+      const shorter=await details()
+      await page.clock.runFor(40)
+      await send('reply-'+shorter,{...corrected,displayForMs:100})
+      await dialog.waitFor()
+      await page.clock.runFor(60)
+      await absent()
+
+      await send('reply-'+await enter(),{...current,displayForMs:100})
+      await button.waitFor()
+      const late=await details()
+      await page.clock.runFor(100)
+      await absent()
+      await send('reply-'+late,corrected)
+      await absent()
+      assert.equal(await reads(),late)
+
+      const previous=await enter()
+      await send('ledger','switch')
+      assert.equal(await reads(),previous+1)
+      await send('reply-'+previous,corrected)
+      await absent()
+      await page.clock.runFor(100)
+      await send('reply-'+(previous+1),{...current,displayForMs:100})
+      await absent()
+      for(const displayForMs of [undefined,0,2_147_483_648]){
+        await send('reply-'+await enter(),{...current,displayForMs})
+        await absent()
+      }
+      await send('ledger',null)
+      const original=await reads()
+      await send('reply-'+original,current)
+      await button.waitFor()
+      await send('ledger','switch')
+      await absent()
+      await send('ledger',null)
+      assert.equal(await reads(),original+2)
+      await send('reply-'+(original+1),corrected)
+      await absent()
+      await send('reply-'+(original+2),current)
+      await button.waitFor()
     })
   }finally{await browser.close()}
 })

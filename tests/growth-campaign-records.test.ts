@@ -193,7 +193,7 @@ async function issuedCampaign(costJpy:number,basis?:'additional'|'inGross'){
       assert.deepEqual([actor,target],[director,scope])
       costs++
       return {directorId:director.actorId,ownerId:sales.actorId,companyId,ref:original,period,invoiceRevision,
-        statementRevision:1,saleRevision:5,evidenceId:id(974),revision:1,currency:'JPY',tax:'excluded',
+        statementRevision:1,saleRevision:5,evidenceId:id(974),revision:1,currency:'JPY',tax:'excluded',accessUntilMs:Date.now()+60000,
         invalidated:new AbortController().signal,lines:[{orderId:id(975),quoteId:line.quote_id,
           priceRevision:line.price_revision,costJpy,state:'confirmed'}]}
     },

@@ -62,33 +62,65 @@ function summary(source:CampaignSummaryView):Panel{
 // prefetched HTML or restore a previous view from browser history.
 export function CampaignLedger({lookupAction}:Pick<Props,'lookupAction'>){
   const marker=useRef<HTMLSpanElement>(null)
-  const [view,show]=useState<CampaignSummaryView|null>(null)
+  const [view,show]=useState<(Props&{source:Props['lookupAction']})|null>(null)
   useEffect(()=>{
     const ledger=marker.current?.closest('details')
     if(!ledger)return
     const info=ledger.closest('#case-info')
     let generation=0,open=false
+    let timer:number|undefined
+    function clearExpiry(){
+      if(timer!==undefined)window.clearTimeout(timer)
+      timer=undefined
+    }
     function discard(){
       generation++
+      clearExpiry()
       show(null)
     }
     function hide(){
       open=false
       discard()
     }
+    // Keep the current opening consumed. A duplicate pageshow cannot
+    // initiate a read while the revoked ledger is still on screen.
+    const invalidate=()=>flushSync(discard)
+    const showing=()=>ledger.open&&!info?.hasAttribute('hidden')&&!document.hidden
     const sync=()=>{
-      const visible=ledger.open&&!info?.hasAttribute('hidden')&&!document.hidden
+      const visible=showing()
       if(open===visible)return
       if(!visible){hide();return}
       open=true
       const key=++generation
-      void lookupAction().then(data=>{
-        if(generation===key)show(data)
-      },()=>{if(generation===key)show({state:'hidden'})})
+      let deadline=Infinity
+      const hidden={state:'hidden'} as const
+      async function read():Promise<CampaignSummaryView>{
+        const start=performance.now()
+        if(key!==generation||!showing()||!(start<deadline))return hidden
+        const data=await lookupAction()
+        if(key!==generation||!showing())return hidden
+        const now=performance.now()
+        if(!(now>=start&&now<deadline)){invalidate();return hidden}
+        if(data.state!=='matched')return data
+        // Charge the entire request to the server's remaining allowance.
+        // Details may shorten, never renew, the current opening. Reject
+        // missing durations and values outside the browser timer range.
+        const ttl='displayForMs' in data?data.displayForMs:null
+        if(typeof ttl!=='number'||!Number.isSafeInteger(ttl)||ttl<=0||ttl>2_147_483_647){
+          invalidate()
+          return hidden
+        }
+        deadline=Math.min(deadline,start+ttl)
+        const remaining=Math.floor(deadline-now)
+        if(remaining<=0){invalidate();return hidden}
+        clearExpiry()
+        timer=window.setTimeout(()=>{if(key===generation)invalidate()},remaining)
+        return data
+      }
+      void read().then(initial=>{
+        if(generation===key)show({initial,lookupAction:read,source:lookupAction})
+      },()=>{if(generation===key)show(null)})
     }
-    // Keep the current opening consumed. In particular, a duplicate pageshow
-    // cannot initiate a read while the revoked ledger is still on screen.
-    const invalidate=()=>flushSync(discard)
     const leave=()=>flushSync(hide)
     const visible=()=>{if(document.hidden)leave();else sync()}
     const watch=new MutationObserver(sync)
@@ -100,7 +132,9 @@ export function CampaignLedger({lookupAction}:Pick<Props,'lookupAction'>){
     window.addEventListener('pageshow',sync)
     sync()
     return ()=>{
-      generation++
+      // A different lookup may temporarily replace this one and switch
+      // back before replying. Forget the old value as well as its timer.
+      discard()
       watch.disconnect()
       document.removeEventListener('visibilitychange',visible)
       window.removeEventListener(invalidationEvent,invalidate)
@@ -108,7 +142,8 @@ export function CampaignLedger({lookupAction}:Pick<Props,'lookupAction'>){
       window.removeEventListener('pageshow',sync)
     }
   },[lookupAction])
-  return <><span hidden ref={marker}/>{view&&<CampaignSummary initial={view} lookupAction={lookupAction}/>}</>
+  return <><span hidden ref={marker}/>{view?.source===lookupAction&&
+    <CampaignSummary initial={view.initial} lookupAction={view.lookupAction}/>}</>
 }
 
 export function CampaignSummary({initial,lookupAction}:Props){

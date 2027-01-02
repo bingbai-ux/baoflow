@@ -22,7 +22,7 @@ const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
 // the issue revision distinct from the statement and the sales revision.
 type Issue=Readonly<{companyId:string;evidenceId:string;revision:number;saleRevision:number;ownerId:string}>
 export type ReadIssuedOrderCosts=(actor:StaffScope,target:Selection & Pick<Issue,'companyId'>)=>
-  Promise<(OrderCostResult & Issue)|null>
+  Promise<(OrderCostResult & Issue & Readonly<{accessUntilMs:number}>)|null>
 
 function scoped(result:OrderCostResult,director:StaffScope,target:Selection){
   requireActive(result.invalidated)
@@ -46,7 +46,11 @@ export async function confirmIssuedCosts(read:ReadIssuedOrderCosts,actor:StaffSc
     result.revision===issue.revision&&result.saleRevision===issue.saleRevision&&result.ownerId===issue.ownerId&&
     lines.length&&lines.length===result.lines.length)
   scoped(result,actor,target)
-  const {invalidated}=result,stamp=stableRecord(result)
+  // This private read may finish before the rest of the campaign. Keep
+  // the issuer's exclusive deadline until the last disclosure check.
+  const {invalidated,accessUntilMs}=result,stamp=stableRecord(result)
+  const active=()=>Number.isSafeInteger(accessUntilMs)&&Date.now()<accessUntilMs
+  check(active())
   const quotes=new Map(lines.map(line=>[line.quote_id,line]))
   const orders=new Set<string>()
   for(const item of result.lines){
@@ -59,7 +63,7 @@ export async function confirmIssuedCosts(read:ReadIssuedOrderCosts,actor:StaffSc
   check(!quotes.size)
   const confirm=()=>{
     requireActive(invalidated)
-    check(result.invalidated===invalidated&&stamp===stableRecord(result))
+    check(result.invalidated===invalidated&&stamp===stableRecord(result)&&active())
   }
   // A PO can be replaced or cancelled without revoking this publication.
   // Reopen it as the seller, never passing an issuer ID or cost to sales.
