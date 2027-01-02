@@ -24,6 +24,21 @@ begin
              new.created_by,new.purchase_order_id,new.deal_id,new.client_id)
         or (old.status='cancelled' and new.status<>'cancelled')
       then raise exception 'PARTIAL_INBOUND_ORIGINAL'; end if;
+      return new;
+    end if;
+  end if;
+
+  -- The existing RPC takes this same order lock before checking a receipt.
+  -- A new ordinary plan must not join a PO which already uses the reviewed
+  -- method. A cancelled receipt does not change the method. In the opposite
+  -- order, partial_inbound_previous checks every prior row (including cancelled).
+  -- This identifies a recorded choice only, not a rule for the FIRST booking.
+  if new.shipment_no is not null and new.shipment_no not like 'IB-P1-%' then
+    if new.purchase_order_id is not null then
+      perform pg_advisory_xact_lock(hashtextextended('factory_inbound:'||new.purchase_order_id::text,0));
+      if exists (select 1 from public.inbound_shipments
+          where purchase_order_id=new.purchase_order_id and shipment_no like 'IB-P1-%')
+      then raise exception 'PARTIAL_INBOUND_METHOD'; end if;
     end if;
     return new;
   end if;
@@ -235,10 +250,11 @@ revoke all on function bao_stock.partial_inbound_lock(),
   bao_stock.partial_inbound_check() from public,anon,authenticated;
 
 create trigger a_partial_inbound_header before insert on public.inbound_shipments
-  for each row when (new.shipment_no is null or new.shipment_no like 'IB-P1-%')
+  for each row when (new.purchase_order_id is not null or new.shipment_no is null or new.shipment_no like 'IB-P1-%')
   execute function bao_stock.partial_inbound_lock();
 create trigger a_partial_inbound_original before update on public.inbound_shipments
-  for each row when (old.shipment_no like 'IB-P1-%' or new.shipment_no like 'IB-P1-%')
+  for each row when (old.shipment_no like 'IB-P1-%' or new.shipment_no like 'IB-P1-%'
+    or old.purchase_order_id is distinct from new.purchase_order_id)
   execute function bao_stock.partial_inbound_lock();
 create constraint trigger partial_inbound_complete after insert on public.inbound_shipments
   deferrable initially deferred for each row when (new.shipment_no like 'IB-P1-%')

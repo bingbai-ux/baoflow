@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { bindPartialInbound, type PartialInboundInput } from '../src/lib/actions/partial-inbound'
+import { bindPartialInbound, preparePartialInbound, type PartialInboundInput } from '../src/lib/actions/partial-inbound'
 
 const id = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0')
 const scope = { actorId: id(1), clientId: id(2), dealId: id(3), orderId: id(4), requestKey: id(5) }
@@ -65,7 +65,7 @@ function fixture(input: unknown = structuredClone(first), requestKey = scope.req
       return state.receipt
     },
   })
-  return { ...binding, state, stop, writes, reads }
+  return { ...binding, db, state, stop, writes, reads }
 }
 
 test('初回と実入庫後の次便は選択した1箱を各1回だけ申請、元の受付で確認', async () => {
@@ -142,5 +142,40 @@ test('旧入力・別受付・余分な日付・元品目なし・検品残12へ
     const f = fixture({ ...first, ...change })
     assert.deepEqual(await f.submit(), held)
     assert.equal(f.reads.length + f.writes.length, 0)
+  }
+})
+
+test('担当発注を1回選ぶと最新の1箱だけを準備。中断・対象変更・確認不能で再入力や新規登録は起こさない', async () => {
+  for (const reason of ['valid','changed','stopped','unconfirmed','other line','prior'] as const) {
+    const f = fixture()
+    const choice = { actorId: scope.actorId, company: scope.clientId, dealId: scope.dealId,
+      orderId: scope.orderId, agreementId: id(6), quoteId: id(15), requestKey: scope.requestKey, quantity: 20,
+      first: null, view: { selected: id(15) } }
+    let checks = 0
+    if (reason === 'prior') f.state.count = 1
+    const candidate = await preparePartialInbound(f.db, choice, f.stop.signal, async (db, selected) => {
+      assert.equal(db, f.db)
+      assert.equal(selected.view.selected, selected.quoteId)
+      checks++
+      if (reason === 'unconfirmed') return { state: 'held' }
+      const input = structuredClone(first)
+      if (reason === 'other line') input.lines[0].expected_quantity = 10
+      return { state: 'prepared', input }
+    }, async () => f.state.receipt)
+    if (reason === 'other line' || reason === 'unconfirmed') {
+      assert.deepEqual(candidate, held)
+      assert.equal(f.writes.length, 0)
+      continue
+    }
+    assert.equal(candidate.state, 'prepared')
+    assert.deepEqual(candidate.input, first)
+    if (reason === 'stopped') f.stop.abort()
+    if (reason === 'changed') choice.view.selected = id(16)
+    if (reason === 'changed' || reason === 'stopped') f.state.receipt = held
+    const receipt = await candidate.submit()
+    assert.deepEqual(receipt, f.state.receipt)
+    assert.equal(checks, reason === 'valid' ? 2 : 1)
+    assert.deepEqual(await candidate.lookup(), receipt)
+    assert.equal(f.writes.length, reason === 'valid' ? 1 : 0)
   }
 })

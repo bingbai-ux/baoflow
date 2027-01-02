@@ -34,6 +34,7 @@ type Selection = Readonly<{
   requestKey: string
   input: unknown
   stopped: AbortSignal
+  stillSelected?: () => boolean
   rebuild: () => Promise<unknown>
   readSubmittedInboundReceipt: (db: SupabaseClient, dealId: string, orderId: string, input: PartialInboundInput) => Promise<unknown>
 }>
@@ -79,7 +80,7 @@ export function bindPartialInbound(db: SupabaseClient, selection: Selection) {
   function unchanged() {
     return actorId === selection.actorId && clientId === selection.clientId && dealId === selection.dealId &&
       orderId === selection.orderId && requestKey === selection.requestKey && stopped === selection.stopped &&
-      isDeepStrictEqual(input, selection.input)
+      (!selection.stillSelected || selection.stillSelected()) && isDeepStrictEqual(input, selection.input)
   }
 
   async function assigned(approved: number) {
@@ -156,4 +157,57 @@ export function bindPartialInbound(db: SupabaseClient, selection: Selection) {
     } catch { return held }
   }
   return { submit: () => perform(true), lookup: () => perform(false) }
+}
+
+type CartonSelection = Readonly<{
+  actorId: string
+  dealId: string
+  company: string
+  orderId: string
+  agreementId: string
+  quoteId: string
+  requestKey: string
+  quantity: number
+  first: null | { shipmentId: string; lineId: string; input: PartialInboundInput }
+}>
+
+// Server only. The caller provides an explicit selection from the order desk.
+// The signed-in purchase reader owns the live review (including packing and QC).
+// No browser-supplied line, receipt ID generator or automatic retry lives here.
+export async function preparePartialInbound<Choice extends CartonSelection>(
+  db: SupabaseClient, choice: Choice, stopped: AbortSignal,
+  readCarton: (client: SupabaseClient, selected: Choice) =>
+    Promise<{ state: 'prepared'; input: PartialInboundInput } | { state: 'held' }>,
+  readSubmittedInboundReceipt: Selection['readSubmittedInboundReceipt'],
+) {
+  try {
+    if (typeof window !== 'undefined' || !(stopped instanceof AbortSignal) || stopped.aborted ||
+        typeof readCarton !== 'function' || typeof readSubmittedInboundReceipt !== 'function') return held
+    const snapshot = structuredClone(choice)
+    const { actorId, dealId, company, orderId, agreementId, quoteId, requestKey, quantity, first } = snapshot
+    if (![actorId, dealId, company, orderId, agreementId, quoteId, requestKey].every(uuid) ||
+        !isInventoryInteger(quantity, 1)) return held
+    if (first !== null && (!uuid(first.shipmentId) || !uuid(first.lineId) || !valid(first.input) ||
+        first.input.request_key === requestKey || first.input.client_id !== company ||
+        first.input.deal_id !== dealId || first.input.purchase_order_id !== orderId ||
+        first.input.partial.agreement_id !== agreementId || first.input.partial.booked !== 0 ||
+        first.input.lines[0].expected_quantity !== quantity)) return held
+    const current = () => !stopped.aborted && isDeepStrictEqual(choice, snapshot)
+    async function rebuild() {
+      if (!current()) return null
+      const draft = await readCarton(db, choice)
+      if (!current() || draft.state !== 'prepared' || !valid(draft.input)) return null
+      const { input } = draft
+      if (input.request_key !== requestKey || input.client_id !== company || input.deal_id !== dealId ||
+          input.purchase_order_id !== orderId || input.partial.agreement_id !== agreementId ||
+          input.lines[0].expected_quantity !== quantity || input.partial.origin_line !== first?.lineId ||
+          (first && input.partial.price_revision !== first.input.partial.price_revision)) return null
+      return structuredClone(input)
+    }
+    const input = await rebuild()
+    if (!input || !current()) return held
+    const service = bindPartialInbound(db, { actorId, dealId, orderId, clientId: company, requestKey,
+      input, stopped, rebuild, readSubmittedInboundReceipt, stillSelected: () => isDeepStrictEqual(choice, snapshot) })
+    return { state: 'prepared', input, ...service } as const
+  } catch { return held }
 }
