@@ -112,6 +112,60 @@ export const warehousePlan=[
   {label:'W-02 予定',booked:40,received:20,unallocated:0},
   {label:'W-02 入庫',booked:40,received:40,unallocated:0},
 ] as const
+
+// One order already has 3 direct shipments and a warehouse booking.
+// The extra report changes the decision on future allocations only.
+export function cartonShortage(){
+  const direct=scopeOf('direct').amount,booked=warehousePlan[1].booked
+  const box=scopeOf('inbound').amount,approved=92
+  const available=approved-direct-booked
+  return {direct,booked,box,approved,available,open:warehousePlan[1].unallocated,short:box-available}
+}
+
+// These are alternative states of the same order. No view action grants
+// clearance, records an inspection or changes the main walk-through.
+export type HandoffScene='short'|'pending'|'report'|'interrupted'|'desk'|'result'|'returned'|'released'
+export function handoffView(scene:HandoffScene,matched:boolean){
+  const review=scene==='short'||scene==='pending'||scene==='report'
+  const actor:Who=review||scene==='desk'||scene==='result'?'運営':'輸出業者'
+  const shortage=cartonShortage()
+  const next=(
+    title:string,detail:string,action:string,destination:HandoffScene|null,
+  )=>({title,detail,action,destination,actor,review,shortage})
+  switch(scene){
+    case 'short':return next('次の1箱に、あと'+shortage.short+'個の承認が必要です',
+      '直送'+shortage.direct+'個と倉庫予定'+shortage.booked+'個を手配済み。次の1箱は、検品の承認数がそろうまで保留です。',
+      '工場が再報告した場面へ','pending')
+    case 'pending':return next('最新の検品報告を確認してください',
+      '工場から100個分の報告が届きました。確認が終わるまで、次の箱の手配を止めています。',
+      '最新の検品報告を見る','report')
+    case 'report':return next('工場が100個を報告しました',
+      '製品写真、梱包写真、検品動画の3点を照合します。報告数はまだ承認されていません。',
+      '配送中の第2便を見る','interrupted')
+    case 'interrupted':return next('受領を記録中に通信が切れました',
+      '運営の配送担当の確認待ちです。結果が分かるまで、受領を入力し直さないでください。',
+      '運営の画面を見る','desk')
+    case 'desk':return next('第2便の受領結果を確認',
+      '輸出担当の入力が届いたか確認します。同じ数量の第1便は別の受付です。',
+      '第2便の元の受付を照合','result')
+    case 'result':return matched?next('元の受付と一致しました',
+      '本人・発注・便・担当区間と内容の一致を確認。入力は保留のままです。',
+      '輸出担当が再び開いた画面へ','returned'):next('受領結果はまだ不明です',
+      '元の受付を特定できません。運営の配送担当が確認を続けます。',
+      '輸出担当が再び開いた画面へ','returned')
+    case 'returned':return matched?next('受領は記録済みです',
+      '再入力は不要です。次の作業は保留の解除をお待ちください。',
+      '別途、保留が解除された場面へ','released'):next('運営の確認待ちです',
+      '受領の入力は保留中です。運営の確認が終わるまで、この便の作業は進められません。',
+      '一致した場合の見本を見る','result')
+    case 'released':
+      if(!matched)throw Error('未確認の便は再開できません')
+      return next('次は輸出許可書の照合です',
+        '運営が受領を確認し、この便の保留が別途解除された例です。受領の入力は済んでいます。',
+        '見本を閉じる',null)
+  }
+}
+
 export const shipmentWork=(id:string)=>({
   inbound:'入庫',request:'出荷依頼',hold:'在庫確保',release:'出庫',
 } as Record<string,string>)[id]

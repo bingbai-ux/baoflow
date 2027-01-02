@@ -2,7 +2,7 @@ import {useEffect, useRef, useState} from 'react'
 import {ArrowLeft,ArrowRight,ChevronRight,Clock3,FileText,History,Mail,
   ListOrdered,Layers,RotateCcw,Store,Factory,Ship,Warehouse,BriefcaseBusiness,Check,AlertCircle} from 'lucide-react'
 import {WorkDialog} from '../../src/components/ui/work-dialog'
-import {display,finalReview,jumps,move,openScene,point,scopeOf,warehousePlan,shipmentWork,stageNames,stepAt,terminal,type Who,type Exercise} from './hq-five-example'
+import {display,finalReview,jumps,move,openScene,point,scopeOf,warehousePlan,shipmentWork,stageNames,stepAt,terminal,handoffView,type HandoffScene,type Who,type Exercise} from './hq-five-example'
 import './hq-five.css'
 
 type Cup={mark:Promise<HTMLImageElement|null>;paint:(canvas:HTMLCanvasElement,mark:HTMLImageElement)=>void}
@@ -91,6 +91,65 @@ function WarehouseReview(){
     </table>
     <small>承認済み{approved}個。入庫予定は在庫に含みません。</small>
   </>
+}
+
+// One optional scene for reviewers. Swapping the simulated result never
+// edits the order, retains input or unlocks another part of the sample.
+function HandoffReview({close}:{close:()=>void}){
+  const [scene,go]=useState<HandoffScene>('short')
+  const [matched,setMatched]=useState(false)
+  const [other,selectOther]=useState(false)
+  const {actor,title,detail,review,action,destination,shortage:s}=handoffView(scene,matched)
+  const phase=review?'検品':scene==='desk'||scene==='result'?'運営の確認':'輸出担当'
+  const comparing=scene==='result'
+  const returned=scene==='returned'
+  const first=other&&(returned||scene==='interrupted')
+  const icon=first||scene==='released'?<Check size={18} aria-hidden/>:<Clock3 size={17} aria-hidden/>
+  const subject=scene==='short'?'QC-01　92個承認済み':review?'QC-02　最新・判断待ち':
+    first?'第1便　D-01　20個・1箱':'第2便　D-02　20個・1箱'
+  const advance=()=>{
+    if(first){selectOther(false);return}
+    if(returned&&!matched)setMatched(true)
+    if(destination)go(destination)
+    else close()
+  }
+  return <WorkDialog title="検品と配送の引き継ぎ" close={close} closeLabel="この例を閉じる">
+    <div className="five-rehearsal five-review-order">
+      <div className="five-review-who"><Badge actor={actor}/><span>紙カップ 350 mL　PO-35</span></div>
+      <div className="five-readback" role="status" aria-atomic="true">
+        <span>{icon}{subject}</span>
+        <strong>{first?'第1便は受領済みです':title}</strong>
+        <p>{first?'第2便の確認に影響されません。第2便だけが保留中です。':detail}</p>
+      </div>
+      {scene==='short'?<Numbers data={[[ '未割当',String(s.open),'個'],['検品承認残',String(s.available),'個'],['次の1箱',String(s.box),'個']]}/>:
+        review?<div className="five-evidence">
+          <b>製造ロット</b><span>L-12　工場報告 100個</span>
+          <b>{scene==='pending'?'待っている作業':'確認資料'}</b>
+          <span>{scene==='pending'?'運営の検品確認':'製品・梱包・検品動画'}</span>
+        </div>:<div className="five-evidence">
+          <b>作業</b><span>中国物流拠点で受領</span>
+          <b>{first?'対象便':scene==='released'?'次の担当':'確認先'}</b>
+          <span>{first?'D-01 のみ':scene==='released'?'輸出担当':'運営の配送担当'}</span>
+        </div>}
+      {comparing&&<div>
+        <small>照合結果の例</small>
+        <div className="five-time" role="group" aria-label="照合結果の例">
+          <button aria-pressed={!matched} onClick={()=>setMatched(false)}>受付が不明</button>
+          <button aria-pressed={matched} onClick={()=>setMatched(true)}>受付が一致</button>
+        </div>
+      </div>}
+      <button type="button" className="work-primary" onClick={advance}>
+        {first?'第2便に戻る':action}{destination&&<ChevronRight aria-hidden/>}
+      </button>
+      <div className="five-review-examples">
+        {scene!=='short'&&<button onClick={()=>{go('short');setMatched(false);selectOther(false)}}>検品から見直す</button>}
+        {scene==='short'&&<button onClick={()=>go('interrupted')}>配送から見る</button>}
+        {(scene==='interrupted'||returned)&&!first&&<button onClick={()=>selectOther(true)}>第1便を確認</button>}
+        {scene==='released'&&<button onClick={()=>{go('interrupted');setMatched(false)}}>配送から見直す</button>}
+      </div>
+      <small>{phase}の見本　実際の保存・通知・解除はありません</small>
+    </div>
+  </WorkDialog>
 }
 
 // A separate rehearsal of the interruption. None of its choices is a
@@ -343,9 +402,12 @@ function Route({index,jump,disabled}:{index:number;jump:(n:number)=>void;disable
   </nav>
 }
 
-function List({index,jump,tryDelivery}:{index:number;jump:(n:number)=>void;tryDelivery:()=>void}){
+function List({index,jump,tryDelivery,tryHandoff}:{index:number;jump:(n:number)=>void;tryDelivery:()=>void;tryHandoff:()=>void}){
   return <div className="five-index">
     <p>場面を選ぶと、その画面の見本を開きます。実際の処理や保存は行いません。</p>
+    <button type="button" className="five-try-delivery" onClick={tryHandoff}>
+      検品と配送の引き継ぎを見る<ChevronRight aria-hidden/>
+    </button>
     <button type="button" className="five-try-delivery" onClick={tryDelivery}>
       配送の通信切れと倉庫の分納を試す<ChevronRight aria-hidden/>
     </button>
@@ -419,12 +481,13 @@ function Guide({state,jump,open}:{state:Exercise;jump:(n:number)=>void;open:()=>
   </div>
 }
 
-type WindowName='history'|'menu'|'confirm'|'recovery'
+type WindowName='history'|'menu'|'confirm'|'recovery'|'handoff'
 const linkStage=(s:Exercise)=>s.unknown?point('release'):s.index
 export default function Five({cup}:{cup:Cup}){
   const resumeExample=typeof window!=='undefined'&&['#recovery','#reopened'].includes(window.location.hash)
+  const reviewExample=typeof window!=='undefined'&&window.location.hash==='#handoff'
   const [state,set]=useState(()=>openScene(resumeExample?'handover':'case'))
-  const [overlay,open]=useState<WindowName|null>(resumeExample?'recovery':null)
+  const [overlay,open]=useState<WindowName|null>(resumeExample?'recovery':reviewExample?'handoff':null)
   const [paused,pause]=useState(()=>typeof window!=='undefined'&&window.location.hash==='#reopened')
   const [lost,interrupt]=useState(false)
   const [confirmed,acknowledge]=useState(false)
@@ -447,7 +510,10 @@ export default function Five({cup}:{cup:Cup}){
   const work=shipmentWork(current.id)
   const issue=unknown||unselected||stale||editing||returning||paused
   const already=completed.includes(current.id)&&!issue&&!end
-  const close=()=>open(null)
+  const close=()=>{
+    if(overlay==='handoff'&&window.location.hash==='#handoff')window.history.replaceState(null,'',window.location.href.split('#')[0])
+    open(null)
+  }
   function update(s:Exercise,byAction=false){
     set(s)
     close()
@@ -586,6 +652,9 @@ export default function Five({cup}:{cup:Cup}){
           {!issue&&next&&<div className="five-handoff">
             <span>{step.id==='direct'?'別便の作業例':step.id==='contract'?'ログインと見積承認後の例':'次の画面'}</span><div><Badge actor={next.owner}/><ChevronRight aria-hidden/>{next.title}</div>
           </div>}
+          {step.id==='review'&&!issue&&<button type="button" className="five-try-delivery" onClick={()=>open('handoff')}>
+            検品と配送の引き継ぎを見る<ChevronRight aria-hidden/>
+          </button>}
           {step.id==='handover'&&!issue&&<button type="button" className="five-try-delivery" onClick={()=>open('recovery')}>
             配送の通信切れと倉庫の分納を試す<ChevronRight aria-hidden/>
           </button>}
@@ -594,7 +663,8 @@ export default function Five({cup}:{cup:Cup}){
       </main>
     </div>
     </div>
-    {overlay==='menu'&&<WorkDialog title="画面一覧" close={close}><List index={index} jump={jump} tryDelivery={()=>open('recovery')}/></WorkDialog>}
+    {overlay==='menu'&&<WorkDialog title="画面一覧" close={close}><List index={index} jump={jump} tryDelivery={()=>open('recovery')} tryHandoff={()=>open('handoff')}/></WorkDialog>}
+    {overlay==='handoff'&&<HandoffReview close={close}/>}
     {overlay==='recovery'&&<InterruptedDelivery close={close} restart={paused?restart:undefined}/>}
     {overlay==='history'&&<WorkDialog title="確認の履歴" close={close}><HistoryPane state={state}/></WorkDialog>}
     {overlay==='confirm'&&<Confirm state={state} submit={submit} cancel={close}/>}

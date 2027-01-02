@@ -256,6 +256,21 @@ body .five-root button.work-primary {white-space:normal;font-size:14px;min-heigh
 .five-readback p{font-size:14px}
 .five-review-examples button{color:var(--active);font-size:13px;font-weight:500;min-height:44px;padding:0 4px}
 .five-rehearsal small{text-align:center}
+.five-review-order .five-readback span{display:flex;gap:7px;align-items:center;font-weight:500;color:var(--active)}
+.five-review-order .five-readback svg{flex:none}
+.five-review-order .five-numbers{padding:0;gap:5px}
+.five-review-order .five-time button{min-height:44px}
+.five-review-order .five-review-examples:has(>:only-child){justify-content:center}
+.five-review-order .five-evidence{grid-template-columns:auto 1fr;gap:5px 12px}
+.five-review-order .five-review-examples{margin:-7px 0}
+.five-review-order .five-evidence span{text-align:right}
+.five-review-order .five-readback strong{font-size:17px;line-height:1.5}
+@media(max-width:360px){
+  .five-review-order .five-readback strong{font-size:15px}
+  .five-review-order .five-evidence{font-size:12px}
+  .five-review-order .five-review-who>span:last-child{font-size:11px}
+  .five-review-order .work-primary{padding-inline:10px}
+}
 @media(max-width:420px){
   .five-rehearsal{padding:14px;gap:10px}
   .five-readback{padding:12px}
