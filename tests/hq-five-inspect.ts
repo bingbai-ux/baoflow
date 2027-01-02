@@ -62,8 +62,11 @@ export async function inspectShipment(page:Page,role:(name:string)=>Promise<void
       const total=20-defective
       const action=recheck?'再検収を記録':'確認した数量を記録'
       if(recheck)await view.getByText('交換・修正分の再検収',{exact:true}).click()
-      const submit=view.getByRole('button',{name:action,exact:true})
-      const form=view.locator('form').filter({has:submit})
+      // has is relative to each candidate form. Including the whole region
+      // in that locator would search for a nested delivery screen.
+      const form=view.locator('form').filter({has:page.getByRole('button',{name:action,exact:true})})
+      const submit=form.getByRole('button',{name:action,exact:true})
+      await expect(form).toHaveCount(1)
       await form.getByLabel(recheck?'再検収日':'実際の受領日').fill(day)
       if(!recheck){
         await form.getByLabel('良品（個）').fill(String(accepted))
