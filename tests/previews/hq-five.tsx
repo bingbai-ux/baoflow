@@ -1,6 +1,6 @@
 import {useEffect, useRef, useState} from 'react'
 import {ArrowLeft,ArrowRight,ChevronRight,Clock3,FileText,History,Mail,
-  ListOrdered,RotateCcw,Store,Factory,Ship,Warehouse,BriefcaseBusiness,Check,AlertCircle} from 'lucide-react'
+  ListOrdered,Layers,RotateCcw,Store,Factory,Ship,Warehouse,BriefcaseBusiness,Check,AlertCircle} from 'lucide-react'
 import {WorkDialog} from '../../src/components/ui/work-dialog'
 import {display,jumps,move,openScene,point,stageNames,stepAt,terminal,type Who,type Exercise} from './hq-five-example'
 import './hq-five.css'
@@ -268,6 +268,7 @@ export default function Five({cup}:{cup:Cup}){
   const [help,explain]=useState(false)
   const [handed,setHanded]=useState(false)
   const [completed,record]=useState<string[]>([])
+  const [resume,remember]=useState(0)
   const [editing,edit]=useState(false)
   const [returned,requestChanges]=useState<string[]>([])
   const title=useRef<HTMLHeadingElement>(null)
@@ -295,43 +296,67 @@ export default function Five({cup}:{cup:Cup}){
   }
   function restart(){
     record([])
+    remember(0)
     requestChanges([])
     update(openScene('case'))
   }
   function jump(i:number){
     if(issue)return
+    if(i===resume)record(rows=>rows.filter(id=>point(id)<resume))
     update(openScene(stepAt(i).id))
   }
   function submit(id:string,ok:boolean){
     if(!canStart||already||issue)throw Error('現在の担当と作業を確認してください')
     const result=move(state,id,ok,lost)
-    if(!result.unknown)record(rows=>[...rows,id])
+    if(!result.unknown){
+      record(rows=>[...rows,id])
+      if(index===resume)remember(result.index)
+    }
     update({...result,viewer:result.unknown?viewer:stepAt(result.index).owner},!result.unknown)
   }
   function completeLost(){
     record(rows=>[...rows,'release'])
+    if(resume===point('release'))remember(terminal)
     update(openScene('holdProof'),true)
   }
+  // Previewed steps are not receipts for the real sequence. On returning
+  // to the first unfinished scene, drop any later rehearsal-only marks.
   const heading=returning?'修正依頼を受け取りました':editing?'修正点をまとめる':already?step.done:unknown?'出庫結果を確認する':unselected?'担当する便を選び直す':stale?'旧版を開いています':step.title
   const stage=stageNames[current.stage-1]
+  const browsing=index!==resume
+  const rail=viewer==='運営'
+  const returnToWork=()=>jump(resume)
   return <div className="five-root">
     <Guide state={{...state,index,unselected:unselected||editing||returning}} jump={jump} open={()=>open('menu')}/>
+    <div className="five-frame">
+    {rail&&<nav aria-label="運営のメニュー" className="work-rail">
+      <a href="#five-case" aria-current="page"><Layers size={20} aria-hidden/><span>案件</span></a>
+      <a href="#five-route"><ListOrdered size={20} aria-hidden/><span>工程</span></a>
+      <a href="#five-records" aria-disabled={returning} onClick={event=>{
+        event.preventDefault()
+        if(!returning)open('history')
+      }}><History size={20} aria-hidden/><span>履歴</span></a>
+    </nav>}
     <div className="five-shell">
-      <aside className="five-side">
+      <aside className="five-side" id="five-route" tabIndex={-1}>
         <div className="five-side-case"><span>案件 BA-0350</span><strong>紙カップ 350 mL</strong></div>
         <Route index={index} jump={jump} disabled={issue}/>
         <button className="five-restart" disabled={issue} onClick={restart}><RotateCcw/>最初から見る</button>
       </aside>
-      <main>
+      <main id="five-case" tabIndex={-1}>
         <header className="five-header">
           <div><Badge actor={viewer}/><ChevronRight size={14} aria-hidden/><span>{desks[viewer]}</span></div>
-          <button className="five-archive" disabled={returning} onClick={()=>open('history')}><History/>確認の履歴</button>
+          <button id="five-records" className="five-archive" disabled={returning} onClick={()=>open('history')}><History/>確認の履歴</button>
         </header>
         <div className="five-body" key={current.id+(issue?'hold':'active')}>
           <div className="five-stage">
             <span><b>工程 {stage.n} / 9</b>{stage.label}</span>
             <span><Clock3/>{current.due}{!end&&'まで'}</span>
           </div>
+          {browsing&&!issue&&<div className="five-preview">
+            <span>{index<resume?'完了した作業':'先の画面の見本'}</span>
+            <button type="button" onClick={returnToWork}><RotateCcw/>今の作業に戻る</button>
+          </div>}
           <div className="five-incoming" role="status">
             {issue?<AlertCircle/>:handed?<Check/>:<FileText/>}
             {returning?'顧客からの修正依頼　／　仕様 S-03':already?'この操作は完了しています':unknown?'出庫直後に通信が切れました':stale?'見積 Q-01 は更新されています':unselected?'再開した発注に便の指定がありません':incoming[current.id]}
@@ -384,6 +409,7 @@ export default function Five({cup}:{cup:Cup}){
           <p className="five-disclaimer">BA-0350 <span>・　操作見本　実際の送信・保存はありません</span><span>・　画面の移動はキーボードの ← → でもできます</span></p>
         </div>
       </main>
+    </div>
     </div>
     {overlay==='menu'&&<WorkDialog title="画面一覧" close={close}><List index={index} jump={jump}/></WorkDialog>}
     {overlay==='history'&&<WorkDialog title="確認の履歴" close={close}><HistoryPane state={state}/></WorkDialog>}

@@ -21,7 +21,16 @@ body .five-root button.work-primary {white-space:normal;font-size:14px;min-heigh
 .five-root button.five-secondary:hover:enabled{background:var(--row)}
 .five-guide,.five-root .five-brand,.five-guide nav,.five-person,.five-header,.five-header>div,.five-incoming,.five-stage,.five-stage span,
 .five-actions,.five-handoff,.five-handoff>div,.five-stop b,.five-message div,.five-history li {display:flex;align-items:center;gap:8px}
-.five-guide,.five-shell{max-width:1280px;margin:0 auto}
+.five-guide,.five-frame{max-width:1280px;margin:0 auto}
+.five-frame{display:flex}
+.five-frame .work-rail{flex:0 0 61px}
+.five-frame .work-rail a{color:white}
+.five-frame .work-rail a:last-child{margin-top:0}
+.five-shell{flex:1;min-width:0}
+.five-preview{font-size:13px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;
+  gap:6px;border-bottom:var(--rule);padding:4px 0;color:var(--muted)}
+.five-preview button{color:var(--accent);min-height:44px;font-weight:500}
+.five-preview+.five-incoming{margin-top:14px}
 .five-guide{gap:18px;padding:5px 6px;min-height:56px}
 .five-brand{font-size:15px;font-weight:600;letter-spacing:-.02em}
 .five-brand .login-mark{height:24px;width:24px;font-size:15px}
@@ -124,7 +133,7 @@ body .five-root button.work-primary {white-space:normal;font-size:14px;min-heigh
 .five-problem{margin-top:20px;gap:16px}
 .five-problem button{justify-self:start}
 @media(max-width:880px){
-  .five-side{display:none}
+  .five-frame .work-rail,.five-side{display:none}
   .five-shell{display:block}
   .five-body{padding:22px 24px}
 }

@@ -65,8 +65,18 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
     const bounds=await job.locator('.work-primary').boundingBox()
     assert.ok(bounds&&bounds.y+bounds.height<=(page.viewportSize()?.height??0))
     if(width!==320)await snap('first')
+    if(width===1280){
+      const rail=page.getByRole('navigation',{name:'運営のメニュー'})
+      assert.equal(await rail.evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(0, 0, 0)')
+      await rail.getByRole('link',{name:'履歴'}).click()
+      await page.getByRole('dialog').waitFor()
+      await page.keyboard.press('Escape')
+    }
     await click('次の画面')
     await inspect(1)
+    await click('今の作業に戻る')
+    await inspect(0)
+    await click('次の画面')
     await click('前の画面')
     await inspect(0)
     await page.keyboard.press('ArrowRight')
@@ -128,7 +138,7 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
         await page.getByRole('checkbox',{name:/通信切れ/}).check()
         assert.deepEqual(await page.locator('.five-numbers dd').allTextContents(),['40個','10個','30個'])
       }
-      if(width!==320&&['spec','customerSpec','quote','rfq','export','release'].includes(s.id)){
+      if(width!==320&&['spec','customerSpec','invite','quote','rfq','export','release'].includes(s.id)){
         await waitCup()
         await snap(s.id.toLowerCase())
       }
