@@ -185,7 +185,7 @@ try{
     const business=purchase||stock||usage||trial||collections||recheck||supplier||operations||mode==='--business-candidate'
     const reorder=mode==='--reorder-candidate'||business
     const checks=mode==='--assigned-candidate'?[
-      ['worker-login','tests/growth-postgres.integration.mjs','84e0f9a8fdd6bdfaf449e5bddf7d5fb08c4e4dd9','4b7fa631f5f6477dd58f24dbd2d2cd4635b98687'],
+      ['worker-login','tests/growth-postgres.integration.mjs','4c3623c8ca83db2f62d35b8aa18c4dbf53c9c049','d5384decdb6fd194e51d9c18c18c81f84d109ae3'],
       ['worker-binding','tests/fixtures/growth-creative-pg.ts',
       'bca81963c7b77e18b57d239e9d03b40dd3a229cc','73d9e7bd19a432ce7dc865f607d88d2113b01dc7'],
     ]:actions||talk||reorder||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
@@ -223,7 +223,7 @@ try{
       // Approved R100 and R105 entries are independent. No fixture or
       // private source can be selected by a query or a browser action.
       assert.equal(git(['rev-parse',tree+':src/lib/growth/case-publications.ts']),'e3ec61ce240510c4b99d282a51b6e00a1ee2dd85')
-      assert.equal(git(['rev-parse',tree+':src/lib/growth/case-publication-panels.tsx']),'825f2aaff36dfd6e0b16de0cb780f2ad6aa73874')
+      assert.equal(git(['rev-parse',tree+':src/lib/growth/case-publication-panels.tsx']),'7258b42511b941b2b113a4f910322093e49565b9')
       assert.equal(git(['rev-parse',tree+':src/lib/product/quality.ts']),'631149e28b086b138d2735319d2a367f7d69eebe')
       assert.equal(git(['rev-parse',tree+':src/lib/finance/purchase-stock.tsx']),'d2c7ee71ba69ac2835de22f1db4d2508c456dcb6')
       // The normal pages resolve the staff appointment and invoice provider
@@ -232,7 +232,7 @@ try{
       assert.equal(git(['rev-parse',tree+':src/lib/finance/settlement-check.tsx']),'ae476c77f28c48bad2fd6159dedc6487d85ce78c')
       assert.equal(git(['rev-parse',tree+':src/lib/product/print-upload.ts']),'a2b21af6f0b8516a4bef1f2ca8ae5925694b3e6c')
       checks.push(['creative-entry','src/app/(main)/deals/[id]/page.tsx',
-        '239211d86c88036ef43351a4efc5034706a2d895','7dd6982597d9fcb3fd608506d2aed1d4901f72ce'])
+        '239211d86c88036ef43351a4efc5034706a2d895','85bc887a2bca8be7e3fa64f0fade72e81d65bb48'])
       checks.push(['purchase-check','src/app/(main)/deals/[id]/production/page.tsx','1d01cb6bb8032601ace613bf54619153a5626d8e','38672732de30e48d1db9ebdbed85a3189eb60a93'])
       checks.push(['payment-status','src/app/(main)/deals/[id]/settlement/page.tsx','aa9581dd55f1f3adce8cabfda266bac9a9cd0006','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'])
     }
@@ -248,7 +248,7 @@ try{
       checks.push(['creative-material','tests/fixtures/growth-creative-pg.ts',
       'bca81963c7b77e18b57d239e9d03b40dd3a229cc','66b61582775d0423cb6ffe147487a9e9c60ad319'])
       checks.push(['creative-auth','tests/growth-postgres.integration.mjs',
-        '84e0f9a8fdd6bdfaf449e5bddf7d5fb08c4e4dd9','27f160b111e095dcd620933f2138842f6d2e1b8e'])
+        '4c3623c8ca83db2f62d35b8aa18c4dbf53c9c049','59f17402070decda4c2b50668312528e74876d1c'])
       const verifier=git(['show',tree+':tests/hq-creative-screen.mjs'])
       for(const [name,path,,hash] of checks){
         if(name==='creative-auth'||name==='creative-entry'||name==='creative-issuer')

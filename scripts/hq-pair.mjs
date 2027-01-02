@@ -28,7 +28,7 @@ const screens=[
     supplierScreen?'3a82263f9017dbf1c16f030ba370a90be9830559':'ae476c77f28c48bad2fd6159dedc6487d85ce78c'],
   ['src/components/portal/client-portal.tsx','c4ecdc222bfff38d4997c6fbb79d293a2a29f12f'],
   ['src/lib/growth/case-publications.ts','e3ec61ce240510c4b99d282a51b6e00a1ee2dd85'],
-  ['src/app/(main)/deals/[id]/page.tsx','7dd6982597d9fcb3fd608506d2aed1d4901f72ce'],
+  ['src/app/(main)/deals/[id]/page.tsx','85bc887a2bca8be7e3fa64f0fade72e81d65bb48'],
   ['src/app/(main)/deals/[id]/production/page.tsx','38672732de30e48d1db9ebdbed85a3189eb60a93'],
   ['src/app/(main)/deals/[id]/settlement/page.tsx','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
 ]

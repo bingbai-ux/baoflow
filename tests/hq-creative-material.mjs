@@ -47,8 +47,12 @@ export async function prepareCupMaterials(product,active,originals,assets){
     validFrom:period.validFrom,validUntil:period.expiresAt,subject,materials,
     adoption:{decision:structuredClone(decision),shapeRevision:studio.shapeRevision},drawing:structuredClone(drawing),...paper,
     invalidated:stop.signal}
+  const adoption=new AbortController()
   /** @type {Source} */
-  const source={catalog:store,async current(){return [use]}}
+  const source={catalog:{async read(id){
+    const entry=await store.read(id)
+    return entry&&{...entry,invalidated:adoption.signal}
+  }},async current(){return [use]}}
   /** @type {AbortSignal[]} */
   const accepted=[]
   let denied=0
@@ -107,7 +111,10 @@ export async function prepareCupMaterials(product,active,originals,assets){
         {...use,materialReference:paper.materialReference+'-other'}]){
         assert.deepEqual(await inspect(scoped({catalog:store,async current(){return [row]}})),held)
       }
-      stop.abort()
+      // Revoke the adopted edition independently. Keeping the original
+      // drawing, actor and use permission must not revive the old grant.
+      adoption.abort()
+      assert.equal(use.invalidated.aborted,false)
       assert.equal(accepted[0].aborted,true)
       assert.deepEqual(await inspect(scoped(source)),held)
       assert.deepEqual([accepted.length,denied],[1,4])

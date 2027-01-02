@@ -23,13 +23,14 @@ diff --git a/src/app/(main)/deals/[id]/page.tsx b/src/app/(main)/deals/[id]/page
 @@ -79,4 +81,6 @@
    if (dealError && dealError.code !== 'PGRST116') throw new Error('Deal could not be loaded')
    if (!deal) notFound()
-+  const {review,ledger}=casePublicationPanels(id,user.id,!!deal.archived_at,(await searchParams).check)
++  const {review,reviewLink,ledger}=casePublicationPanels(id,user.id,!!deal.archived_at,(await searchParams).check)
 +  if(review)return review
 
    // 認証と案件へのアクセスを確認してから、互いに依存しない読み込みを同時に開始する。
-@@ -226,5 +230,6 @@
+@@ -226,5 +230,7 @@
                <Link href={`/deals/${id}/production`}>工場条件・支払・製造開始を確認</Link>
                <Link href={`/deals/${id}/documents`}>帳票履歴を開く</Link>
++            {reviewLink}
              </nav>
 +            {ledger}
            </details>
