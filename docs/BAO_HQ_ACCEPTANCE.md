@@ -1050,3 +1050,14 @@ R124　既存の顧客画面の在庫行から「使用量を設定・確認」�
 - [PCで使用量を入力](hq-checkout/usage-input.png)　`a01654a72edafdb074a7366a595a229c9be148ad039de2d656e01ec2c1738042`
 - [スマホで用途を確認して同意](hq-checkout/usage-agree.png)　`0a184040d1367d355203a4a80e2d36c2ae373e8f2403f3c14b5b31248754dbb6`
 - [スマホで設定を確認・変更・停止](hq-checkout/usage-current.png)　`ba7c6f21137d04b9ede997e15e37607eaece46aacf53919ed716d31e83227dbe`
+
+#### 使用量を保存せず試算する場合
+
+R125　[指令と確認条件](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8293935893)に沿い、在庫の入口、商品画像、同意の保存元を分離。#9 の画面は変更せず、#15 の業務用結合候補 `--business-candidate` の在庫行に #18 の承認済み部品を接続した。標準の `stock-action.ts` は正式発行元が未設定。採用原本を照会できない場合は保留。同意の有無や使用量は推定しない。
+
+- [PCで1日10個を試算](hq-checkout/trial-wide.png)　`1bc79fa59311ca744f067f532a73bb8a6c5942750d8ed5f4efcd1d0d945e63b3`
+- [スマホ幅で月300個に換算](hq-checkout/trial-phone.png)　`1c8b5645e2658bc2bada082c2ee0bd84fcdb302b0f7528185d9ca326862fe6fc`
+
+画像は #15 `00591dd57f7f3de7c024513d1e87076a88ee28ca`、#17・#18・#19・#16・#20 の順に `57d3860f6 f1c4f1adc c100e8a0d 1c239c296 9d8b03655`、`--trial-candidate` の結合版 `27939586cde27a09ea825d8a411ae2b2f1e7ee58`。隔離環境で `node scripts/hq-stock-split.mjs --trial` を実行。試験用画像を使わず、商品画像未登録時の既存表示を確認。本人と会社、当該在庫、担当営業、発注・採用図面・梱包版を照合した後に倉庫在庫30個を再確認。1日10個、月300個、60日600個。開き直すと未入力に戻る。申告は読み書きせず、保存・利用停止の操作を出さない。担当と採用の対応・失効の発行元は合成で、別端末への即時通知は未接続。
+
+[採用品だけを読む入口](https://github.com/bingbai-ux/baoflow/blob/f1c4f1adc5f93219ebb4223770368f63ffc80f7a/src/lib/commerce/portal-usage.ts)は保存元を明示的に外し、[担当照会](https://github.com/bingbai-ux/baoflow/blob/c100e8a0d6476c796d83c19053eb88c31b91c2f7/src/lib/finance/supply-records.ts)を渡した場合だけ使用。保存に対する応答喪失、既存申告の確認中、同意の読取失敗では試算への切替を認めない。倉庫試算・工場への発注・新しい販売見積の権限は別。
