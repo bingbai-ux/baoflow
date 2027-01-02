@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { isDeepStrictEqual as same } from 'node:util'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { InboundLine, InboundShipmentRow } from '../actions/inbound'
@@ -681,7 +682,7 @@ async function verifiedShipment(db:SupabaseClient,selection:Readonly<{id:string;
   const load=()=>snapshot(db,owner,mode,key.order,read,dates)
   const before=structuredClone(await load())
   check(same(before,await load()) && same(owner,await assigned(db,key.id)) && same(selection,key))
-  return {before,summary:reconcile(before.orders,before.summary)}
+  return {before,owner,summary:reconcile(before.orders,before.summary)}
 }
 
 /** Assigned staff only. A current approved balance does not authorise dispatch. */
@@ -690,6 +691,25 @@ export async function readPurchaseAllocation(db:SupabaseClient,selection:Readonl
     const {before}=await verifiedShipment(db,selection,'allocation')
     check(before.balance)
     return before.balance.result
+  }catch{return {state:'held',dispatch:false} as const}
+}
+
+// The receiving draft is reviewed across the sales and warehouse readers.
+// Compare the private origin again even when the approved totals stay equal.
+// Do not send the reviewer, QC submission or edition to the booking endpoint.
+export async function readInboundQuality(db:SupabaseClient,selection:Readonly<{
+  dealId:string;companyId:string;salesId:string;quoteId:string;orderId:string;specRevision:string
+}>){
+  try{
+    const key=Object.freeze({...selection})
+    const {before,owner}=await verifiedShipment(db,{id:key.dealId,order:key.orderId},'allocation')
+    const selected=before.source.find(po=>po.id===key.orderId)
+    check(same(key,selection) && owner.actor===key.salesId && owner.company===key.companyId &&
+      selected && selected.source_quote_id===key.quoteId && selected.revision===key.specRevision && before.balance)
+    const {submission,version,result}=before.balance
+    const evidence=createHash('sha256').update(JSON.stringify([key.dealId,key.companyId,key.salesId,
+      key.quoteId,key.orderId,key.specRevision,selected.variant,selected.agreement,submission,version])).digest('hex')
+    return {...result,evidence} as const
   }catch{return {state:'held',dispatch:false} as const}
 }
 

@@ -3,7 +3,7 @@ import test from 'node:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { segments, type DeliveryPlan } from '../src/lib/fulfillment/model'
 import type { DateEvent, HandoffSummary } from '../src/lib/handoffs/types'
-import { readCaseShipment, readPurchaseAllocation, readPurchaseSchedule,
+import { readCaseShipment, readInboundQuality, readPurchaseAllocation, readPurchaseSchedule,
   type ReadShipmentDates, type ReadShipmentOriginals } from '../src/lib/product/shipment'
 
 const uid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
@@ -301,6 +301,19 @@ test('担当発注の工場回答・合意版・ロットと直送便で再試�
     const b={...a,orderId:other,quantity:20,unallocated:20,approved:12,reserved:0,available:12}
     assert.deepEqual(await inspect(order),a)
     assert.deepEqual(await inspect(other),b)
+    const target={dealId:id,companyId:client,salesId:actor,quoteId:uid(141),orderId:other,specRevision:spec}
+    const reviewed=await readInboundQuality(db,target)
+    assert.ok(reviewed.state==='read' && /^[a-f0-9]{64}$/.test(reviewed.evidence))
+    assert.deepEqual(reviewed,{...b,evidence:reviewed.evidence})
+    for(const field of ['salesId','orderId','companyId','quoteId','specRevision']){
+      assert.deepEqual(await readInboundQuality(db,{...target,[field]:uid(149)}),held)
+    }
+    for(const changed of [{qc_version:2},{submission_id:uid(146)}]){
+      byOrder.set(other,{...secondOrder,...changed})
+      const related=await readInboundQuality(db,target)
+      assert.ok(related.state==='read' && related.available===12 && related.evidence!==reviewed.evidence)
+    }
+    byOrder.set(other,secondOrder)
     assert.deepEqual(await inspect(uid(144)),held)
     tables.deals=[{...assigned[0],sales_user_id:uid(145)}]
     assert.deepEqual(await inspect(other),held)
