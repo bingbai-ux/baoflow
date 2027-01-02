@@ -1,6 +1,7 @@
 import Link from 'next/link'
 import { staffForLeads } from '../leads/repository'
 import { PARTY } from '../process/work'
+import { caseOperationSource } from './case-operations'
 import { createCaseNext, type CaseOperations, type SalesOperationSource } from './operations-sales'
 import { canonicalId } from './lead'
 import { sources, channels } from '../leads/lead'
@@ -16,7 +17,7 @@ export async function CaseIntake({dealId,actor,runtime=null,operations}:{
     const staff=await staffForLeads()
     return staff?.actor===actor?staff:null
   }
-  const result=await createCaseNext(runtime,login,{includeOrigin:true,operations})(dealId)
+  const result=await createCaseNext(runtime,login,{includeOrigin:true,operations,assignment:caseOperationSource})(dealId)
   const {section}=result
   if(!result.next){
     if(result.status!=='hold'||result.reason==='access'||section?.kind==='missing')return null

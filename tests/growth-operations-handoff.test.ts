@@ -248,11 +248,20 @@ test('通常案件の主操作 | 営業の通常確認と後任本人の照会�
   assert.deepEqual(waiting,{status:'review',canSend:false,canContact:false,canOrder:false,reminder:null,next:{
     party:'us',path:'/deals/'+dealId+'#handoff-'+dealId,dueAt,
     reason:'一次応答済み・引取未確認',action:'担当作業と引取記録を確認'}})
+  let reads=0
+  const appointed=createCaseNext(null,identify,{includeOrigin:true,assignment(actor,deal){
+    reads++
+    assert.deepEqual([actor,deal],[state.actor,dealId])
+    return provider
+  }})
+  assert.deepEqual(await appointed(dealId),waiting)
+  assert.equal(reads,1)
   f.set({receipt:{...assignment,state:'taken',takenBy:ownerId,takenAt:new Date().toISOString()}})
   const received=await caseRead(f,provider)
   assert.equal(received.next?.reason,'移管先が引取済み')
   assert.doesNotMatch(JSON.stringify(received),/非公開|検収資料|作業担当|担当営業|交替先|S1|version/)
   state.actor=salesId
+  assert.equal((await appointed(dealId)).next,null)
   const sales={...provider,actorId:salesId}
   assert.deepEqual(await caseRead(f,sales),received)
   state.details.unresolvedParties=['factory']
@@ -291,7 +300,7 @@ test('通常案件の主操作 | 不在時は現在の期限だけ。担当交�
     }}
     let calls=0
     x.state.details.recent[0].outcome='return'
-    const held=await caseRead(x,duty)
+    const held=await createCaseNext(null,x.identify,{includeOrigin:true,assignment:()=>duty})(dealId)
     assert.equal(calls,2,change)
     assert.equal(held.status,'hold')
     assert.equal(held.next,null)

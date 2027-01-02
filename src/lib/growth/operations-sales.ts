@@ -6,6 +6,7 @@ import { CrmReadError, readCrmFields } from './crm'
 import type { Transaction } from './crm-save'
 import { readAccountOperation, readSalesBrief, readSalesIntake } from './intake'
 import { draftReceipt, requireActive } from './job-store'
+import { canonicalId } from './lead'
 import { registeredOrigin, registeredPartner } from './partner'
 import { operationsHold, type operationsNext } from './operations'
 import { connectOperationsHandoff, createOperationsInbox, type OperationsHandoffOwner } from './operations-inbox'
@@ -25,6 +26,11 @@ type CaseNext=Next|(Omit<ReturnType<typeof operationsHold>,'reason'>&{reason:'re
 export type CaseOperations=Pick<OperationsHandoffOwner,'current'|'replacement'>&Readonly<{
   actorId:string;dealId:string;stopped:boolean
 }>
+// A configured appointment owner selects one existing reader. Missing or
+// unreadable appointments cannot authorize the ordinary directory path.
+type Route='ordinary'|CaseOperations|SalesOperationSource|null|undefined
+export type CaseOperationSource=(actorId:string,dealId:string)=>Route|Promise<Route>
+
 async function assignedCase(source:CaseOperations|null,identify:typeof staffForLeads,dealId:string):Promise<CaseNext>{
   if(!source||typeof window!=='undefined')return operationsHold('unavailable')
   try{
@@ -60,14 +66,43 @@ type Section={kind:'missing'|'check'|'contact-stopped'}|{kind:'sales';source:Sou
 // A case page asks for the existing route labels only when operations has
 // no higher priority work. Keep the route check inside the two reads so a
 // stop or transfer while looking up the labels also suppresses the action.
-export function createCaseNext(resolve:CaseSource,identify:typeof staffForLeads=staffForLeads,
-  options?:{includeOrigin?:true;operations?:CaseOperations|null}){
+export function createCaseNext(source:CaseSource,login:typeof staffForLeads=staffForLeads,
+  options?:{includeOrigin?:true;operations?:CaseOperations|null;assignment?:CaseOperationSource|null}){
   const dedicated=options?.operations
+  const configured=()=>options&&'assignment' in options?options.assignment:null
+  const assignment=configured()
+  const current=()=>options?.operations===dedicated&&configured()===assignment
   return async(dealId:string):Promise<CaseNext & {section?:Section}>=>{
-    if(dedicated!==undefined){
-      if(options?.operations!==dedicated)return operationsHold('changed')
-      const result=await assignedCase(dedicated,identify,dealId)
-      return options?.operations===dedicated?result:operationsHold('changed')
+    if(!current())return operationsHold('changed')
+    let resolve=source,identify=login,operations=dedicated
+    if(assignment!==null){
+      if(typeof window!=='undefined'||!canonicalId(dealId)||typeof assignment!=='function'||
+        dedicated!==undefined||source!==null)return operationsHold('unavailable')
+      try{
+        const session=await login()
+        if(!session||!canonicalId(session.actor)||!current())return operationsHold('access')
+        const {actor}=session
+        const route=await assignment(actor,dealId)
+        if(!current())return operationsHold('changed')
+        if(!route)return operationsHold('unavailable')
+        if(typeof route==='function')resolve=route
+        else if(route!=='ordinary'){
+          if(route.actorId!==actor||route.dealId!==dealId)return operationsHold('access')
+          operations=route
+        }
+        // Reuse just the opening login. Both desks still refresh the
+        // authenticated owner and their own records before returning.
+        let first:Session|null=session
+        identify=async()=>{
+          const staff=first??await login()
+          first=null
+          return current()&&staff?.actor===actor?staff:null
+        }
+      }catch{return operationsHold('unavailable')}
+    }
+    if(operations!==undefined){
+      const result=await assignedCase(operations,identify,dealId)
+      return current()?result:operationsHold('changed')
     }
     let section:Section|undefined
     const sales:ReturnType<typeof bindSalesOperation>=async(session,deal,login)=>{
@@ -114,6 +149,7 @@ export function createCaseNext(resolve:CaseSource,identify:typeof staffForLeads=
       }
     }
     const result=await createOperationsInbox({sales},identify).next(dealId)
+    if(!current())return operationsHold('changed')
     return section?{...result,section}:result
   }
 }

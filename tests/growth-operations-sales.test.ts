@@ -5,7 +5,8 @@ import type { Transaction } from '../src/lib/growth/crm-save'
 import { connectAssignedSales, createAssignedSalesCase } from '../src/lib/growth/sales-owner'
 import { createPartnerDesk } from '../src/lib/growth/partner'
 import { createOperationsInbox } from '../src/lib/growth/operations-inbox'
-import { bindSalesOperation, createCaseNext, type SalesOperationSource } from '../src/lib/growth/operations-sales'
+import { caseOperationSource } from '../src/lib/growth/case-operations'
+import { bindSalesOperation, createCaseNext, type CaseOperationSource, type SalesOperationSource } from '../src/lib/growth/operations-sales'
 import { id, mockPlanner, pilot, reviewer } from './fixtures/growth'
 import { exerciseNow, lead, sales } from './fixtures/standard-cup'
 
@@ -147,7 +148,7 @@ function example(){
     if(state.readSchedule)state.afterSchedule()
     return {actor:state.actor,db:client}
   }
-  return {state,live,grants,source,registration:()=>createPartnerDesk(null,login)(dealId),read:()=>createOperationsInbox({sales:bindSalesOperation(resolve)},login).next(dealId),
+  return {state,live,grants,source,resolve,login,registration:()=>createPartnerDesk(null,login)(dealId),read:()=>createOperationsInbox({sales:bindSalesOperation(resolve)},login).next(dealId),
     receipts:()=>createAssignedSalesCase(async(staff,id)=>{
       const issued=await resolve(staff,id)
       return issued&&{...issued,delivery:null}
@@ -357,6 +358,39 @@ test('案件詳細 | 営業と運営の片方だけ。通常の本人確認で�
   f.state.current=true
   assert.deepEqual(await f.page('bound'),{...guidance,section,next:{...link,
     action:'同じ受付の状況を確認してください',reason:'原稿の準備中'}})
+  assert.deepEqual(f.state.unexpected,[])
+})
+
+test('案件の任命元 | 本人の照会ごとに一経路だけを選び、専任の不明・失効時は通常作業を表示しない',async()=>{
+  const f=example()
+  let logins=0,appointments=0
+  const login=async()=>{logins++;return f.login()}
+  const page=(assignment:CaseOperationSource|null)=>createCaseNext(null,login,{includeOrigin:true,assignment})(dealId)
+  assert.equal(caseOperationSource,null)
+  const ordinary=await page(caseOperationSource)
+  assert.equal(ordinary.next?.action,'法人番号を確認する')
+  const baseline=logins,initialReads=f.state.snapshots
+  const select:CaseOperationSource=(actor,deal)=>{
+    assert.deepEqual([actor,deal],[owner,dealId])
+    return ++appointments===1?'ordinary':f.resolve
+  }
+  assert.deepEqual(await page(select),ordinary)
+  assert.equal(logins,baseline*2)
+  assert.equal((await page(select)).next?.dueOn,dueOn)
+  assert.deepEqual([appointments,f.state.reads,f.state.snapshots-initialReads],[2,1,4])
+  f.state.available=false
+  assert.equal((await page(select)).next,null)
+  assert.equal(appointments,3)
+  f.state.available=true
+  f.state.changed=()=>f.live.abort()
+  f.state.snapshots=0
+  assert.equal((await page(select)).next,null)
+  const before=f.state.snapshots
+  for(const unavailable of [()=>null,()=>undefined,()=>{throw Error('任命を照合できません')}]){
+    const held=await page(unavailable)
+    assert.ok(held.status==='hold'&&!held.next&&!held.section)
+  }
+  assert.equal(f.state.snapshots,before)
   assert.deepEqual(f.state.unexpected,[])
 })
 
