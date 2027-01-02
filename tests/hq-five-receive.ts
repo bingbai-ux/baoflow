@@ -1,6 +1,7 @@
 import {createRequire} from 'node:module'
 import {isDeepStrictEqual as same} from 'node:util'
-import {test,type Page} from '@playwright/test'
+import {test,type Page,type BrowserContext} from '@playwright/test'
+import {visitCapturedLink,type Destination} from './hq-five-inbox'
 import type {SupabaseClient} from '@supabase/supabase-js'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import type {ConfirmationSnapshot} from '../src/lib/pdf/customer-confirmation'
@@ -32,7 +33,7 @@ async function captures(address:string){
   return messages.filter(m=>m.To.some(to=>to.Address===address))
 }
 
-async function receive(address:string,prior:Header[]){
+async function receive(address:string,prior:Header[],attachment=true){
   const all=await captures(address)
   const fresh=all.filter(m=>!prior.some(old=>old.ID===m.ID))
   if(all.length!==prior.length+1||fresh.length!==1||!fresh[0].ID)throw Error()
@@ -41,8 +42,8 @@ async function receive(address:string,prior:Header[]){
   const m:Message=await r.json()
   if(m.ID!==fresh[0].ID||m.Subject!==fresh[0].Subject||m.From.Address!=='sender@example.test'||
     m.To.length!==1||m.To[0].Address!==address||m.Cc?.length||m.Bcc?.length||
-    m.Attachments.length!==1||!m.Attachments[0].PartID)throw Error()
-  return {subject:m.Subject,text:m.Text.replace(/\r\n/g,'\n').trimEnd()}
+    (attachment?m.Attachments?.length!==1||!m.Attachments[0].PartID:!!m.Attachments?.length))throw Error()
+  return {id:m.ID,subject:m.Subject,text:m.Text.replace(/\r\n/g,'\n').trimEnd()}
 }
 
 // Match the full message against the frozen document. No link or document goes
@@ -90,7 +91,69 @@ export function fiveReceipts(page:Page,staff:SupabaseClient,dealId:string,custom
     if(owner.error||owner.data?.role!=='sales'||deal.error||!uuid.test(deal.data?.client_id)||
       customerMail!=='cup-'+deal.data.client_id+'@example.test'||state.error||
       state.data?.recipientEmail!==customerMail||state.data.recipientName!=='カップ係'||!state.data.revision)throw Error()
-    return {actor:actor.id,revision:state.data.revision,items:state.data.items}
+    return {actor:actor.id,address:actor.email,revision:state.data.revision,items:state.data.items}
+  }
+
+  type Handoff={
+    kind:Kind
+    receipt:Receipt<Kind>
+    original:{id:string;subject:string;text:string}
+    issuer:string
+    revision:string
+    before?:Header[]
+  }
+  const issued=new Map<Destination,Handoff>()
+
+  async function openBuyer(context:BrowserContext,path:Destination,token:string){
+    const handoff=issued.get(path)
+    try{
+      if(!handoff||handoff.before||handoff.receipt.token!==token||context===page.context())throw Error()
+      const scope=await checkDesk()
+      if(scope.address!==handoff.issuer||scope.revision!==handoff.revision)throw Error()
+      handoff.before=await captures(scope.address)
+    }catch{
+      throw Error('顧客の受信前に、担当と発行版を照合できません')
+    }
+    return visitCapturedLink(context,handoff.original,app+'/external/'+path+'/'+token,path,false)
+  }
+
+  async function afterReply(path:Destination){
+    const handoff=issued.get(path)
+    let stage='営業の宛先と顧客回答'
+    try{
+      if(!handoff?.before)throw Error()
+      const scope=await checkDesk()
+      const {kind,issuer,receipt}=handoff
+      if(scope.address!==issuer||scope.revision!==handoff.revision)throw Error()
+      const original=await staff.from(documents[kind].table).select('status,created_by,snapshot')
+        .eq('deal_id',dealId).eq('id',receipt.id).eq('send_status','accepted').single()
+      const answer={confirm:'confirmed',offer:'approved',invoice:'agreed'}[path]
+      if(original.error||original.data?.created_by!==scope.actor||original.data.status!==answer||
+         !same(original.data.snapshot,receipt.snapshot))throw Error()
+      stage='営業宛の新着1通'
+      const m=await receive(issuer,handoff.before,false)
+      const s=receipt.snapshot
+      if(!s.client_name||!s.deal_name)throw Error()
+      const {client_name:company,deal_name:deal}=s
+      const detail='invoice_number' in s?{
+        subject:'[bao] 契約成立　'+company+'（'+deal+'）',
+        text:company+' が「'+deal+'」の請求書を承認し、契約が成立しました。入稿に進めます。\n請求書番号　'+s.invoice_number+'\nご請求金額（税込）　'+yen(s.total_jpy),
+        step:9,
+      }:'round' in s?{
+        subject:'[bao] '+company+' がお見積を承認しました（'+deal+'）',
+        text:company+' が「'+deal+'」の第'+s.round+'回お見積を承認しました。',step:6,
+      }:{
+        subject:'[bao] '+company+' が商品内容を確認しました（'+deal+'）',
+        text:company+' が「'+deal+'」の商品内容を確認しました。\n工場へ見積を依頼できます。',step:3,
+      }
+      stage='通知内容と担当の案件'
+      const target=app+'/deals/'+dealId+'?step='+detail.step
+      if(m.subject!==detail.subject||m.text!==detail.text+'\n案件を開く\n'+target)throw Error()
+      issued.delete(path)
+      return visitCapturedLink(page.context(),m,target,path,true)
+    }catch{
+      throw Error('回答通知を保留 '+path+' / '+stage)
+    }
   }
 
   // The earlier stale, unsent invitation stays in the test. Only this issue's
@@ -129,8 +192,10 @@ export function fiveReceipts(page:Page,staff:SupabaseClient,dealId:string,custom
           row.snapshot?.revision!==before.scope.revision||publicRead.error||view?.found!==true||
           view.status!==doc.status||!same(view.snapshot,row.snapshot)||!message.subject.startsWith(doc.prefix)||
           (kind==='request'&&!same(row.snapshot.items,before.scope.items))||
-          !same(message,await expected(staff,row.snapshot,links[0])))throw Error()
+          !same({subject:message.subject,text:message.text},await expected(staff,row.snapshot,links[0])))throw Error()
         receipt={id:row.id,token,snapshot:row.snapshot}
+        if(issued.has(doc.path))throw Error()
+        issued.set(doc.path,{kind,receipt,original:message,issuer:before.scope.address,revision:before.scope.revision})
         return receipt
       }catch{throw Error('合成受信と発行原本が一致しません。再発行せずに確認してください')}
     })
@@ -139,6 +204,7 @@ export function fiveReceipts(page:Page,staff:SupabaseClient,dealId:string,custom
   }
 
   return {
+    openBuyer,afterReply,
     request:(issue:(receive:()=>Promise<{token:string}>)=>Promise<{token:string}>)=>run('request',issue),
     offer:(issue:Issue)=>run('offer',read=>issue(async()=>{await read()})),
     contract:(issue:Issue)=>run('contract',read=>issue(async()=>{await read()})),

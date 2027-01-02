@@ -109,8 +109,44 @@ function instrument(input){
   return "import {factoryRfq} from '../hq-five-rfq'\nimport {openFiveIntake,registerFiveCup,editFiveCup} from '../hq-five-item'\nimport {approveQuote} from '../hq-five-quote'\nimport {paymentFlow} from '../hq-five-payment'\nimport {approveFactoryProof,startFactoryProduction} from '../hq-five-proof'\nimport {fiveLogin,limitDesk} from '../hq-five-login'\nimport {observeDesk,measureTask} from '../hq-five-counts'\n"+source
 }
 
+// Open only links that were read back from the disposable recipient inbox.
+// All of the original document, rendering and no-referrer checks remain.
+function connectReplyPages(input){
+  let source=replace(input,"  const guest=await browser.newContext({viewport:{width:360,height:800},baseURL:'http://127.0.0.1:3200'})",
+    "  const guest=await browser.newContext({viewport:{width:360,height:800},serviceWorkers:'block',baseURL:'http://127.0.0.1:3200'})")
+  source=replace(source,"  await guest.route('**/*',r=>['127.0.0.1','localhost'].includes(new URL(r.request().url()).hostname)?r.continue():r.abort())",
+    '  await limitDesk(guest)')
+  source=replace(source,"  const buyerPage=await guest.newPage()\n  const buyerCheck=watchRendering(buyerPage)",`  let buyerPage!:Page
+  const buyerChecks:Array<()=>void>=[]
+  const buyerCheck=()=>{for(const check of buyerChecks)check()}`)
+  source=replace(source,"  buyerPage.on('request',r=>","  guest.on('request',r=>")
+  source=replace(source,'  const reply=async(path:string,token:string,button:string,expected:string)=>{',
+    "  const reply=async(path:'confirm'|'offer'|'invoice',token:string,button:string,expected:string)=>{")
+  source=replace(source,"    await buyerPage.goto('/external/'+path+'/'+token)",`    const received=await receipts.openBuyer(guest,path,token)
+    buyerPage=received.next
+    buyerChecks.push(received.check)`)
+  source=replace(source,'    await buyerPage.screenshot({path:testInfo.outputPath(\'buyer-\'+path+\'.png\'),animations:\'disabled\'})',
+    `    await buyerPage.screenshot({path:testInfo.outputPath('buyer-'+path+'.png'),animations:'disabled'})
+    buyerCheck()`)
+  source=replace(source,"()=>ok(factory.rpc('portal_factory_rfqs')))",
+    "()=>ok(factory.rpc('portal_factory_rfqs')),await receipts.afterReply('confirm'))")
+  source=replace(source,"  const contract=await receipts.contract(verify=>issueAgreement(page,dealId,customerMail,contractArgs,verify))",
+    `  const fromOffer=await receipts.afterReply('offer')
+  const contract=await receipts.contract(verify=>issueAgreement(fromOffer.next,dealId,customerMail,contractArgs,verify))
+  fromOffer.check()
+  await fromOffer.next.close()`)
+  source=replace(source,"  await guest.close()",
+    `  await guest.close()
+  const fromAgreement=await receipts.afterReply('invoice')
+  await expect(fromAgreement.next.getByRole('region',{name:'入稿と前払い',exact:true})).toBeVisible()
+  fromAgreement.check()
+  await fromAgreement.next.close()
+  console.log('PASS HQ original inbox / 3 issued, 3 customer answers, 3 staff returns through captured links')`)
+  return source
+}
+
 export function cupForms(input,stock){
-  let source=issueForms(instrument(productForms(input,stock)))
+  let source=connectReplyPages(issueForms(instrument(productForms(input,stock))))
   if(stock){
     source=replace(source,'  const {verifyOrderStock}=await import',`  const {fiveWarehouse}=await import('../hq-five-warehouse')
   const warehouse=await fiveWarehouse({admin,staff,company,dealId,orderId,page,access})

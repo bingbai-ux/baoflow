@@ -30,12 +30,14 @@ function local(page: Page) {
   }
 }
 
-// 営業の通常ログインと顧客による最新版の確認は元の通し試験で済んでいる。
+// 営業が回答通知から開いた案件をそのまま使い、営業の代理記録と顧客回答を区別する。
 // 工場の一覧は既存の portal_factory_rfqs を読み、招待IDと回答リンクを照合するだけ。
 export async function factoryRfq(
-  page: Page, role: (name: string) => Promise<void>, preview: RfqPreview,
-  read: () => Promise<Invitation[]>,
+  desk: Page, role: (name: string) => Promise<void>, preview: RfqPreview,
+  read: () => Promise<Invitation[]>, returned: {next:Page;check:()=>void},
 ) {
+  const {next:page}=returned
+  if(desk===page||page.context()!==desk.context())throw Error('営業の通知から同じ担当の案件を開いてください')
   local(page)
   let stage = '合成案件の依頼内容'
   try {
@@ -46,12 +48,19 @@ export async function factoryRfq(
         line.quantities.length !== 1 || line.quantities[0] !== 100 || line.quantity_unit !== '個' ||
         !line.spec_revision || !line.diagram || line.diagram.version !== 'D1') throw Error()
     const revision = line.spec_revision, drawing = line.diagram.id
-    stage = '営業の工場・数量選択'
+    stage = '回答通知の案件と顧客による最新仕様の確認'
     const path = app + '/deals/' + preview.deal_id + '?step=3'
-    await page.goto(path)
     await expect(page).toHaveURL(path)
+    const customer = page.getByRole('region', { name: '顧客の確認', exact: true })
+    await expect(customer.locator('summary').filter({ hasText: /^商品確認済み\s+\d.+（顧客がリンクで確認）$/ })).toBeVisible()
+    await expect(customer.getByRole('alert')).toHaveCount(0)
+    const create = page.getByRole('region', { name: '工場への見積依頼', exact: true })
+      .getByRole('button', { name: '工場に見積を依頼する', exact: true })
+    await expect(create).toBeVisible()
+    await expect(create).toBeEnabled()
+    stage = '営業の工場・数量選択'
     const finish = measureTask(page, 'staff-create-rfq')
-    await page.getByRole('button', { name: '工場に見積を依頼する', exact: true }).click()
+    await create.click()
     const dialog = page.getByRole('dialog', { name: '見積依頼を作成', exact: true })
     await expect(dialog.getByRole('checkbox', { name: / 100個$/ })).toBeChecked()
     for (const name of [/ 200個$/, / 300個$/]) await dialog.getByRole('checkbox', { name }).uncheck()
@@ -81,7 +90,10 @@ export async function factoryRfq(
         !uuid.test(matches[0].invitation_id)) throw Error()
     const invitationId = matches[0].invitation_id
 
+    returned.check()
+    await page.close()
     async function answer(form: Form, reply: Reply) {
+      const page=desk
       let step = '招待の仕様版・図面・数量・取引条件'
       try {
         local(page)
@@ -96,12 +108,23 @@ export async function factoryRfq(
 
         step = '工場ログインと依頼一覧'
         await role('factory')
-        await page.goto(app + '/factory?view=rfqs')
-        await expect(page).toHaveURL(app + '/factory?view=rfqs')
+        await expect(page).toHaveURL(app + '/factory')
+        await expect(page.getByRole('heading', { level: 1 })).toContainText(recipient.name)
+        const nav = page.getByRole('navigation', { name: '工厂工作台', exact: true })
+        const quotes = nav.getByRole('link', { name: '询价 (1)', exact: true })
+        await expect(quotes).toHaveAttribute('href', '/factory?view=rfqs')
+        const done = measureTask(page, 'factory-rfq-invitation')
+        // 未回答の依頼が既に開いていれば、そのまま回答する。注文が先に開く場合だけ一覧を切り替える。
+        if (await quotes.getAttribute('aria-current') !== 'page') {
+          await expect(nav.locator('[aria-current="page"]')).toHaveAttribute('href', '/factory?view=orders')
+          await quotes.click()
+          await expect(page).toHaveURL(app + '/factory?view=rfqs')
+        }
+        await expect(quotes).toHaveAttribute('aria-current', 'page')
+        await expect(page.getByRole('heading', { name: 'Open RFQs / 待回复询价 (1)', exact: true })).toBeVisible()
         const link = page.getByRole('link', { name: 'Submit quotation / 提交报价 →', exact: true })
         await expect(link).toHaveAttribute('href', url.pathname)
         // 一覧は工場アカウント用。回答は一覧から開く招待専用のフォームで行う。
-        const done = measureTask(page, 'factory-rfq-invitation')
         await link.click()
         step = '招待フォームの版と回答'
         await expect(page.getByText('Quantity / 数量: 100 pcs', { exact: true })).toBeVisible()

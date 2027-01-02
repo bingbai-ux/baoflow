@@ -164,12 +164,13 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
   await consignment([])
   await reference(2)
   if(inspect)await inspect('received',40,'250円')
-  async function handoff(reserved,outbound){
+  async function handoff(reserved,outbound,requestNo){
     const review=await readPurchaseDeliveryReview(staff,dealId,orderId)
     check(review.state==='read'&&review.unit==='個'&&review.ordered===100&&review.orderId===orderId&&
       review.direct.planned===60&&review.direct.accepted===60&&review.direct.openDefects===0&&review.direct.documented===0&&
       same(review.stock,{received:40,onHand:40-outbound,reserved,available:40-outbound-reserved,outbound,
         shipped:outbound,deliveryRecorded:0,unmatchedOutbound:0,accepted:null,documented:null})&&
+      same(review.outboundRequests,outbound?[{requestNo,quantity:outbound,status:'shipped'}]:[])&&
       review.unverified.customerInspection===outbound&&review.unverified.deliveryNote===60+outbound,
       'order handoff must distinguish reservations, dispatches and customer inspection')
     console.log('PASS HQ handoff / 60 direct accepted, 40 received, held',reserved,'outbound',outbound,
@@ -256,7 +257,7 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
   // Pending requests are not reservations. Check the effect of further
   // requests and cancellation against the same selected purchase.
   const posted=await snapshot()
-  if(warehouse)await handoff(0,10)
+  if(warehouse)await handoff(0,10,header.request_no)
   const afterShipment=await inventory()
   check(afterShipment.quantity_on_hand===30 && afterShipment.cartons_on_hand===2 && afterShipment.cartons_verified===false,
     'shipment left an unverified former carton count')

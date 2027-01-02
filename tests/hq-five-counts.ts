@@ -14,7 +14,7 @@ export async function observeDesk(page:Page){
     if(!count||frame!==page.mainFrame())return
     if(kind==='actions'||kind==='edits')count[kind]++
   })
-  await page.addInitScript(()=>{
+  const listen=()=>{
     if(location.origin!=='http://127.0.0.1:3200')return
     // Sign-in and the assigned queue can share a document (router.push).
     // Ignore login interactions at event time, not at document creation.
@@ -30,7 +30,10 @@ export async function observeDesk(page:Page){
       if(event.isTrusted&&event.target instanceof Element&&event.target.matches(
         'textarea,select,input:not([type="checkbox"],[type="radio"],[type="password"],[type="hidden"])'))void emit('edits')
     },true)
-  })
+  }
+  await page.addInitScript(listen)
+  // A new tab opened from the local mailbox has already loaded its first document.
+  if(new URL(page.url()).origin==='http://127.0.0.1:3200')await page.evaluate(listen)
   observed.add(page)
 }
 

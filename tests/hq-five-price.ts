@@ -15,7 +15,7 @@ type Scope = {
 export async function saveFirstPrice(page: Page, staff: SupabaseClient, scope: Scope): Promise<void> {
   await limitDesk(page.context())
   const { dealId, supplier, quoteId, productId, variantId, revision, invitationId } = scope
-  if (new URL(page.url()).origin !== origin ||
+  if (page.url() !== origin + '/' || (page.viewportSize()?.width ?? Infinity) >= 768 ||
       (staff as unknown as { supabaseUrl: string }).supabaseUrl.replace(/\/$/, '') !== 'http://127.0.0.1:56081' ||
       ![dealId, supplier, quoteId, productId, variantId, revision, invitationId].every(id => uuid.test(id))) {
     throw Error('専用の合成案件と営業の見積明細が必要です')
@@ -36,29 +36,43 @@ export async function saveFirstPrice(page: Page, staff: SupabaseClient, scope: S
     })
     return data
   }
-  let stage = '初回の工場回答と仕様版'
+  let stage = '営業本人と担当案件'
   try {
+    const { data: { user }, error } = await staff.auth.getUser()
+    if (error || !user?.email?.endsWith('@example.test')) throw Error()
+    const assigned = await staff.from('deals').select('deal_name').eq('id', dealId).eq('sales_user_id', user.id).single()
+    if (assigned.error || assigned.data?.deal_name !== 'コーヒースタンド 紙カップ') throw Error()
+    stage = '初回の工場回答と仕様版'
     const before = await read()
     if (before.selling_price_jpy !== null) throw Error()
-    const path = origin + '/deals/' + dealId + '?step='
-    stage = '商品登録から工場回答への移動'
-    await page.goto(path + '2')
-    await expect(page).toHaveURL(path + '2')
+    stage = 'スマホのホームから担当案件を開く'
+    const cases = page.getByRole('table', { name: '案件一覧', exact: true })
+    const link = cases.locator('a#case-' + dealId)
+    await expect(link).toHaveAccessibleName(assigned.data.deal_name)
+    // The home list links to the next action. Preserve its return path
+    // while reviewing the original factory response before pricing.
+    const step = (n: number) => '/deals/' + dealId + '?step=' + n + '&from=%2F'
+    const entry = await link.getAttribute('href')
+    if (!entry || ![step(3), step(4), step(6)].includes(entry)) throw Error()
+    const finish = measureTask(page, 'staff-price-first')
+    await link.click()
+    await expect(page).toHaveURL(origin + entry)
+    stage = '案件の工程から工場回答へ移動'
     const route = page.getByRole('region', { name: '工程と納期', exact: true })
     const menu = route.locator('button[aria-controls="case-stages"]')
-    const finish = measureTask(page, 'staff-price-first')
-    await menu.click()
-    await route.getByRole('list', { name: '工程の進み具合' }).getByRole('button', { name: /工場見積/ }).click()
-    // 工場見積は、現在の工程に応じて「確認・依頼」か「工場回答」が開く。
-    await expect(page).toHaveURL(url => url.href === path + '3' || url.href === path + '4')
-    if (page.url() === path + '3') {
+    if (entry === step(6)) {
+      await menu.click()
+      await route.getByRole('list', { name: '工程の進み具合' }).getByRole('button', { name: /工場見積/ }).click()
+      await expect(page).toHaveURL(url => url.href === origin + step(3) || url.href === origin + step(4))
+    }
+    if (page.url() === origin + step(3)) {
       await menu.click()
       await route.getByRole('group', { name: 'この工程の作業' }).getByRole('button', { name: /^工場回答/ }).click()
     }
-    await expect(page).toHaveURL(path + '4')
+    await expect(page).toHaveURL(origin + step(4))
     await expect(page.locator('#factory-reply-' + variantId)).toBeVisible()
     await page.getByRole('button', { name: '価格提示を開く', exact: true }).click()
-    await expect(page).toHaveURL(path + '6')
+    await expect(page).toHaveURL(origin + step(6))
 
     stage = '工場単価と為替・費用の入力'
     const panel = page.getByRole('region', { name: '価格の提示', exact: true })
@@ -75,7 +89,7 @@ export async function saveFirstPrice(page: Page, staff: SupabaseClient, scope: S
     await expect(row.locator('td[data-label="原価 円/個"]')).toHaveText('¥19.5')
     await expect(row.locator('td[data-label="総額 円・税別（税込）"]')).toHaveText('¥2,533（¥2,787）')
     stage = '初回価格の保存'
-    if (page.url() !== path + '6') throw Error()
+    if (page.url() !== origin + step(6)) throw Error()
     await panel.getByRole('button', { name: '価格を保存する', exact: true }).click()
     const summary = panel.getByRole('group', { name: '提示する見積の金額' }).getByRole('listitem')
     await expect(summary).toHaveCount(1)

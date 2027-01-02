@@ -9,6 +9,7 @@ import {cupForms,shippingForms} from './hq-five.mjs'
 
 const root=realpathSync(process.cwd())
 const base='tests/local/phase1-paper-cup.spec.ts',flow='tests/local/phase1-fulfillment-flow.ts'
+const leads='tests/local/phase1-leads-flow.ts'
 const file='tests/local/hq-stock-split.spec.ts',delivery='tests/local/hq-stock-delivery.ts'
 const clock='tests/local/hq-stock-close.mjs'
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
@@ -33,6 +34,7 @@ if((process.argv.length!==2 && !business) || process.env.BAO_TEST_STACK!=='isola
     'src/components/process/invoice-panel.tsx',...(business?[]:['src/components/portal/client-portal.tsx'])) ||
   git('hash-object',base)!=='ddffc34debbd5aac314987a2c67bbdb4d92dfd2b' ||
   git('hash-object',flow)!=='5268fb4d5a8a478cba828f70a8860e075037c0b4' ||
+  (five && git('hash-object',leads)!=='26b76f808c5177c034147618e842d29ed299a3fb') ||
   (business?screens.some(([path,hash])=>git('hash-object',path)!==hash):
     git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be') ||
   [file,delivery,clock,'.next',...(business?['stock-inbound.png','stock-received.png','stock-reserved.png','stock-outbound.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
@@ -163,6 +165,12 @@ export function readAtClose(asOf){
 `
 if(five){
   example=cupForms(example,true)
+  // openFiveIntake already reached this list from the mobile menu. Reuse
+  // #9's form and guards in the generated spec, which imports the same helpers.
+  const intake=change(readFileSync(leads,'utf8'),"  await page.goto('/leads')",
+    "  expect(page.url()).toBe('http://127.0.0.1:3200/leads')")
+  example=change(example,"import {leadToProject} from './phase1-leads-flow'",'')+
+    '\n'+intake.slice(intake.indexOf('async function leadToProject('))
   partial=shippingForms(partial)
 }
 const generated=[[delivery,partial],[file,example],[clock,closedReader]]
