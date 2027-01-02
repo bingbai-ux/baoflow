@@ -25,6 +25,10 @@ type Reviewed=Readonly<{
 // not the absence of a grant. Missing or ambiguous records must return null.
 export type ResolvePrintUpload=(db:SupabaseClient,receipt:Receipt)=>Promise<Reviewed|'ordinary'|null>
 
+export const printUploadSource: ResolvePrintUpload | null = null
+type Download=()=>Promise<{data:Blob|null;error:unknown}>
+type Registration=Readonly<{data:unknown;error:unknown}>
+
 const held={state:'held'} as const
 const id=(v:unknown)=>typeof v==='string'&&artworkId.test(v)
 const hash=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex')
@@ -41,8 +45,30 @@ function registered(record:SubmittedRecord,receipt:Receipt,previousProofId:strin
 
 // No client upload permission, service key, file write or proof decision is
 // created here. Keep this object on the server for one POST only.
-export async function openPrintUpload(db:SupabaseClient,request:Receipt,form:FormData,
+export function openPrintUpload(db:SupabaseClient,request:Receipt,form:FormData,
   bytes:Uint8Array,resolve:ResolvePrintUpload){
+  return prepareUpload(db,request,form,bytes,resolve,null)
+}
+
+// The route binds the one server-computed storage path. It keeps ownership
+// of writes, definitive rejection handling and the response to the customer.
+export async function openStoredPrintUpload(db:SupabaseClient,request:Receipt,form:FormData,
+  bytes:Uint8Array,resolve:ResolvePrintUpload|null,download:Download){
+  if(typeof resolve!=='function'||typeof download!=='function')return held
+  const gate=await prepareUpload(db,request,form,bytes,resolve,download)
+  if(gate.state!=='checked')return gate
+  return {state:'checked' as const,
+    // #9 has already read this exact object for a duplicate upload (409).
+    beforeRegister:(duplicate?:Blob)=>gate.beforeRegister(duplicate),
+    afterRegister(result:Registration){
+      const row=result?.error===null?result.data:null
+      const fileId=row&&typeof row==='object'&&'id' in row&&typeof row.id==='string'?row.id:null
+      return gate.afterRegister(fileId)
+    }}
+}
+
+async function prepareUpload(db:SupabaseClient,request:Receipt,form:FormData,
+  bytes:Uint8Array,resolve:ResolvePrintUpload,download:Download|null){
   if(typeof window!=='undefined'||typeof resolve!=='function')return held
   try{
     const input={...request}
@@ -62,6 +88,16 @@ export async function openPrintUpload(db:SupabaseClient,request:Receipt,form:For
       form.get('requestId')===requestId&&form.get('dealId')===dealId&&form.get('orderId')===orderId&&
       form.get('variantId')===variantId&&form.get('revision')===specRevision&&versionLabel(form.get('version'))===version
     if(!current())return held
+    async function matchesStored(stored?:Blob){
+      if(!current())return false
+      if(stored===undefined&&download){
+        const result=await download()
+        if(result.error!==null||!result.data)return false
+        stored=result.data
+      }
+      return stored instanceof Blob&&stored.size===bytes.length&&
+        hash(new Uint8Array(await stored.arrayBuffer()))===digest&&hash(bytes)===digest&&current()
+    }
     let pin:Active|undefined
     const source:CustomerPrintSource={...originals,
       async active(target){
@@ -73,6 +109,9 @@ export async function openPrintUpload(db:SupabaseClient,request:Receipt,form:For
       async submitted(target){
         if(target.actorId!==actorId||target.clientId!==companyId||target.proofId!==fileId)return null
         const record=await originals.submitted(target)
+        // Keep the receipt-only download inside the two authenticated
+        // reads. A missing original must never reopen a submission.
+        if(!record||(mode==='receipt'&&download&&!await matchesStored()))return null
         const after=registered(record,input,previousProofId)
         if(!after||!current())return null
         if(pin){
@@ -97,12 +136,11 @@ export async function openPrintUpload(db:SupabaseClient,request:Receipt,form:For
     if(!pin||(await opening.beforeSave(db,form,digest)).state!=='matched'||!current()||hash(bytes)!==digest)return held
 
     let stage:'stored'|'registration'|'closed'='stored'
-    async function beforeRegister(stored:Blob){
+    async function beforeRegister(stored:Blob|undefined){
       if(stage!=='stored')return false
       stage='closed'
       try{
-        if(!current()||!(stored instanceof Blob)||stored.size!==bytes.length||
-           hash(new Uint8Array(await stored.arrayBuffer()))!==digest)return false
+        if(!await matchesStored(stored))return false
         // Storage is a separate operation. Re-read the same frozen review,
         // authenticated customer and order before calling #9's register RPC.
         const next=await openCustomerPrintForm(db,displayed,source)
@@ -111,7 +149,7 @@ export async function openPrintUpload(db:SupabaseClient,request:Receipt,form:For
         return true
       }catch{return false}
     }
-    async function afterRegister(registeredId:string){
+    async function afterRegister(registeredId:string|null){
       if(stage!=='registration')return false
       stage='closed'
       return registeredId===fileId&&await verified()

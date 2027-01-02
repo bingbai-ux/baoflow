@@ -7,7 +7,8 @@ import { checkAdoptedMaster, reviewContent } from '../src/lib/product/catalog'
 import { bindCupCatalog } from '../src/lib/product/catalog-adoption'
 import { adoptedCup } from './fixtures/product-adoption'
 import { initialCupFixture,initialCupQuotationFixture } from './fixtures/product-initial'
-import { bindCustomerPrintQuote, openPrintUpload, type PrintQuoteGrant, type ResolvePrintUpload } from '../src/lib/product/print-upload'
+import { bindCustomerPrintQuote, openPrintUpload, openStoredPrintUpload, printUploadSource,
+  type PrintQuoteGrant, type ResolvePrintUpload } from '../src/lib/product/print-upload'
 import { connectPrintOwner, type PrintOwner, type PrintReview } from '../src/lib/product/print-owner'
 import { readInitialCupProof, readInitialCupRelease, type InitialCupSource } from '../src/lib/product/initial-proof'
 import { centred } from '../src/lib/product/placement'
@@ -904,6 +905,28 @@ test('合成の採用原本と見積から本人の入稿開始・登録直前�
   const verified=await submit()
   assert.equal(verified.state,'checked')
   assert.equal(await verified.beforeRegister(input.file),true)
+  // The upload route can read only the object it just addressed. A 409
+  // has already supplied that blob, while a new upload needs a fresh read.
+  let downloads=0
+  const route=(issuer:ResolvePrintUpload|null,object:Blob=input.file)=>
+    openStoredPrintUpload(db,receipt,form,bytes,issuer,async()=>{
+      downloads++
+      return {error:null,data:object}
+    })
+  assert.deepEqual(await route(printUploadSource),{state:'held'})
+  assert.deepEqual(await route(async()=>'ordinary'),{state:'ordinary'})
+  assert.deepEqual(await route(async()=>({...reviewUpload,companyId:id(232)})),{state:'held'})
+  const duplicate=await route(resolve)
+  assert.equal(duplicate.state,'checked')
+  assert.equal(await duplicate.beforeRegister(input.file),true)
+  assert.equal(downloads,0)
+  const registered={data:{id:proofId,replayed:false},error:null}
+  assert.equal(await duplicate.afterRegister({...registered,error:{message:'unknown'}}),false)
+  const replaced=await route(resolve,new Blob([other]))
+  assert.equal(replaced.state,'checked')
+  assert.equal(await replaced.beforeRegister(),false)
+  assert.equal(await replaced.beforeRegister(input.file),false)
+  assert.equal(downloads,1)
   // Normal provider with read-only, in-memory #9 files. No socket or writes.
   const print={...use,artwork,digest,version:input.version,key:{...key,proofId,clientId:buyer.clientId}}
   const adopted=structuredClone({order,product:row.product,master,print})
@@ -938,16 +961,20 @@ test('合成の採用原本と見積から本人の入稿開始・登録直前�
   data.actorId=data.profileId=id(240)
   assert.equal((await normal()).state,'held')
   data.actorId=data.profileId=buyer.actorId
-  const reserved=await normal()
+  const reserved=await route(connectPrintOwner(service,owner).resolve)
   assert.equal(reserved.state,'checked')
-  assert.equal(await reserved.beforeRegister(input.file),true)
+  assert.equal(await reserved.beforeRegister(),true)
+  assert.equal(downloads,2)
   // Only project a synthetic successful #9 submission, no storage or RPC writes.
   data.proof.history=[{id:proofId,version:input.version,digest,at:'2026-02-01T00:00:00Z',decisions:[]}]
   data.order.proof='review'
   assert.deepEqual(await stale.beforeSave(db,form,digest),held)
   const submitted={...active,evidence:{...evidence,link:{...pin,...key,proofId,digest,proof:structuredClone(data.proof)}}}
   stage='unknown'
-  assert.equal(await reserved.afterRegister(proofId),true)
+  assert.equal(await reserved.afterRegister(registered),true)
+  assert.equal(await duplicate.afterRegister(registered),false)
+  assert.deepEqual(await route(connectPrintOwner(service,owner).resolve),{state:'registered'})
+  assert.equal(downloads,3)
   assert.deepEqual(await normal(),{state:'registered'})
   stored=pdf
   assert.deepEqual(await normal(),{state:'held'})
@@ -959,6 +986,8 @@ test('合成の採用原本と見積から本人の入稿開始・登録直前�
   assert.equal(await verified.afterRegister(proofId),false)
   const receiptOnly:ResolvePrintUpload=async()=>({...reviewUpload,mode:'receipt'})
   assert.equal((await submit(receiptOnly)).state,'registered')
+  assert.deepEqual(await route(receiptOnly,new Blob([other])),{state:'held'})
+  assert.deepEqual(await route(async()=>({...reviewUpload,mode:'receipt',previousProofId:id(233)})),{state:'held'})
   assert.equal((await submit()).state,'held')
   const read=()=>readCustomerPrintValidity(db,{...key,proofId},originals)
   assert.equal((await read()).state,'pending')
@@ -991,6 +1020,7 @@ test('合成の採用原本と見積から本人の入稿開始・登録直前�
     {expiresAt:period.validFrom},{previousProofId:id(237)},{decision:{...decision,id:id(238)}}])
     assert.equal((await bind([{...permission,...change}]).studio(cupKey)).state,'held')
   data.actorId=data.profileId=id(239)
+  assert.deepEqual(await route(receiptOnly),{state:'held'})
   assert.deepEqual(await bind().readQuote(ask),unavailable)
   data.actorId=data.profileId=buyer.actorId
   const renewed={...permission,validFrom:'2026-01-02T00:00:00Z'}
@@ -1006,6 +1036,7 @@ test('合成の採用原本と見積から本人の入稿開始・登録直前�
   assert.deepEqual(await (await withQuote.quote(db,selected)).readQuote(ask),unavailable)
   assert.equal((await read()).state,'held')
   assert.equal((await submit(receiptOnly)).state,'held')
+  assert.deepEqual(await route(receiptOnly),{state:'held'})
   assert.deepEqual(await bind().readQuote(ask),unavailable)
 })
 
