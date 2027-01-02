@@ -99,3 +99,102 @@ export function partialExercise(staff,colleague,actorId,afterRecord){
     return {input,...receipt}
   }
 }
+
+// Separate fixture. Both selections must reach the real registration boundary
+// before either proceeds. A stale draft held by a reader is not a DB refusal.
+export async function partialCeiling({staff,actorId,dealId,company,orderId,agreementId,quoteId,afterRecord}){
+  check(new URL(staff.supabaseUrl).href==='http://127.0.0.1:56081/' && typeof afterRecord==='function',
+    'isolated sales fixture')
+  install()
+  const {readPurchaseInboundAllocation,preparePurchaseInboundInput}=await import('../src/lib/finance/delivery-balance.ts')
+  const {readInboundQuality}=await import('../src/lib/product/shipment.ts')
+  const {readPackingCheck}=await import('../src/lib/product/packing-check.ts')
+  const plans=await staff.from('shipment_plans').select('quantity').eq('order_id',orderId)
+    .eq('deal_id',dealId).eq('client_id',company)
+  check(!plans.error && plans.data?.length===3 && plans.data.every(row=>row.quantity===20),'three direct plans of 20')
+
+  async function balance(booked,evidence){
+    const view=await readPurchaseInboundAllocation(staff,dealId,orderId,async(db,key)=>{
+      const qc=await readInboundQuality(db,key)
+      check(key.salesId===actorId && key.quoteId===quoteId && (!booked || qc.evidence===evidence),
+        'unchanged sales, quote and QC evidence')
+      return qc
+    })
+    check(view.state==='read' && view.orderId===orderId && view.unit==='個' && view.ordered===100 &&
+      view.directPlanned===60 && view.inboundBooked===booked && view.unallocated===40-booked &&
+      same(view.quality,{approved:92,current:true,available:32-booked}) && view.preparation,
+      'assigned purchase and remaining QC quantity')
+    return view
+  }
+  async function original(){
+    const {data,error}=await staff.from('inbound_shipments').select(
+      'id,deal_id,client_id,source_request_key,created_by,status,received_by,updated_at')
+      .eq('purchase_order_id',orderId).single()
+    check(!error && data?.deal_id===dealId && data.client_id===company && data.created_by===actorId,
+      'exactly one original for this purchase')
+    await afterRecord(data.updated_at)
+    return data
+  }
+  const overLimit=reply=>reply?.data===null && reply.error?.code==='P0001' &&
+    reply.error.message==='Allocation exceeds QC approved cumulative quantity'
+  let release
+  const ready=new Promise(resolve=>{release=resolve})
+  const replies=new Map()
+  let writes=0
+  const db=new Proxy(staff,{get(source,prop){
+    if(prop!=='rpc')return Reflect.get(source,prop,source)
+    return async(name,args,...options)=>{
+      if(name!==command)return source.rpc(name,args,...options)
+      const key=args.p_input.request_key
+      check(++writes<=2 && !replies.has(key) && args.p_shipment_no===null,'two distinct submissions only')
+      replies.set(key,null)
+      if(writes===2)release()
+      await ready
+      check(writes===2,'both selections reached registration')
+      const result=await source.rpc(name,args,...options)
+      if(!result.error)await original()
+      replies.set(key,result)
+      return result
+    }
+  }})
+  const select=async()=>partialBooking({staff:db,actorId,dealId,company,orderId,agreementId,quoteId,
+    requestKey:randomUUID(),quantity:20,view:await balance(0),first:null})
+  const choices=await Promise.all([select(),select()])
+  const [left,right]=choices.map(choice=>choice.input)
+  check(left.request_key!==right.request_key && same({...left,request_key:right.request_key},right),
+    'independent selections of the same carton')
+  // Release the peer without writing if either selection stops before the gate.
+  const receipts=await Promise.all(choices.map(choice=>choice.submit().finally(()=>release())))
+  const winner=receipts.findIndex(receipt=>receipt.state==='read')
+  check(writes===2 && winner>=0 && same(receipts[1-winner],held) &&
+    overLimit(replies.get(choices[1-winner].input.request_key)),'one concurrent refusal at the QC limit')
+  const accepted=choices[winner],receipt=receipts[winner],{input}=accepted
+  const reply=replies.get(input.request_key),row=await original()
+  check(!reply?.error && reply?.data?.success && reply.data.shipmentId===receipt.shipmentId &&
+    row.id===receipt.shipmentId && row.source_request_key===input.request_key && row.status==='in_transit' &&
+    receipt.original==='matched' && !receipt.canResend && receipt.expectedQuantity===20 &&
+    receipt.receivedQuantity===null && same(await accepted.lookup(),receipt) && writes===2,
+    'one accepted request and read-only recovery')
+
+  const posted=await staff.rpc('receive_inbound_shipment_atomic',{p_shipment_id:receipt.shipmentId,
+    p_received:[{line_id:receipt.lineId,quantity_unit:'個',received_quantity:20,received_cartons:1}]})
+  check(!posted.error && posted.data?.success,'post the one accepted carton')
+  const arrived=await original()
+  check(arrived.id===row.id && arrived.status==='received' && arrived.received_by===actorId &&
+    same(await accepted.lookup(),{...receipt,status:'received',receivedQuantity:20}) && writes===2,
+    'same receipt after posting')
+  const view=await balance(20,input.partial.quality)
+  check(same(await preparePurchaseInboundInput(staff,dealId,orderId,view,20,readPackingCheck,readInboundQuality),
+    {state:'held'}),'20 unallocated but only 12 approved')
+
+  // Exercise the existing DB ceiling independently of the held preparation.
+  const {line,...source}=view.preparation
+  check(line.item_id && line.item_name===input.lines[0].item_name && line.quantity_unit==='個',
+    'same received item on the second selection')
+  const excess={...source,request_key:randomUUID(),lines:[{...line,expected_quantity:20,expected_cartons:1}],
+    partial:{...input.partial,booked:20,origin_line:receipt.lineId}}
+  check(overLimit(await staff.rpc(command,{p_input:excess,p_shipment_no:null})),'second carton rejected at the QC limit')
+  check(same(await original(),arrived) && same(await balance(20,input.partial.quality),view),
+    'no extra booking or changed reservation')
+  console.log('PASS HQ isolated QC 92 / direct 60, concurrent 20 + 20 accepted once, received 20, remaining 12 blocked 20 twice')
+}

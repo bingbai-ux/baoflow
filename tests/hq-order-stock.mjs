@@ -127,6 +127,13 @@ async function isolatedActors(databases){
   return actors
 }
 
+// Synthetic boundary only. Not counted as an actor completing the five-party UI.
+export async function verifyPartialLimit({staff,colleague,client,foreign,...selection}){
+  const actors=await isolatedActors([staff,colleague,client,foreign])
+  const {partialCeiling}=await import('./hq-partial-inbound.mjs')
+  return partialCeiling({staff,actorId:actors.get(staff),...selection,afterRecord})
+}
+
 async function isolatedStock({staff,colleague,client,foreign,company,dealId,agreementId,today}){
   const actors=await isolatedActors([staff,colleague,client,foreign])
   const {seq}=await read(staff.from('order_agreements').select('seq').eq('id',agreementId).eq('deal_id',dealId)

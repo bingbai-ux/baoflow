@@ -17,7 +17,8 @@ const resume=process.argv.length===3 && process.argv[2]==='--resume'
 const direct=process.argv.length===3 && process.argv[2]==='--direct'
 const versioned=process.argv.length===3 && process.argv[2]==='--partial'
 const five=direct||resume||versioned||process.argv.length===3 && process.argv[2]==='--five'
-const usage=five||process.argv.length===3 && process.argv[2]==='--usage'
+const ceiling=process.argv.length===3 && process.argv[2]==='--partial-limit'
+const usage=ceiling||five||process.argv.length===3 && process.argv[2]==='--usage'
 const trial=process.argv.length===3 && process.argv[2]==='--trial'
 const business=usage||trial||process.argv.length===3 && process.argv[2]==='--business'
 const screens=[
@@ -151,6 +152,31 @@ partial+=`  for(const p of planned)await checked(execute(factory,'report',{
   expect((await current()).deal_status).toBe('in_production')
 }
 `
+// Separate allocation boundary. Submit 92 through the same QC command;
+// never change the 100-unit order or edit an existing approval or posting.
+if(ceiling){
+  partial=change(partial,'quantity:100,completed_on:qcInfo.today','quantity:92,completed_on:qcInfo.today')
+  partial=change(partial,'quantity:100,expected_allocated:0','quantity:92,expected_allocated:0')
+  for(const [left,occurrences] of [[100,3],[80,2],[60,1]]){
+    const call='release(20,'+left+')'
+    if(partial.split(call).length!==occurrences+1)throw Error('Review the approved lot balance')
+    partial=partial.replaceAll(call,'release(20,'+(left-8)+')')
+  }
+  example=before(example,"  const {verifyOrderStock}=await import('../hq-order-stock.mjs')")+`
+  const {verifyPartialLimit}=await import('../hq-order-stock.mjs')
+  const workdir=process.cwd()
+  try{
+    process.chdir(resolve(testInfo.file,'../../..'))
+    await verifyPartialLimit({staff,colleague,client,foreign,dealId,company,orderId,
+      agreementId:contract.id,quoteId:quote.id})
+  }finally{process.chdir(workdir)}
+  verifyRender()
+})
+`
+  example=change(example,'紙カップ100個の直送と保管を分け、再検収、確保、出庫と残数を照合する',
+    '工場検品92個、直送60個の同じ発注で倉庫予定20個の二重割当と自動減数を拒否する')
+}
+
 // Bind a synthetic close only inside the finance reader. The existing
 // authenticated clients, DB, Playwright and the rest of this test keep
 // their real clocks. No edits to a posting, JWT or the production reader.
