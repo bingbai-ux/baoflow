@@ -6,7 +6,7 @@ import { emptyBasket, finishHeldReview, heldReview, portalCart, readBasket, repe
 import { confirmCheckout, putLine, reviewCart, selectionKey, selectLine } from '../src/lib/commerce/checkout'
 import { bindIssuedCustomerReorder, readCustomerReorderReceipt,
   type CustomerReorderAdapter, type CustomerReorderTransact } from '../src/lib/commerce/customer-reorder'
-import { beginDelivery, readCustomerDocumentHistory, readCustomerDocumentTotals, readDeliveredSource } from '../src/lib/commerce/delivered-source'
+import { beginDelivery, readCustomerDocumentHistory, readCustomerDocumentTotals, readDeliveredSource, readPartialDelivery } from '../src/lib/commerce/delivered-source'
 import { reviewFingerprint, type CheckedDraft } from '../src/lib/commerce/draft'
 import type { HistoryTransaction, IssuedReceipt } from '../src/lib/commerce/history'
 import { buyerSessionSql, createBuyerTransactions } from '../src/lib/commerce/buyer-session'
@@ -316,6 +316,60 @@ test('複数明細の再読中に本人・同額の両版・2件目の受領が�
   }
   for(const table of [account,documents,packets])
     assert.deepEqual(await readCustomerDocumentTotals(local(multiCase(),undefined,table).db,deal),{state:'held'})
+})
+
+function splitDelivery(){
+  const x=example()
+  x.case.payload.simple_status='in_production'
+  x.case.payload.document.stage=x.documents[0].stage='invoice'
+  Object.assign(x.account.payload.dates[deal],{partial:true,actualOn:null})
+  for(const o of [x.account.payload.orders[0],x.orders[0]])
+    for(const plan of o.plans)Object.assign(plan,{quantity:20,accepted:20,document:false})
+  return x
+}
+
+test('直送検収 | 100個のうち20個ずつ3便のみ。残りの受領・在庫・金額・再注文には使わない',async()=>{
+  for(const stage of ['invoice','settled']){
+    const x=splitDelivery()
+    x.case.payload.document.stage=x.documents[0].stage=stage
+    const {db,calls,read}=local(x)
+    assert.deepEqual(await readPartialDelivery(db,deal,order),
+      {state:'read',scope:'partial',quantity:100,unit:'個',directAccepted:60,canReorder:false})
+    for(const name of ['user',account,documents,packets,queue])assert.equal(calls.filter(k=>k===name).length,2,name)
+    assert.deepEqual(await read(),{state:'held'})
+    await assert.rejects(beginDelivery(db,deal))
+  }
+})
+
+test('直送検収 | 別発注・別会社・未検収・保留・数量・単位・再読中の変更では出さない',async()=>{
+  const other=local(splitDelivery())
+  assert.deepEqual(await readPartialDelivery(other.db,deal,id(86)),{state:'held'})
+  assert.ok(!other.calls.includes(queue) && !other.calls.includes(packets))
+  assert.deepEqual(await readPartialDelivery(local(example()).db,deal,order),{state:'held'})
+  const edits:Change[]=[
+    x=>x.login=null,x=>x.account.payload.role='sales',x=>x.packets[0].client_id=id(51),
+    x=>x.packets[1].snapshot.revision=id(51),x=>x.documents[0].stage='pending',
+    x=>x.account.payload.dates[deal].receivedCount=2,x=>x.account.payload.dates[deal].partial=false,
+    x=>x.orders[0].case_id=id(51),x=>x.orders[0].unit='巻',x=>x.orders[0].quantity=60,
+    x=>x.orders[0].plans[1].id=id(51),x=>x.orders[0].plans[0].accepted=19,
+    x=>x.account.payload.orders[0].plans[0].accepted=19,
+    x=>[x.orders[0],x.account.payload.orders[0]].forEach(o=>Object.assign(o.plans[0],{accepted:19,held:1})),
+    x=>[x.orders[0],x.account.payload.orders[0]].forEach(o=>o.plans[0].shipping_ref=o.plans[1].shipping_ref),
+    x=>[x.orders[0],x.account.payload.orders[0]].forEach(o=>Object.assign(o.plans[0],{quantity:61,accepted:61})),
+  ]
+  for(const [i,edit] of edits.entries()){
+    const x=splitDelivery()
+    edit(x)
+    assert.deepEqual(await readPartialDelivery(local(x).db,deal,order),{state:'held'},'case '+i)
+  }
+  for(const [table,edit] of [
+    ['user',x=>x.login=id(51)],
+    [packets,x=>x.packets.forEach(p=>p.snapshot.revision=id(51))],
+    [queue,x=>x.orders[0].plans[0].updated='2027-01-04T10:00:00Z'],
+  ] as [string,Change][]){
+    const {db}=local(splitDelivery(),(x,name,n)=>{if(table===name && n===2)edit(x)})
+    assert.deepEqual(await readPartialDelivery(db,deal,order),{state:'held'},table)
+  }
 })
 
 test('本人が全3便を検収。承認済みの1明細の前回金額だけを返し、購入・保存を許可しない',async()=>{

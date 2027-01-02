@@ -191,15 +191,60 @@ async function visibleCase(db:Database,actor:string,sourceId:string){
   return {ws,company,deal,invoiceId:deal.document.id,jobs:deal.jobs}
 }
 
-async function inspected(db:Database,sourceId:string,orderId:string){
+async function inspectedPlans(db:Database,sourceId:string,orderId:string){
   const shipment=await db.rpc('phase1_shipping_queue',{p_actor:'client',p_order_id:orderId})
   const orders=shippingOrders('client',shipment.data)
   requireFact(!shipment.error && orders?.length===1)
   const order=orders[0]
   requireFact(order.id===orderId && order.case_id===sourceId && order.proof===null && order.plans.length &&
-    order.plans.every(plan=>plan.delivered && plan.held===0 && plan.accepted===plan.quantity) &&
-    order.plans.reduce((sum,p)=>sum+p.quantity,0)===order.quantity)
+    order.plans.every(plan=>plan.delivered && plan.held===0 && plan.accepted===plan.quantity))
   return order
+}
+
+async function inspected(db:Database,sourceId:string,orderId:string){
+  const order=await inspectedPlans(db,sourceId,orderId)
+  requireFact(order.plans.reduce((sum,p)=>sum+p.quantity,0)===order.quantity)
+  return order
+}
+
+// A client may have inspected every visible plan while the PO is still
+// incomplete. Neither the destination nor receipt of the balance is known.
+async function partialDelivery(db:Database,actor:string,sourceId:string,orderId:string){
+  const ws=await customerWorkspace(db)
+  const company=ws.companyId,day=ws.dates.rows[sourceId]
+  const matches=ws.deals.filter(d=>d.id===sourceId)
+  requireFact(ws.actorId===actor && uuid(company) && matches.length===1 && ws.dates.error===null &&
+    day?.partial===true && day.actualOn===null && day.receivedCount===day.planCount)
+  const {document,jobs,simple_status}=matches[0]
+  requireFact((simple_status==='in_production'||simple_status==='shipped') &&
+    document?.deal===sourceId && (document.stage==='invoice'||document.stage==='settled') &&
+    jobs?.length && jobs.length===day.planCount &&
+    jobs.every(job=>job.href.startsWith('/portal/shipments/'+orderId+'?plan=') &&
+      job.stage===9 && job.priority==='information'))
+  const [bill,order]=await Promise.all([
+    documents(db,company,sourceId,document.id,edition,document.stage),inspectedPlans(db,sourceId,orderId),
+  ])
+  const {quantity,unit}=bill.line
+  const directAccepted=order.plans.reduce((sum,p)=>sum+p.quantity,0)
+  requireFact(order.unit===unit && order.quantity===quantity && directAccepted<quantity &&
+    new Set(order.plans.map(p=>p.shipping_ref)).size===order.plans.length &&
+    stableStamp([customerShipments([sourceId],[order]).get(sourceId)])===stableStamp([jobs]))
+  return {stamp:stableStamp([actor,company,sourceId,simple_status,document,day,bill,order]),
+    result:{state:'read',scope:'partial',quantity,unit,directAccepted,canReorder:false} as const}
+}
+
+// Separate display-only read. Never a fallback for a missing delivered source.
+export async function readPartialDelivery(db:Database,sourceId:string,orderId:string){
+  try{
+    requireFact(typeof window==='undefined' && uuid(sourceId) && uuid(orderId))
+    const start=await db.auth.getUser(),actor=start.data.user?.id
+    requireFact(!start.error && uuid(actor))
+    const first=await partialDelivery(db,actor,sourceId,orderId)
+    const last=await partialDelivery(db,actor,sourceId,orderId)
+    const end=await db.auth.getUser()
+    requireFact(!end.error && end.data.user?.id===actor && first.stamp===last.stamp)
+    return last.result
+  }catch{return {state:'held'} as const}
 }
 
 type VisibleCase=Awaited<ReturnType<typeof visibleCase>>
