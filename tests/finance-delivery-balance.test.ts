@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { PurchaseStock } from '../src/lib/finance/purchase-stock'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase,
+  readPurchaseDeliveryReview,
   readReplenishmentByPurchase } from '../src/lib/finance/delivery-balance'
 import { bindAssignedUsageCatalog, bindOrderedStockCatalog, bindStockUsageCatalog, createSupplyReader, issuedCaseSupply, issuedPurchaseSupply, readCaseSupply, readCaseUsageCatalog, readPurchaseSupply,
   type PurchaseSupplyRecords, type SupplyIssuer, type SupplyRecords } from '../src/lib/finance/supply-records'
@@ -146,6 +147,67 @@ function twoReceipts(){
   tx.splice(1,0,{...tx[0],id:uuid(63),created_at:second.received_at})
   return s
 }
+
+test('発注ごとの納品照合 | 直送検収60、倉庫40の確保・出庫・配達10。検収と納品書の不足を分ける',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T10:00:00+09:00')})
+  const {actor,data}=twoReceipts()
+  for(const p of data.inbound_shipments)Object.assign(p,{updated_at:p.received_at??received+'T00:00:00Z'})
+  const indexed={...data,inbound_shipment_items:data.inbound_shipments.flatMap(
+    p=>p.inbound_shipment_items.map(item=>({...item,inbound_shipments:p})))}
+  const run=(hook?:Hook,user=actor)=>readPurchaseDeliveryReview(local(indexed,hook,user).db,ref.dealId,uuid(4))
+  const lines=data.shipment_request_items
+  lines.shift()
+  const [line]=lines,sent=structuredClone(line.request)
+  line.quantity=4
+  lines.push({...line,id:uuid(41),quantity:6})
+  const outbound=data.inventory_transactions.pop()!
+  data.inventory_items[0].quantity_on_hand=40
+  Object.assign(line.request,{status:'confirmed',shipped_at:null,shipped_by:null})
+  const reserved=await run()
+  assert.ok(reserved.state==='read')
+  assert.deepEqual(reserved.stock,{received:40,onHand:40,reserved:10,available:30,outbound:0,
+    shipped:0,deliveryRecorded:0,unmatchedOutbound:0,accepted:null,documented:null})
+  assert.deepEqual(reserved.unverified,{customerInspection:0,deliveryNote:0})
+  data.inventory_transactions.push(outbound)
+  data.inventory_items[0].quantity_on_hand=30
+  Object.assign(line.request,sent)
+  const shipped=await run()
+  assert.ok(shipped.state==='read')
+  assert.deepEqual(shipped.stock,{received:40,onHand:30,reserved:0,available:30,outbound:10,
+    shipped:10,deliveryRecorded:0,unmatchedOutbound:0,accepted:null,documented:null})
+  assert.deepEqual(shipped.unverified,{customerInspection:10,deliveryNote:10})
+  for(const plan of data.shipment_plans){
+    plan.shipment_delivery_documents=[]
+    plan.shipment_mail_receipts=[]
+  }
+  line.request.status='delivered'
+  const arrived=await run()
+  assert.ok(arrived.state==='read')
+  assert.deepEqual(arrived.direct,{planned:60,accepted:60,openDefects:0,documented:0})
+  assert.deepEqual(arrived.stock,{...shipped.stock,shipped:0,deliveryRecorded:10})
+  assert.deepEqual(arrived.unverified,{customerInspection:10,deliveryNote:70})
+  assert.deepEqual(await run(undefined,uuid(91)),{state:'held'})
+  assert.deepEqual(await run((table,n)=>{
+    if(table==='shipment_request_items' && n===2)line.request.status='shipped'
+  }),{state:'held'})
+  const extra=structuredClone(indexed.inbound_shipment_items[0])
+  extra.id=uuid(70)
+  extra.inbound_shipments.purchase_order_id=uuid(71)
+  indexed.inbound_shipment_items.push(extra)
+  assert.deepEqual(await run(),{state:'held'})
+})
+
+test('発注ごとの納品照合 | 同量の別発注、未着や単位違いを他の品目で埋めない',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T10:00:00+09:00')})
+  const data=twoOrders()
+  const run=(id:string)=>readPurchaseDeliveryReview(local(data,undefined,uuid(3)).db,ref.dealId,id)
+  assert.deepEqual(await run(uuid(4)),{state:'held'})
+  const second=await run(uuid(30))
+  assert.ok(second.state==='read')
+  assert.deepEqual([second.orderId,second.direct.accepted,second.stock.onHand],[uuid(30),0,100])
+  data.inventory_items[1].unit='巻'
+  assert.deepEqual(await run(uuid(30)),{state:'held'})
+})
 
 test('同じ発注・品目への入庫20個を2回。2回目の到着と出荷を1件ずつ照合し、引当を再度引かない',async()=>{
   const s=twoReceipts(),before=structuredClone(s.data)

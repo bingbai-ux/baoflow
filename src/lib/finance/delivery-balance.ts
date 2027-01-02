@@ -260,12 +260,14 @@ export function readOrderSupplyByPurchase(db:SupabaseClient,dealId:string,orderI
   return byPurchase(db,dealId,orderId,today,dispatchFrom,true,reader)
 }
 
+const previousDay=(today:string)=>new Date(Date.parse(today)-86400000).toISOString().slice(0,10)
+
 // Staff open this at any time of day. Never advance the closing date
 // just to include a posted receipt. Pin the live reading on the server.
 export function readCurrentOrderSupply(db:SupabaseClient,dealId:string,orderId:string,reader?:SupplyReader){
   const observedAt=new Date().toISOString()
   const today=todayInJapan()
-  const from=reader?.source==='record'?reader.from:new Date(Date.parse(today)-86400000).toISOString().slice(0,10)
+  const from=reader?.source==='record'?reader.from:previousDay(today)
   return byPurchase(db,dealId,orderId,today,from,true,reader,observedAt)
 }
 
@@ -481,7 +483,7 @@ async function directOrders(db:SupabaseClient,ref:OrderRef,ids:string[]){
 // agreement and selected purchase have been identified.
 async function assignedCase<T>(db:SupabaseClient,dealId:string,
   read:(ref:OrderRef,rows:StockLine[],periodFor:(from:string)=>NonNullable<Period>,recheck:()=>Promise<void>,
-    companyId:string)=>Promise<T>){
+    companyId:string,plans:Evidence['plans'])=>Promise<T>){
   try{
     const observedAt=new Date().toISOString(),asOf=todayInJapan()
     check(typeof window==='undefined',reason)
@@ -495,16 +497,56 @@ async function assignedCase<T>(db:SupabaseClient,dealId:string,
       const rows=view.lines.map((_,i)=>stockLine(view,first,scope,i))
       const warehouse=rows.filter(row=>row.link.due>0)
       check(warehouse.length>0,reason)
-      if(warehouse.length===rows.length)return read(ref,rows,periodFor,recheck,scope.issuerId)
+      if(warehouse.length===rows.length)return read(ref,rows,periodFor,recheck,scope.issuerId,first.plans)
       const direct=rows.filter(row=>row.link.due===0).map(row=>row.order.id)
       check(warehouse.length+direct.length===rows.length,reason)
       const before=await directOrders(db,ref,direct)
       return read(ref,warehouse,periodFor,async()=>{
         await recheck()
         check(await directOrders(db,ref,direct)===before,reason)
-      },scope.issuerId)
+      },scope.issuerId,first.plans)
     },true)
   }catch{return {state:'held'} as const}
+}
+
+// Current sales handoff for a fully received, dedicated warehouse allocation.
+// A request status describes dispatch, never the customer's inspection. The
+// ledger has no movement-to-request FK, so publish only disjoint item totals.
+export function readPurchaseDeliveryReview(db:SupabaseClient,dealId:string,orderId:string){
+  return assignedCase(db,dealId,async(ref,rows,periodFor,recheck,_issuer,plans)=>{
+    const matches=rows.filter(row=>row.order.id===orderId)
+    check(matches.length===1,reason)
+    const {line,link}=matches[0],period=periodFor(previousDay(todayInJapan()))
+    let shipped=0,deliveryRecorded=0
+    const finish=await preparePurchaseStock(db,dealId,ref.clientId,link,period,async register=>{
+      check(register.remainder.remaining===0,reason)
+      const verify=async()=>{await readItemInflows(db,register.item.id,register)}
+      await verify()
+      for(const {header,units} of register.requests.values()){
+        if(header.status==='shipped')shipped+=units
+        if(header.status==='delivered')deliveryRecorded+=units
+      }
+      return verify
+    })
+    await recheck()
+    const {received,onHand,reserved,available,outbound}=await finish()
+    check(todayInJapan()===period.asOf && line.planned+received===line.ordered &&
+      shipped+deliveryRecorded<=outbound,reason)
+    // reconcilePlan has checked the note against the fully accepted plan,
+    // including its client, quantity, unit, transport reference and date.
+    let documented=0
+    for(const plan of plans){
+      if(plan.order_id===orderId && one(plan.shipment_delivery_documents))documented+=plan.quantity
+    }
+    // Exclude stock still on the shelf, including reservations. The two
+    // outstanding proof counts overlap and must never be added together.
+    const reviewUnits=line.planned+outbound
+    return {state:'read',orderId,unit:line.unit,ordered:line.ordered,
+      direct:{planned:line.planned,accepted:line.accepted,openDefects:line.openDefects,documented},
+      stock:{received,onHand,reserved,available,outbound,shipped,deliveryRecorded,
+        unmatchedOutbound:outbound-shipped-deliveryRecorded,accepted:null,documented:null},
+      unverified:{customerInspection:reviewUnits-line.accepted,deliveryNote:reviewUnits-documented}} as const
+  })
 }
 
 // Private selector for the catalog owner. A stock unit may be identified
