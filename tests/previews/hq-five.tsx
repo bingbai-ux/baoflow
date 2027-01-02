@@ -99,7 +99,8 @@ function revealDetail(details:HTMLDetailsElement){
   const controls=details.closest('.five-work')?.querySelector('.five-command')
   if(!controls)return
   const {top,bottom}=details.getBoundingClientRect()
-  const missing=bottom+controls.getBoundingClientRect().height+20-window.innerHeight
+  const action=controls.getBoundingClientRect()
+  const missing=Math.max(bottom+action.height+20,action.bottom+4)-window.innerHeight
   if(missing>0&&top>0)window.scrollBy({top:Math.min(missing,top),behavior:'instant'})
 }
 
