@@ -40,9 +40,7 @@ async function prepareChoices(page:Page,staff:SupabaseClient){
   await finish()
 }
 
-// Enter from the new case under the existing staff login. Only the form
-// writes the product. Reopen its saved edition before the first invitation.
-export async function registerFiveCup(page:Page,staff:SupabaseClient,payload:CupInput){
+async function cupDesk(page:Page,staff:SupabaseClient,payload:CupInput,invitation:string|null){
   await limitDesk(page.context())
   const {deal_id:dealId,specification:spec,quantities,...terms}=payload
   const here=new URL(page.url())
@@ -53,7 +51,7 @@ export async function registerFiveCup(page:Page,staff:SupabaseClient,payload:Cup
     print_color_count:'1色',quantity_unit:'個',sample_required:false,food_inspection_required:true,
     shipping_mode:'sea',shipping_arranger:'partner',accessories:[]})
   expect(quantities).toEqual([100,200,300])
-  expect(spec).toMatchObject({schema_version:1,template:'cup',extra:[],fields:{capacity:350,packing:'20個箱入り'},
+  expect(spec).toMatchObject({schema_version:1,template:'cup',extra:[],fields:{capacity:350,rim:90,packing:'20個箱入り'},
     drawing:{number:'CUP-350',version:'D1',position:'本体正面'}})
   const fields=TEMPLATE_FIELDS.cup.filter(f=>!f.when||spec.fields[f.when[0]]===f.when[1])
   expect(Object.keys(spec.fields).sort()).toEqual(fields.map(f=>f.id).sort())
@@ -62,13 +60,21 @@ export async function registerFiveCup(page:Page,staff:SupabaseClient,payload:Cup
   const assignment=await staff.from('deals').select('client_id').eq('id',dealId).eq('sales_user_id',user.id).single()
   const company=assignment.data?.client_id
   if(assignment.error||!uuid.test(company))throw Error('案件の担当先を確認できません')
-  const state=async()=>{
+  const state=async(stale:boolean)=>{
     const result=await staff.rpc('phase1_confirmation_state',{p_deal_id:dealId})
-    if(result.error||result.data?.recipientEmail!=='cup-'+company+'@example.test'||result.data.latestId!==null)
-      throw Error('合成顧客の初回仕様だけを登録できます')
+    if(result.error||result.data?.recipientEmail!=='cup-'+company+'@example.test'||result.data.latestId!==invitation||
+      result.data.current!==false||result.data.stale!==stale)
+      throw Error('合成顧客の仕様と初回依頼の状態を確認できません')
     return result.data.items
   }
-  expect(await state()).toEqual([])
+  return {dealId,spec,quantities,fields,state}
+}
+
+// Enter from the new case under the existing staff login. Only the form
+// writes the product. Reopen its saved edition before the first invitation.
+export async function registerFiveCup(page:Page,staff:SupabaseClient,payload:CupInput){
+  const {dealId,spec,quantities,fields,state}=await cupDesk(page,staff,payload,null)
+  expect(await state(false)).toEqual([])
   await prepareChoices(page,staff)
   await page.goto(origin+'/deals/'+dealId+'?step=2')
   const editor=page.locator('#product-editor')
@@ -118,6 +124,11 @@ export async function registerFiveCup(page:Page,staff:SupabaseClient,payload:Cup
 
   const productId=await row.getAttribute('data-product-id')
   if(!productId||!uuid.test(productId))throw Error('保存した商品番号を確認できません')
+  return savedCup(staff,payload,productId,await state(false))
+}
+
+async function savedCup(staff:SupabaseClient,payload:CupInput,productId:string,items:unknown){
+  const {deal_id:dealId,specification:spec,quantities}=payload
   const product=await staff.from('deal_products').select('id,category_l1,shipping_arranger').eq('deal_id',dealId).single()
   expect(product.error).toBeNull()
   expect(product.data).toEqual({id:productId,category_l1:'紙カップ',shipping_arranger:'partner'})
@@ -127,8 +138,49 @@ export async function registerFiveCup(page:Page,staff:SupabaseClient,payload:Cup
   if(variant.error||!uuid.test(variantId)||!uuid.test(revision))throw Error('保存した品種と版を確認できません')
   expect(variant.data?.specification).toEqual(spec)
   expect(variant.data?.requested_quantities).toEqual(quantities)
-  expect(await state()).toMatchObject([{variant_id:variantId,spec_revision:revision,specification:spec,
+  expect(items).toMatchObject([{variant_id:variantId,spec_revision:revision,specification:spec,
     quantities,quantity_unit:'個',material:'紙',print_color_count:'1色',accessories:[],size_mode:'capacity',
     capacity_text:'350ml',shipping_mode:'sea',sample_required:false,food_inspection_required:true,diagram:null}])
   return {productId,variantId:String(variantId),spec_revision:String(revision)}
+}
+
+// Keep the stale-write rejection between the two real edits in the caller.
+// The invitation is still pending, and must remain stale even after restoring 90.
+export async function editFiveCup(page:Page,staff:SupabaseClient,payload:CupInput,
+  previous:Awaited<ReturnType<typeof registerFiveCup>>,invitation:string,rim:92|90){
+  if(!uuid.test(invitation)||!uuid.test(previous.productId)||(rim!==92&&rim!==90))
+    throw Error('初回依頼と編集対象の紙カップが必要です')
+  const {dealId,spec,state}=await cupDesk(page,staff,payload,invitation)
+  const changed={...payload,specification:{...spec,fields:{...spec.fields,rim:92}}}
+  const restore=rim===90
+  const before=await savedCup(staff,restore?changed:payload,previous.productId,await state(restore))
+  expect(before).toEqual(previous)
+  const path=origin+'/deals/'+dealId
+  const finish=measureTask(page,restore?'staff-restore-cup-rim':'staff-edit-cup-rim')
+  if(page.url()===path+'?step=3'){
+    await page.locator('button[aria-controls="case-stages"]').click()
+    await page.getByRole('list',{name:'工程の進み具合'}).locator('button[data-stage="2"]').click()
+  }
+  await expect(page).toHaveURL(path+'?step=2')
+  const row=page.getByRole('list',{name:'登録した商品'}).locator('[data-product-id]')
+  await expect(row).toHaveAttribute('data-product-id',previous.productId)
+  await row.getByRole('button',{name:'1番目の商品を編集',exact:true}).click()
+  const editor=row.locator('#product-editor')
+  const input=editor.getByRole('textbox',{name:'口径（mm）',exact:true})
+  await expect(input).toHaveValue(restore?'92':'90')
+  await input.fill(String(rim))
+  await editor.getByRole('navigation',{name:'商品入力の手順'}).getByRole('button',{name:/入力確認$/}).click()
+  const review=editor.locator('[aria-label="登録内容の確認"]')
+  await expect(review).toContainText('口径 '+rim+'mm')
+  await expect(review).toContainText('100個 ／ 200個 ／ 300個')
+  await editor.getByRole('button',{name:'この内容で保存する',exact:true}).click()
+  await expect(editor).toHaveCount(0)
+  await expect(row).toHaveAttribute('data-product-id',previous.productId)
+  const diameter=row.locator('dl div').filter({has:page.getByText('口径',{exact:true})}).locator('dd')
+  await expect(diameter).toHaveText(rim+' mm')
+  await finish()
+  const after=await savedCup(staff,restore?payload:changed,previous.productId,await state(true))
+  expect(after.variantId).toBe(previous.variantId)
+  expect(after.spec_revision).not.toBe(previous.spec_revision)
+  return after
 }

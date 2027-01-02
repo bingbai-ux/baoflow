@@ -36,6 +36,41 @@ import {issueAgreement} from '../hq-five-agreement'
 `+source
 }
 
+// The split delivery is the unchanged case. Send a single specification
+// request, and use that approved edition for the quote. The direct case
+// retains the old invitation, mid-edit, attachment and contact/price fault
+// checks on this same fixture. Neither path edits the original #9 exercise.
+function productForms(input,stock){
+  let source=replace(input,'  const save=await ok(product(payload))','  const save=await registerFiveCup(page,staff,payload)')
+  source=replace(source,`  await view(detail+'?step=2')`,`  await expect(page).toHaveURL('http://127.0.0.1:3200'+detail+'?step=2')`)
+  if(!stock){
+    source=replace(source,`  const second=await ok(product({...changed,spec_revision:save.spec_revision,specification:{...payload.specification,fields:{...payload.specification.fields,rim:92}}}))`,
+      '  const second=await editFiveCup(page,staff,payload,save,first.id,92)')
+    source=replace(source,`  const restored=await ok(product({...changed,spec_revision:second.spec_revision}))`,
+      '  const restored=await editFiveCup(page,staff,payload,second,first.id,90)')
+    return source
+  }
+  source=replace(source,`  const first=await invite()
+  const changed={...payload,product_id:save.productId,variant_id:save.variantId}
+  const second=await ok(product({...changed,spec_revision:save.spec_revision,specification:{...payload.specification,fields:{...payload.specification.fields,rim:92}}}))
+  await blocked(product({...changed,spec_revision:save.spec_revision}),/他の人が仕様を変更/)
+  const restored=await ok(product({...changed,spec_revision:second.spec_revision}))
+  expect(restored.spec_revision).not.toBe(save.spec_revision)`,'  const restored=save')
+  source=replace(source,`  await blocked(confirm(first.token),/変更|変わり|期限切れ|取り消し|最新/)`,'  expect((await state()).latestId).toBeNull()')
+  source=replace(source,`  expect((await fileRequest(page,diagram.id,first.token)).status()).toBe(403)`,`  const invitations=()=>ok(staff.from('customer_confirmations').select('id').eq('deal_id',dealId))
+  expect(await invitations()).toEqual([{id:request.id}])`)
+  source=replace(source,`  await originalRecovery(diagram.id,bytes,await page.screenshot({caret:'initial',clip:{x:0,y:0,width:26,height:24}}),
+    ()=>blocked(confirm(request.token),/図面の原本/))`,'  expect((await state()).latestId).toBe(request.id)')
+  source=replace(source,`  await ok(admin.from('client_contacts').update({email:'changed@example.test'}).eq('id',contactId))
+  await blocked(issueOffer(firstLook.reviewKey),/履歴が変わりました/)
+  await ok(admin.from('client_contacts').update({email:customerMail}).eq('id',contactId))
+  await ok(price(25.35))
+  await blocked(issueOffer(firstLook.reviewKey),/履歴が変わりました/)
+  await ok(price(25.33))`,`  expect(await invitations()).toEqual([{id:request.id}])
+  expect(await state()).toMatchObject({current:true,stale:false,latestId:request.id})`)
+  return source
+}
+
 function instrument(input){
   let source=replace(input,'  const role=localRole(page,sessions)',`  const access=fiveLogin(page)
   const {role}=access
@@ -54,7 +89,6 @@ function instrument(input){
   source=replace(source,"  await role('staff')\n  await page.setViewportSize({width:390,height:844})",
     "  await role('staff')\n  await page.setViewportSize({width:390,height:844})\n  const openCase=measureTask(page,'staff-lead-to-project')")
   source=replace(source,'  expect(leadId).toBeTruthy()','  expect(leadId).toBeTruthy()\n  await openCase()')
-  source=replace(source,'  const save=await ok(product(payload))','  const save=await registerFiveCup(page,staff,payload)')
   source=replace(source,"  const created=await ok(staff.rpc('phase1_create_rfq',{...args,p_request_id:uuid(),p_expected:preview}))",
     "  const created=await factoryRfq(page,role,preview,()=>ok(factory.rpc('portal_factory_rfqs')))")
   source=replace(source,"  await ok(external.rpc('ext_submit_rfq',{p_token:token,p_payload:{products:[response]}}))",
@@ -71,11 +105,11 @@ function instrument(input){
   const report=await pay.report(1394)`)
   source=replace(source,"  await ok(finance(staff,'confirm_receipt',{...inv,report_id:report.report_id,amount_jpy:1394,received_on:date(),bank_reference:'TEST-'+uuid(),bank_confirmed:true}))",
     "  await pay.confirm(report.report_id)")
-  return "import {factoryRfq} from '../hq-five-rfq'\nimport {registerFiveCup} from '../hq-five-item'\nimport {approveQuote} from '../hq-five-quote'\nimport {paymentFlow} from '../hq-five-payment'\nimport {approveFactoryProof,startFactoryProduction} from '../hq-five-proof'\nimport {fiveLogin,limitDesk} from '../hq-five-login'\nimport {observeDesk,measureTask} from '../hq-five-counts'\n"+source
+  return "import {factoryRfq} from '../hq-five-rfq'\nimport {registerFiveCup,editFiveCup} from '../hq-five-item'\nimport {approveQuote} from '../hq-five-quote'\nimport {paymentFlow} from '../hq-five-payment'\nimport {approveFactoryProof,startFactoryProduction} from '../hq-five-proof'\nimport {fiveLogin,limitDesk} from '../hq-five-login'\nimport {observeDesk,measureTask} from '../hq-five-counts'\n"+source
 }
 
 export function cupForms(input,stock){
-  let source=issueForms(instrument(input))
+  let source=issueForms(instrument(productForms(input,stock)))
   if(stock){
     source=replace(source,'  const {verifyOrderStock}=await import',`  const {fiveWarehouse}=await import('../hq-five-warehouse')
   const warehouse=await fiveWarehouse({admin,staff,company,dealId,orderId,page,access})
