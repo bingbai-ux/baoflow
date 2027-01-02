@@ -408,6 +408,56 @@ test('入庫受付の再照会 | 同一発注の20個ずつを本人の受付だ
   assert.ok(!allocation.requests.some(r=>r.fields.includes('source_request_key')))
 })
 
+test('入庫受付の再照会 | 全量用は選択した発注の明示受付と直送なしの全量1便だけ',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T10:00:00+09:00')})
+  const {actor,data,cancelled}=splitOrder()
+  const orderId=uuid(4),key=orderId+':full',held={state:'held',canResend:false}
+  const line={...cancelled.inbound_shipment_items[0],expected_quantity:100}
+  const plan={...cancelled,status:'in_transit',created_by:actor,updated_at:received+'T12:00:00Z',
+    source_request_key:key,inbound_shipment_items:[line]}
+  const source={...data,shipment_plans:[],fulfillment_reports:[],shipment_milestones:[],
+    fulfillment_inspections:[],shipment_customer_receipts:[],inbound_shipments:[plan]}
+  const run=async(request:string,hook?:Hook)=>{
+    const {db,requests}=local(structuredClone(source),hook,actor)
+    const result=await readPurchaseInboundReceipt(db,ref.dealId,orderId,request)
+    assert.ok(requests.every(r=>r.method==='GET'))
+    if(result.state==='read'){
+      assert.equal(requests.filter(r=>r.table==='factory_purchase_orders').length,2)
+      assert.equal(requests.filter(r=>r.table==='inbound_shipments').length,2)
+    }
+    return result
+  }
+  const expected={state:'read',canResend:false,orderId,shipmentId:plan.id,lineId:line.id,unit:'個',
+    status:'in_transit',expectedQuantity:100,receivedQuantity:null}
+  assert.deepEqual(await run(key),expected)
+  for(const wrong of ['',uuid(71),uuid(77)+':full',orderId+':FULL',key+' '])assert.deepEqual(await run(wrong),held)
+  for(const change of [
+    {created_by:uuid(55)},{client_id:uuid(66)},{purchase_order_id:uuid(77)},{status:'cancelled'},
+    {source_request_key:uuid(77)+':full'},{inbound_shipment_items:[{...line,expected_quantity:40}]},
+  ])assert.deepEqual(await run(key,(table,_n,rows)=>{
+    if(table==='inbound_shipments')rows[0]={...plan,...change}
+  }),held)
+  assert.deepEqual(await run(key,(table,n,rows)=>{
+    if(table==='inbound_shipments'&&n===2)rows[0]={...plan,source_request_key:uuid(77)}
+  }),held)
+  assert.deepEqual(await run(key,(table,n,rows)=>{
+    if(table==='factory_purchase_orders'&&n===2)rows[0]={...data.factory_purchase_orders[0],
+      snapshot:{...data.factory_purchase_orders[0].snapshot,agreement_revision:'changed'}}
+  }),held)
+  const partial={...plan,inbound_shipment_items:[{...line,expected_quantity:40}]}
+  const splitSource={...data,inbound_shipments:[partial]}
+  const split=local(splitSource,undefined,actor)
+  assert.deepEqual(await readPurchaseInboundReceipt(split.db,ref.dealId,orderId,key),held)
+  const second={...plan,id:uuid(56),source_request_key:uuid(57),
+    inbound_shipment_items:[{...line,id:uuid(58),shipment_id:uuid(56),expected_quantity:60}]}
+  const pairSource={...source,inbound_shipments:[partial,second]}
+  const pair=local(pairSource,undefined,actor)
+  assert.deepEqual(await readPurchaseInboundReceipt(pair.db,ref.dealId,orderId,key),held)
+  Object.assign(plan,{status:'received',received_at:plan.updated_at,received_by:uuid(25)})
+  Object.assign(line,{item_id:uuid(5),received_quantity:100})
+  assert.deepEqual(await run(key),{...expected,status:'received',receivedQuantity:100})
+})
+
 test('発注ごとの納品照合 | 直送検収60、倉庫40の確保・出庫・配達10。検収と納品書の不足を分ける',async t=>{
   t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T10:00:00+09:00')})
   const {actor,data}=twoReceipts()

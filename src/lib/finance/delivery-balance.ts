@@ -594,15 +594,18 @@ export function readPurchaseInboundAllocation(db:SupabaseClient,dealId:string,or
 // or permits a retry. A warehouse receipt is not a customer inspection.
 export async function readPurchaseInboundReceipt(db:SupabaseClient,dealId:string,orderId:string,requestKey:string){
   const held={state:'held',canResend:false} as const
-  if(!id(requestKey) || !stockId.test(requestKey) || !id(orderId) || !stockId.test(orderId))return held
+  if(!id(orderId) || !stockId.test(orderId) || !id(requestKey))return held
+  const full=requestKey===`${orderId}:full`
+  if(!full && !stockId.test(requestKey))return held
   const result=await assignedCase(db,dealId,async(ref,rows,periodFor,recheck)=>{
     const matches=rows.filter(row=>row.order.id===orderId)
     check(matches.length===1,reason)
     const {line,link}=matches[0]
+    check(!full || line.planned===0,reason)
     const period=periodFor(previousDay(todayInJapan()))
     check(period.observedAt,reason)
     const receipt=await readBookedReceipt(db,{deal:ref.dealId,client:ref.clientId},
-      link,period.observedAt,recheck,requestKey)
+      {...link,ordered:line.ordered},period.observedAt,recheck,requestKey)
     check(todayInJapan()===period.asOf,reason)
     return {state:'read',canResend:false,orderId,unit:line.unit,...receipt} as const
   },'inbound')

@@ -242,14 +242,18 @@ export async function readBookedUnits(db:SupabaseClient,item:Pick<Version,'deal'
 // Look up an existing receipt only. Keep all reservations in both reads to
 // check the PO limit, but never return another key, a creator or a digest.
 export async function readBookedReceipt(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,
-  link:Allocation,observedAt:string,recheck:()=>Promise<void>,requestKey:string){
-  check(uuid(requestKey),mismatch)
+  link:Allocation & {ordered:number},observedAt:string,recheck:()=>Promise<void>,requestKey:string){
+  // #9's full-order key must be supplied verbatim. Never fall back to it
+  // when a split receipt is missing, even for a single remaining booking.
+  const full=requestKey===`${link.orderId}:full`
+  check(full?link.due===link.ordered:uuid(requestKey),mismatch)
   const {plans}=await verifiedBookings(db,item,link,observedAt,recheck,undefined,true)
   const selected=plans.filter(p=>p.source_request_key===requestKey)
   const [plan]=selected
   check(selected.length===1 && plan.created_by===link.actor &&
     (plan.status==='in_transit'||plan.status==='received'),mismatch)
   const [line]=plan.inbound_shipment_items
+  if(full)check(plans.filter(p=>p.status!=='cancelled').length===1 && line.expected_quantity===link.ordered,mismatch)
   return {shipmentId:plan.id,lineId:line.id,status:plan.status,
     expectedQuantity:line.expected_quantity,receivedQuantity:line.received_quantity} as const
 }
