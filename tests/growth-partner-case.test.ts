@@ -355,17 +355,27 @@ test('同じ受付の初回受注と再注文だけを計上し、別商品の�
   assert.ok(bound)
   const {history}=bound.source
   const desk=createSalesPartnerHistory(bound.source,d.identify)
+  const inbox=createCaseInbox({ownerDb:async id=>id===ownerId?db:null,partnerEvidence:evidence},d.identify)
+  const review=()=>inbox.referralReview(target.dealId)
   assert.equal(await bound.source.ownerDb(director.actorId),null)
   assert.equal(await bound.source.payments({...sales,actorId:id(909)},target),null)
   assert.equal(await history(director,target),null)
   assert.equal(termReads,0)
   const stale=await desk(target.dealId)
   assert.ok(stale.status==='observed'&&stale.orders[1].reward==='unknown'&&d.control.calls===0)
+  assert.equal((await review()).status,'hold')
   d.repeat.review.edition.saleRevision=2
   const result=await desk(target.dealId)
   assert.ok(result.status==='observed')
   assert.deepEqual([result.bookedJpy,result.selfJpy,result.orders[1].partialReturn],[4966,2433,true])
   assert.deepEqual(result.orders[1].shares,[{service:'referral',stage:'paid'},{service:'closing',stage:'scheduled'}])
+  const checked=await review()
+  assert.ok(checked.status==='observed'&&checked.partialReturn&&!checked.canPay)
+  assert.deepEqual(checked.shares,result.orders[1].shares)
+  assert.doesNotMatch(JSON.stringify(checked),/Jpy|receiptId|partnerId|actorId|contractId|orders/)
+  d.control.cancelled=true
+  assert.equal((await review()).status,'hold')
+  d.control.cancelled=false
   assert.doesNotMatch(JSON.stringify(result),/receiptId|partnerId|recordedJpy|actorId|contractId/)
   const replaced={...evidence}
   const before=bindAssignedPartnerHistory(db,ownerId,replaced)
@@ -388,6 +398,7 @@ test('同じ受付の初回受注と再注文だけを計上し、別商品の�
   row=original
   terms.abort()
   assert.ok(linked.invalidated.aborted)
+  assert.equal((await review()).status,'hold')
   assert.equal((await desk(target.dealId)).status,'hold')
   available=false
   const missing=await desk(target.dealId)
@@ -415,10 +426,13 @@ test('同じ受付の初回受注と再注文だけを計上し、別商品の�
   const reads=[buyerReads,termReads]
   const reversal=await desk(target.dealId)
   assert.ok(reversal.status==='observed'&&reversal.bookedJpy===2533&&reversal.orders[1].state==='cancelled')
+  const cancelled=await review()
+  assert.ok(cancelled.status==='cancelled'&&!('shares' in cancelled)&&!cancelled.canPay)
   assert.deepEqual([buyerReads,termReads],reads)
   const last=await history(sales,target)
   active.abort()
   assert.ok(last?.invalidated.aborted&&!withdrawn.signal.aborted)
+  assert.equal((await review()).status,'hold')
   assert.equal((await desk(target.dealId)).status,'hold')
 })
 

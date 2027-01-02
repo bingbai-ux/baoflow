@@ -8,7 +8,7 @@ import { assignedCaseDraft, createSalesDesk, hold, matchesIntake,
   type DeskServices, type DeskReceipt, type DeskStatus, type DeskView } from './desk'
 import { readSalesAccountTask, readSalesBrief, readSalesIntake, readSalesTask } from './intake'
 import { canonicalId } from './lead'
-import { createSalesPartner, type SalesPartnerSource } from './partner-orders'
+import { bindAssignedPartnerHistory, createSalesPartner, type AssignedPartnerEvidence } from './partner-orders'
 import { conditions, type Review } from './review'
 
 // Supplied only by a server that already has an owner-bound #11 reader.
@@ -16,7 +16,7 @@ import { conditions, type Review } from './review'
 export type CaseDrafts=Omit<DeskServices,'claimed'> & {
   ownerDb:(actor:string)=>Promise<Parameters<typeof readCrmFields>[0]|null>
   companyEvidence?:Omit<CompanyEvidenceReader,'ownerDb'>|null
-  partnerEvidence?:Omit<SalesPartnerSource,'ownerDb'>|null
+  partnerEvidence?:AssignedPartnerEvidence|null
 }
 
 export type CaseVersion=Readonly<{revision:number;draftVersion:string}>
@@ -118,34 +118,41 @@ export function createCaseInbox(services:CaseDrafts|Pick<CaseDrafts,'ownerDb'|'c
   // A registered candidate is not an award. Keep the sales connection and
   // all independent issuers pinned through the order and payment recheck.
   const partner=services?.partnerEvidence,ownerDb=services?.ownerDb
-  const {history,review,payments,confirmedReorder}=partner??{}
+  const {history,postings,referral,review,payments,confirmedReorder}=partner??{}
   async function referralReview(dealId:string){
     const held={status:'hold',next:'担当と受注訂正・契約・配分の現行版を確認',
       canPay:false,canOrder:false,canContact:false} as const
-    if(!services||!ownerDb||!partner||!history||!review||!payments||!canonicalId(dealId))return held
+    if(!services||!ownerDb||!partner||!canonicalId(dealId))return held
+    let selected:ReturnType<typeof bindAssignedPartnerHistory>=null
     const current=()=>services.ownerDb===ownerDb&&services.partnerEvidence===partner&&
+      partner.postings===postings&&partner.referral===referral&&
       partner.history===history&&partner.review===review&&partner.payments===payments&&
-      partner.confirmedReorder===confirmedReorder
+      partner.confirmedReorder===confirmedReorder&&(!selected||selected.current())
     let db:Awaited<ReturnType<typeof ownerDb>>=null
     let revision:number|undefined
     const read=createSalesPartner({
       async ownerDb(id){
         if(!current())return null
         db=await ownerDb.call(services,id)
-        return current()?db:null
+        if(!db||!current())return null
+        // Bind the same publication as the campaign only after the sales
+        // login. An assigned workflow can still supply its guarded history.
+        selected=bindAssignedPartnerHistory(db,id,partner)
+        return selected&&current()?db:null
       },
       async history(actor,target){
-        if(!db||!current()||target.dealId!==dealId)return null
+        if(!db||!selected||!current()||target.dealId!==dealId)return null
         const registered=await readCrmReferral(db,actor,dealId)
         if(!current()||registered.selectedRevision===null||registered.cancelledRevision!==null||
           registered.leadVersion!==target.lead.version||registered.evidenceVersion!==target.evidenceVersion)return null
         revision??=registered.selectedRevision
         if(revision!==registered.selectedRevision)return null
-        return history.call(partner,actor,target)
+        return selected.history(actor,target)
       },
-      review:async(...args)=>current()?review.call(partner,...args):null,
-      payments:async(...args)=>current()?payments.call(partner,...args):null,
-      confirmedReorder:confirmedReorder&&(async key=>current()?confirmedReorder.call(partner,key):null),
+      review:async(...args)=>selected&&current()?selected.source.review(...args):null,
+      payments:async(...args)=>selected&&current()?selected.source.payments(...args):null,
+      confirmedReorder:confirmedReorder&&(async key=>selected?.source.confirmedReorder&&current()?
+        selected.source.confirmedReorder(key):null),
     },identify)
     const result=await read(dealId)
     return current()?result:held

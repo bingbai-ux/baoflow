@@ -3,6 +3,7 @@ import test from 'node:test'
 import { bindCampaignEdition,caseCampaign,createCampaignCase,type CampaignCaseResolver,type CampaignSales,type CampaignSummarySource } from '../src/lib/growth/campaign-case'
 import type { CampaignOutcomeSource } from '../src/lib/growth/campaign-outcome'
 import { bindCasePublications,casePublications } from '../src/lib/growth/case-publications'
+import { createCaseInbox } from '../src/lib/growth/case-inbox'
 import { connectCaseCampaign,type CreativeCampaignIssuer } from '../src/lib/growth/creative-issuer'
 import { bindIssuedSales,connectAssignedSales,type AssignedSales } from '../src/lib/growth/sales-owner'
 import { createSalesWorkflow } from '../src/lib/growth/workflow'
@@ -266,6 +267,8 @@ test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で
   const {runtime}=connectAssignedSales(bindIssuedSales(selected,()=>assigned))
   const inbox=createSalesWorkflow(runtime,identify(sales)).inbox
   const seller=()=>inbox.referralReview(dealId)
+  const crm={ownerDb:accounting.ownerDb,partnerEvidence:raw}
+  const direct=createCaseInbox(crm,identify(sales))
   const connect=(evidence:CampaignSales)=>bindCampaignEdition(published,s.records,
     {db,writer:identify(sales),partnerEvidence:evidence},assignment)
   assert.equal(connect({...raw,history:partnerEvidence.history} as unknown as CampaignSales),null)
@@ -275,12 +278,15 @@ test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で
   const credited=await seller()
   assert.ok(credited.status==='observed'&&credited.shares?.[0].stage==='paid'&&!credited.canPay)
   assert.doesNotMatch(JSON.stringify(credited),/Jpy|partnerId|receiptId|contractId/)
+  assert.deepEqual(await direct.referralReview(dealId),credited)
+  assert.equal((await createCaseInbox(crm,login).referralReview(dealId)).status,'hold')
   sameDisplay(await report(dealId))
   available=false
   assert.equal((await seller()).status,'hold')
   assert.deepEqual(await report(dealId),hold)
   available=true
   termsStop.abort()
+  assert.equal((await direct.referralReview(dealId)).status,'hold')
   assert.equal((await seller()).status,'hold')
   assert.deepEqual(await report(dealId),hold)
   Object.assign(raw,{history:partnerEvidence.history})
