@@ -93,6 +93,81 @@ function WarehouseReview(){
   </>
 }
 
+// A separate rehearsal of the interruption. None of its choices is a
+// receipt, a permission or a completion mark for the walkthrough underneath.
+function InterruptedDelivery({close}:{close:()=>void}){
+  const [order,setOrder]=useState<1|2>(2)
+  const [outcome,show]=useState<'missing'|'confirmed'|'held'|'stale'|'updated'>('missing')
+  const [stage,advance]=useState(-1)
+  const [checked,check]=useState(false)
+  const balance=warehousePlan[stage]
+  const receiving=stage===1||stage===3
+  const first=stage<2
+  const shipment=first?'W-01':'W-02'
+  const complete=stage===4
+  const actor=receiving?'日本ロジ':'運営'
+  const label=order===1?'第1便': '第2便'
+  const text=order===1?'第1便の引き継ぎは記録済みです。':
+    outcome==='missing'?'担当を引き継いだ直後に通信が切れました。':
+    outcome==='held'?'元の受付が見つかりません。':
+    outcome==='stale'?'記録済みです。画面の更新に失敗しました。':
+    outcome==='updated'?'最新の記録を表示しました。':'同じ受付で引き継ぎを確認しました。'
+  return <WorkDialog title={stage<0?'配送の記録を確認':'倉庫分の受け渡し'} close={close} closeLabel="例を閉じる">
+    <div className="five-rehearsal">
+      <div className="five-review-who"><Badge actor={actor}/><span>紙カップ 350 mL</span></div>
+      {stage<0?<><div className="five-time" role="group" aria-label="同じ発注の便を選ぶ">
+        {([1,2] as const).map(n=><button type="button" key={n} aria-pressed={order===n} onClick={()=>setOrder(n)}>
+          第{n}便　D-0{n}
+        </button>)}
+      </div>
+      <div className="five-readback" role="status" aria-atomic="true">
+        <span>発注 PO-35　／　{label}　20個・1箱</span>
+        <strong>{text}</strong>
+        {order===1?<p>国内配送担当へ　受付 R-01</p>:
+          outcome==='held'?<p>第2便の引き継ぎは保留中です。受付 R-02 を運営で照合してください。再送はしません。</p>:
+          outcome==='missing'?<p>受付 R-02 の記録だけを読みます。保存を繰り返す必要はありません。</p>:
+          outcome==='stale'?<p>受付 R-02 は保存されています。第2便の表示だけを更新します。</p>:
+          <p>受付 R-02　国内配送担当へ<br/>追加の保存はありません。</p>}
+      </div>
+      {order===1?<button className="work-primary" onClick={()=>setOrder(2)}>第2便に戻る</button>:
+        outcome==='missing'?<button className="work-primary" onClick={()=>show('confirmed')}>D-02 の記録を確認</button>:
+        outcome==='held'?<button className="work-primary" onClick={()=>show('missing')}>別の例を試す</button>:
+        outcome==='stale'?<button className="work-primary" onClick={()=>show('updated')}>D-02 の表示を更新</button>:
+        <button className="work-primary" onClick={()=>advance(0)}>同じ発注の倉庫分を見る<ChevronRight/></button>}
+      {order===2&&outcome==='missing'&&<div className="five-review-examples">
+        <button type="button" onClick={()=>show('held')}>受付が見つからない例</button>
+        <button type="button" onClick={()=>show('stale')}>表示だけ失敗した例</button>
+      </div>}
+      </>:<>
+        <div className="five-readback" aria-live="polite" aria-atomic="true">
+          <span>{receiving?'荷物が届いた場面の見本':'発注 PO-35　／　100個のうち直送60個'}</span>
+          <strong>{complete?'倉庫分の40個がそろいました':receiving?shipment+' の1箱を入庫':shipment+' の入庫予定を登録'}</strong>
+          <p>{complete?'出庫はまだです。顧客の検収には加えません。':receiving?
+            '荷札と中身を照合します。予定を登録した時点では在庫は増えません。':
+            first?'倉庫分40個のうち、最初の20個です。発送日・到着予定日は未定です。':
+            '初回の20個が届きました。同じ品目に次の1箱を登録できます。'}</p>
+        </div>
+        <div className="five-evidence" aria-label="倉庫分の内訳">
+          {receiving?<><b>入庫元</b><span>{shipment}　20個・1箱</span></>:<>
+            <b>未割当</b><span>{balance.unallocated}個</span>
+            {!complete&&<><b>今回の予定</b><span>20個・1箱</span></>}
+          </>}
+          <b>入庫済み</b><span>{balance.received}個</span>
+        </div>
+        {receiving&&<label className="five-attest"><input type="checkbox" checked={checked} onChange={e=>check(e.target.checked)}/>
+          荷札 {shipment} と現物20個を確認しました
+        </label>}
+        {complete?<button className="work-primary" onClick={close}>案件に戻る</button>:
+          <button key={stage} disabled={receiving&&!checked} className="work-primary" onClick={()=>{
+            check(false)
+            advance(stage+1)
+          }}>{shipment}{receiving?' の20個を入庫':' の20個を予定に登録'}</button>}
+      </>}
+      <small>操作見本　実際の記録や送信はありません</small>
+    </div>
+  </WorkDialog>
+}
+
 // Keep the open explanation readable above the sticky action on a phone.
 function revealDetail(details:HTMLDetailsElement){
   if(!details.open)return
@@ -253,9 +328,12 @@ function Route({index,jump,disabled}:{index:number;jump:(n:number)=>void;disable
   </nav>
 }
 
-function List({index,jump}:{index:number;jump:(n:number)=>void}){
+function List({index,jump,tryDelivery}:{index:number;jump:(n:number)=>void;tryDelivery:()=>void}){
   return <div className="five-index">
     <p>場面を選ぶと、その画面の見本を開きます。実際の処理や保存は行いません。</p>
+    <button type="button" className="five-try-delivery" onClick={tryDelivery}>
+      配送の通信切れと倉庫の分納を試す<ChevronRight aria-hidden/>
+    </button>
     {stageNames.map(({n,label})=><section key={n}>
       <h3>{n}　{label}</h3>
       {jumps.map((scene,i)=>scene.stage===n&&<button key={scene.id} aria-current={index===i?'step':undefined}
@@ -326,11 +404,11 @@ function Guide({state,jump,open}:{state:Exercise;jump:(n:number)=>void;open:()=>
   </div>
 }
 
-type WindowName='history'|'menu'|'confirm'
+type WindowName='history'|'menu'|'confirm'|'recovery'
 const linkStage=(s:Exercise)=>s.unknown?point('release'):s.index
 export default function Five({cup}:{cup:Cup}){
   const [state,set]=useState(()=>openScene('case'))
-  const [overlay,open]=useState<WindowName|null>(null)
+  const [overlay,open]=useState<WindowName|null>(()=>typeof window!=='undefined'&&window.location.hash==='#recovery'?'recovery':null)
   const [lost,interrupt]=useState(false)
   const [confirmed,acknowledge]=useState(false)
   const [help,explain]=useState(false)
@@ -488,7 +566,8 @@ export default function Five({cup}:{cup:Cup}){
       </main>
     </div>
     </div>
-    {overlay==='menu'&&<WorkDialog title="画面一覧" close={close}><List index={index} jump={jump}/></WorkDialog>}
+    {overlay==='menu'&&<WorkDialog title="画面一覧" close={close}><List index={index} jump={jump} tryDelivery={()=>open('recovery')}/></WorkDialog>}
+    {overlay==='recovery'&&<InterruptedDelivery close={close}/>}
     {overlay==='history'&&<WorkDialog title="確認の履歴" close={close}><HistoryPane state={state}/></WorkDialog>}
     {overlay==='confirm'&&<Confirm state={state} submit={submit} cancel={close}/>}
   </div>
