@@ -446,7 +446,7 @@ test('分納受付の原文照合 | 同じ受付・宛先・内容だけを読�
   // Independent fixture for #9's jsonb_strip_nulls(p_input)::text. The null item_id is absent.
   const original='{"lines": [{"item_name": "紙カップ", "quantity_unit": "個", "expected_cartons": 1, "expected_quantity": 20}], '+
     `"deal_id": "${ref.dealId}", "client_id": "${ref.clientId}", "request_key": "${key}", "purchase_order_id": "${orderId}"}`
-  const plan={...cancelled,id:shipmentId,created_by:actor,source_request_key:key,status:'in_transit',
+  const plan={...cancelled,id:shipmentId,shipment_no:'TEST-50',created_by:actor,source_request_key:key,status:'in_transit',
     updated_at:received+'T12:00:00Z',source_input_digest:'\\x'+createHash('sha256').update(original,'utf8').digest('hex'),
     inbound_shipment_items:[{...cancelled.inbound_shipment_items[0],...line,id:lineId,shipment_id:shipmentId}]}
   const run=async(submitted:Parameters<typeof readSubmittedInboundReceipt>[3]=input,change:Record<string,unknown>={},hook?:Hook)=>{
@@ -482,8 +482,82 @@ test('分納受付の原文照合 | 同じ受付・宛先・内容だけを読�
   }
   assert.deepEqual(await run({...input,lines:[{...line,expected_cartons:2}]}),held)
   assert.deepEqual(await run({...input,client_id:uuid(94)}),held)
+  assert.deepEqual(await run(input,{shipment_no:'IB-P1-000000000000'}),held)
+  assert.deepEqual(await run({...input,partial:undefined}),held)
   for(const change of [{status:'cancelled'},{created_by:uuid(33)},{source_input_digest:null}])
     assert.deepEqual(await run(input,change),held)
+})
+
+test('版付き分納受付 | 初便の元明細と次の同一品目を区別し、提出値・番号・担当を前後に照合',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T10:00:00+09:00')})
+  const {actor,data,cancelled}=splitOrder()
+  const orderId=uuid(4),item=uuid(5),agreement=uuid(44),price=uuid(45),quality='ab'.repeat(32)
+  data.order_agreements[0].id=agreement
+  for(const packet of data.client_document_packets)packet.snapshot.agreement_id=agreement
+  data.order_agreements[0].snapshot.lines[0].price_revision=data.deal_quotes[0].price_revision=price
+  Object.assign(data.factory_purchase_orders[0].snapshot,{item_name:'紙カップ'})
+  const held={state:'held',canResend:false}
+  type Input=Parameters<typeof readSubmittedInboundReceipt>[3]
+  const booking=(second:boolean)=>{
+    const key=uuid(second?62:61),lineId=uuid(second?72:71)
+    const shipmentId=second?'abcde012-3456-4000-8000-000000000052':'12345abc-7890-4000-8000-000000000051'
+    const number=second?'IB-P1-ABCDE0123456':'IB-P1-12345ABC7890'
+    const line={item_id:second?item:null,item_name:'紙カップ',quantity_unit:'個',expected_quantity:20,expected_cartons:1}
+    const partial={version:1 as const,quality,agreement_id:agreement,price_revision:price,direct:60,
+      booked:second?20:0,approved:100,...(second?{origin_line:uuid(71)}:{})}
+    const input={request_key:key,...owner,purchase_order_id:orderId,lines:[line],partial}
+    // Fixed #9 jsonb field order, independent of the reader. No item_id on the first payload after stripping nulls.
+    const json='{"lines": [{'+(second?'"item_id": "'+item+'", ':'')+
+      '"item_name": "紙カップ", "quantity_unit": "個", "expected_cartons": 1, "expected_quantity": 20}], '+
+      '"deal_id": "'+ref.dealId+'", "partial": {"booked": '+partial.booked+', "direct": 60, "quality": "'+quality+
+      '", "version": 1, "approved": 100, '+(second?'"origin_line": "'+uuid(71)+'", ':'')+
+      '"agreement_id": "'+agreement+'", "price_revision": "'+price+'"}, "client_id": "'+ref.clientId+
+      '", "request_key": "'+key+'", "purchase_order_id": "'+orderId+'"}'
+    const plan={...cancelled,id:shipmentId,shipment_no:number,source_request_key:key,created_by:actor,
+      status:'in_transit',updated_at:received+'T12:00:00Z',
+      source_input_digest:'\\x'+createHash('sha256').update(json,'utf8').digest('hex'),
+      inbound_shipment_items:[{...cancelled.inbound_shipment_items[0],...line,id:lineId,shipment_id:shipmentId}]}
+    const expected={state:'read',original:'matched',canResend:false,orderId,shipmentId,lineId,unit:'個',
+      status:'in_transit',expectedQuantity:20,receivedQuantity:null}
+    return {input,plan,expected}
+  }
+  const first=booking(false),second=booking(true)
+  const run=async(input:Input,plans:typeof first.plan[],hook?:Hook)=>{
+    const source={...data,inbound_shipments:plans}
+    const {db,requests}=local(source,hook,actor)
+    const result=await readSubmittedInboundReceipt(db,ref.dealId,orderId,input)
+    assert.ok(requests.every(r=>r.method==='GET'))
+    return result
+  }
+  assert.deepEqual(await run(first.input,[first.plan]),first.expected)
+  const {partial}=first.input
+  for(const changed of [{...first.input,eta_date:null},{...first.input,shipped_on:null},
+    {...first.input,partial:{...partial,origin_line:undefined}},
+    {...first.input,partial:{...partial,quality:'c'.repeat(64)}},
+    {...first.input,partial:{...partial,version:2}},{...first.input,partial:null}]){
+    assert.deepEqual(await run(changed as Input,[first.plan]),held)
+  }
+  for(const change of [{created_by:uuid(88)},{shipment_no:'TEST-51'},{shipment_no:second.plan.shipment_no},
+    {status:'cancelled'},{source_input_digest:null}]){
+    assert.deepEqual(await run(first.input,[{...first.plan,...change}]),held)
+  }
+  assert.deepEqual(await run(first.input,[first.plan],(table,n,rows)=>{
+    if(table==='inbound_shipments'&&n===4)rows[0]={...first.plan,shipment_no:second.plan.shipment_no}
+  }),held)
+  const posted={...first.plan,status:'received',received_by:uuid(89),received_at:first.plan.updated_at,
+    inbound_shipment_items:[{...first.plan.inbound_shipment_items[0],item_id:item,received_quantity:20,received_cartons:1}]}
+  const plans=[posted,second.plan]
+  assert.deepEqual(await run(first.input,plans),{...first.expected,status:'received',receivedQuantity:20})
+  assert.deepEqual(await run(second.input,plans),second.expected)
+  assert.deepEqual(await run(second.input,[second.plan]),held)
+  for(const wrong of [{item_id:uuid(94)},{received_quantity:19},{received_cartons:0},{id:uuid(95)}]){
+    const changed={...posted,inbound_shipment_items:[{...posted.inbound_shipment_items[0],...wrong}]}
+    assert.deepEqual(await run(second.input,[changed,second.plan]),held)
+  }
+  assert.deepEqual(await run({...second.input,partial:{...second.input.partial,origin_line:uuid(81)}},plans),held)
+  assert.deepEqual(await run({...second.input,partial:{...second.input.partial,approved:92}},plans),held)
+  data.deals[0].sales_user_id=uuid(88)
+  assert.deepEqual(await run(second.input,plans),held)
 })
 
 test('入庫受付の再照会 | 全量用は選択した発注の明示受付と直送なしの全量1便だけ',async t=>{

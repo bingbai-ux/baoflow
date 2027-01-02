@@ -605,34 +605,89 @@ export function readPurchaseInboundReceipt(db:SupabaseClient,dealId:string,order
   return inboundReceipt(db,dealId,orderId,requestKey)
 }
 
-// Only the typed single-line partial request issued for this PO. Never
-// derive an original from mutable tracking fields or from its receipt.
-function submittedBooking(input:CreateInboundInput,dealId:string,orderId:string){
+type PartialBooking=Readonly<{
+  version:1;quality:string;agreement_id:string;price_revision:string
+  direct:number;booked:number;approved:number;origin_line?:string
+}>
+type SubmittedBooking=CreateInboundInput & {partial?:PartialBooking}
+const partialPrefix='IB-P1-'
+
+// The counts are those submitted before booking. A later arrival or
+// reservation cannot supply a missing field in the original request.
+function submittedBooking(input:SubmittedBooking,dealId:string,orderId:string){
   const {lines,request_key:key,client_id:client,shipped_on:shipped,eta_date:eta}=input
+  const versioned=Object.hasOwn(input,'partial')
+  const allowed=versioned?['partial']:['shipped_on','eta_date']
   check(id(dealId) && stockId.test(dealId) && id(key) && stockId.test(key) && id(client) && stockId.test(client) &&
     input.deal_id===dealId && input.purchase_order_id===orderId &&
     (shipped==null || id(shipped) && isoDay(shipped)) && (eta==null || id(eta) && isoDay(eta)) &&
-    Object.keys(input).every(k=>['deal_id','client_id','purchase_order_id','request_key','shipped_on','eta_date','lines'].includes(k)) &&
+    Object.keys(input).every(k=>['deal_id','client_id','purchase_order_id','request_key','lines',...allowed].includes(k)) &&
     Array.isArray(lines) && lines.length===1,reason)
   const [line]=lines
   check(Object.keys(line).every(k=>['item_id','item_name','quantity_unit','expected_quantity','expected_cartons'].includes(k)) &&
     (line.item_id==null || id(line.item_id) && stockId.test(line.item_id)) && id(line.item_name) &&
     id(line.quantity_unit) && isQuantityUnit(line.quantity_unit) && isInventoryInteger(line.expected_quantity,1) &&
     (line.expected_cartons==null || isInventoryInteger(line.expected_cartons,0)),reason)
+  const partial=versioned?input.partial:undefined
+  if(versioned){
+    check(partial && partial.version===1 && line.quantity_unit==='個' && line.expected_cartons===1 &&
+      Object.keys(partial).every(k=>['version','quality','agreement_id','price_revision','direct','booked','approved','origin_line'].includes(k)) &&
+      id(partial.quality) && /^[0-9a-f]{64}$/.test(partial.quality) &&
+      id(partial.agreement_id) && stockId.test(partial.agreement_id) &&
+      id(partial.price_revision) && stockId.test(partial.price_revision) &&
+      isInventoryInteger(partial.direct,1) && isInventoryInteger(partial.approved,1) &&
+      (partial.booked===0?line.item_id===null && !Object.hasOwn(partial,'origin_line'):
+        partial.booked===line.expected_quantity && id(line.item_id) && id(partial.origin_line) && stockId.test(partial.origin_line)) &&
+      partial.direct+partial.booked+line.expected_quantity<=partial.approved,reason)
+  }
   // 20261231092000 stores SHA-256 of jsonb_strip_nulls(p_input)::text.
-  // The allowlist above has only ASCII keys, strings, integer counts
-  // and one array with one object. This is NOT a general jsonb encoder.
+  // Only the two allowlisted shapes above, including the optional v1 object.
   const text=(row:Record<string,unknown>):string=>'{'+Object.keys(row).filter(k=>row[k]!=null)
     .sort((a,b)=>a.length-b.length || (a<b?-1:a>b?1:0))
-    .map(k=>JSON.stringify(k)+': '+(k==='lines'?'['+text(line)+']':JSON.stringify(row[k]))).join(', ')+'}'
+    .map(k=>JSON.stringify(k)+': '+(k==='lines'?'['+text(line)+']':
+      k==='partial'&&partial?text(partial):JSON.stringify(row[k]))).join(', ')+'}'
   const digest='\\x'+createHash('sha256').update(text({...input}),'utf8').digest('hex')
-  return {key,client,digest,unit:line.quantity_unit,quantity:line.expected_quantity}
+  return {key,client,digest,unit:line.quantity_unit,quantity:line.expected_quantity,name:line.item_name,item:line.item_id,partial}
+}
+
+// Retrieve the two originals in one bounded read. Never reuse the first
+// booking number as evidence that its item actually entered inventory.
+async function partialSource(db:SupabaseClient,actor:string,deal:string,order:string,asOf:string,
+  input:ReturnType<typeof submittedBooking>){
+  const p=input.partial
+  check(p,reason)
+  const {data,error,count}=await db.from('inbound_shipments').select(
+    'id,shipment_no,source_request_key,source_input_digest,status,received_by,received_at,updated_at,'+
+    'inbound_shipment_items(id,shipment_id,item_id,item_name,quantity_unit,expected_quantity,expected_cartons,received_quantity,received_cartons)',
+    {count:'exact'}).eq('purchase_order_id',order).eq('deal_id',deal).eq('client_id',input.client)
+    .eq('created_by',actor).order('id').limit(2)
+  check(!error && data && count===data.length && count>=1 && count<=2,reason)
+  const rows=data.map(row=>{
+    check(id(row.id) && stockId.test(row.id) && row.shipment_no===partialPrefix+row.id.replaceAll('-','').slice(0,12).toUpperCase() &&
+      id(row.source_request_key) && stockId.test(row.source_request_key) && id(row.source_input_digest) &&
+      /^\\x[0-9a-f]{64}$/.test(row.source_input_digest) && id(row.updated_at) && instantNs(row.updated_at)<=instantNs(asOf) &&
+      Array.isArray(row.inbound_shipment_items) && row.inbound_shipment_items.length===1,reason)
+    return {...row,line:row.inbound_shipment_items[0]}
+  })
+  const matches=rows.filter(r=>r.source_request_key===input.key)
+  const [target]=matches
+  check(matches.length===1 && target.source_input_digest===input.digest &&
+    (target.status==='in_transit'||target.status==='received'),reason)
+  const sameLine=(row:typeof target)=>row.line.shipment_id===row.id && row.line.item_name===input.name &&
+    row.line.quantity_unit===input.unit && row.line.expected_quantity===input.quantity && row.line.expected_cartons===1
+  check(sameLine(target) && (p.booked?target.line.item_id===input.item:target.status==='received'||target.line.item_id===null),reason)
+  const origin=p.booked?rows.find(r=>r.id!==target.id && r.line.id===p.origin_line):null
+  if(p.booked)check(origin && sameLine(origin) && origin.status==='received' &&
+    origin.line.item_id===input.item && origin.line.received_quantity===p.booked && origin.line.received_cartons===1 &&
+    id(origin.received_by) && stockId.test(origin.received_by) && id(origin.received_at) &&
+    instantNs(origin.received_at)<=instantNs(origin.updated_at),reason)
+  return {id:target.id,status:target.status,target,origin:origin??null}
 }
 
 // A receipt number alone is insufficient for matching a lost response.
 // Keep the digest on the server and restrict its read to the assigned
 // creator and this exact request. Older rows without the stamp stay held.
-export async function readSubmittedInboundReceipt(db:SupabaseClient,dealId:string,orderId:string,input:CreateInboundInput){
+export async function readSubmittedInboundReceipt(db:SupabaseClient,dealId:string,orderId:string,input:SubmittedBooking){
   try{
     const original=submittedBooking(structuredClone(input),dealId,orderId)
     const result=await inboundReceipt(db,dealId,orderId,original.key,original)
@@ -650,26 +705,32 @@ async function inboundReceipt(db:SupabaseClient,dealId:string,orderId:string,req
   const result=await assignedCase(db,dealId,async(ref,rows,periodFor,recheck)=>{
     const matches=rows.filter(row=>row.order.id===orderId)
     check(matches.length===1,reason)
-    const {line,link}=matches[0]
+    const {line,link,quote}=matches[0]
     check(!full || line.planned===0,reason)
+    const partial=original?.partial
+    if(partial)check(partial.agreement_id===ref.agreementId && partial.price_revision===quote.price_revision &&
+      partial.direct===line.planned && partial.approved<=line.ordered,reason)
     const period=periodFor(previousDay(todayInJapan()))
     const observedAt=period.observedAt
     check(observedAt,reason)
     const verify=async()=>{
       if(!original)return null
       check(!full && original.client===ref.clientId && original.unit===line.unit,reason)
-      const {data,error}=await db.from('inbound_shipments').select('id,source_input_digest,status,updated_at')
+      if(partial)return partialSource(db,link.actor,dealId,orderId,observedAt,original)
+      const {data,error}=await db.from('inbound_shipments').select('id,shipment_no,source_input_digest,status,updated_at')
         .eq('purchase_order_id',orderId).eq('deal_id',dealId).eq('client_id',ref.clientId)
         .eq('source_request_key',requestKey).eq('created_by',link.actor).single()
-      check(!error && data && data.source_input_digest===original.digest && id(data.id) &&
+      check(!error && data && data.source_input_digest===original.digest && id(data.id) && id(data.shipment_no) &&
+        !data.shipment_no.startsWith(partialPrefix) &&
         (data.status==='in_transit' || data.status==='received') && id(data.updated_at) &&
         instantNs(data.updated_at)<=instantNs(observedAt),reason)
-      return {id:data.id,status:data.status,updatedAt:data.updated_at}
+      return {id:data.id,number:data.shipment_no,status:data.status,updatedAt:data.updated_at}
     }
     const expected=await verify()
     const receipt=await readBookedReceipt(db,{deal:ref.dealId,client:ref.clientId},
       {...link,ordered:line.ordered},observedAt,recheck,requestKey)
     if(original)check(expected && receipt.shipmentId===expected.id && receipt.status===expected.status &&
+      receipt.lineId!==partial?.origin_line &&
       receipt.expectedQuantity===original.quantity && stableSnapshot(await verify())===stableSnapshot(expected),reason)
     check(todayInJapan()===period.asOf,reason)
     return {state:'read',canResend:false,orderId,unit:line.unit,...receipt} as const
