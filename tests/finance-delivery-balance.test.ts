@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { PurchaseStock } from '../src/lib/finance/purchase-stock'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase,
-  readPurchaseDeliveryReview,
+  readPurchaseDeliveryReview, readPurchaseInboundAllocation,
   readReplenishmentByPurchase } from '../src/lib/finance/delivery-balance'
 import { bindAssignedUsageCatalog, bindOrderedStockCatalog, bindStockUsageCatalog, createSupplyReader, issuedCaseSupply, issuedPurchaseSupply, readCaseSupply, readCaseUsageCatalog, readPurchaseSupply,
   type PurchaseSupplyRecords, type SupplyIssuer, type SupplyRecords } from '../src/lib/finance/supply-records'
@@ -148,6 +148,70 @@ function twoReceipts(){
   tx.splice(1,0,{...tx[0],id:uuid(63),created_at:second.received_at})
   return s
 }
+
+test('入庫予定前の発注照合 | 未割当40→20→0。入庫不足は空きに戻さず、取消だけを除く',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T10:00:00+09:00')})
+  const {actor,data,cancelled}=splitOrder()
+  const makePlan=(n:number)=>{
+    const p=Object.assign(structuredClone(cancelled),{id:uuid(n),status:'in_transit',updated_at:received+'T12:00:00Z'})
+    Object.assign(p.inbound_shipment_items[0],{id:uuid(n+10),shipment_id:p.id,expected_quantity:20})
+    return p
+  }
+  const a=makePlan(50),b=makePlan(51),plans:typeof a[]=[]
+  const source={...data,inbound_shipments:plans,inventory_items:[],inventory_transactions:[]}
+  const read=async()=>{
+    const {db,requests}=local(source,undefined,actor)
+    const result=await readPurchaseInboundAllocation(db,ref.dealId,uuid(4))
+    assert.ok(requests.every(r=>r.method==='GET' && !r.table.startsWith('inventory_') && !r.fields.includes('eta_date')))
+    assert.equal(requests.filter(r=>r.table==='inbound_shipments').length,2)
+    return result
+  }
+  const expected=(n:number)=>({state:'read',orderId:uuid(4),unit:'個',ordered:100,
+    directPlanned:60,inboundBooked:n,unallocated:40-n})
+  assert.deepEqual(await read(),expected(0))
+  plans.push(a)
+  assert.deepEqual(await read(),expected(20))
+  plans.push(b)
+  assert.deepEqual(await read(),expected(40))
+  Object.assign(a,{status:'received',received_by:actor,received_at:a.updated_at})
+  Object.assign(a.inbound_shipment_items[0],{item_id:uuid(5),received_quantity:18})
+  assert.deepEqual(await read(),expected(40))
+  b.status='cancelled'
+  assert.deepEqual(await read(),expected(20))
+})
+
+test('入庫予定の原本 | 営業の移管・契約版違い・別会社・重複・過剰・途中の予定差替は保留',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T10:00:00+09:00')})
+  const {actor,data,cancelled}=splitOrder()
+  const current=Object.assign(data.inbound_shipments[0],{updated_at:received+'T12:00:00Z'})
+  const source={...data,inbound_shipments:[current]}
+  const run=(hook?:Hook,orderId=uuid(4))=>
+    readPurchaseInboundAllocation(local(structuredClone(source),hook,actor).db,ref.dealId,orderId)
+  const held={state:'held'}
+  assert.deepEqual(await run(undefined,uuid(88)),held)
+  const other=local({...source,profiles:[{id:actor,role:'client'}]},undefined,actor)
+  assert.deepEqual(await readPurchaseInboundAllocation(other.db,ref.dealId,uuid(4)),held)
+  assert.ok(!other.requests.some(r=>r.table==='inbound_shipments'))
+  for(const change of [
+    {...current,client_id:uuid(8)},
+    {...current,deal_id:uuid(8)},
+    {...current,inbound_shipment_items:[{...current.inbound_shipment_items[0],quantity_unit:'巻'}]},
+    {...current,inbound_shipment_items:[{...current.inbound_shipment_items[0],expected_quantity:41}]},
+    {...cancelled,updated_at:current.updated_at,inbound_shipment_items:[{...cancelled.inbound_shipment_items[0],received_quantity:0}]},
+  ])assert.deepEqual(await run((table,_n,rows)=>{if(table==='inbound_shipments')rows[0]=change}),held)
+  assert.deepEqual(await run((table,n,rows)=>{
+    if(table==='inbound_shipments'&&n===2)rows[0]={...current,updated_at:received+'T12:00:01Z'}
+  }),held)
+  assert.deepEqual(await run((table,n,rows)=>{
+    if(table==='factory_purchase_orders'&&n===2)rows[0]={...data.factory_purchase_orders[0],
+      snapshot:{...data.factory_purchase_orders[0].snapshot,agreement_revision:'old'}}
+  }),held)
+  assert.deepEqual(await run((table,n,rows)=>{
+    if(table==='deals'&&n===2)rows[0]={...data.deals[0],sales_user_id:uuid(88)}
+  }),held)
+  source.inbound_shipments.push(structuredClone(current))
+  assert.deepEqual(await run(),held)
+})
 
 test('発注ごとの納品照合 | 直送検収60、倉庫40の確保・出庫・配達10。検収と納品書の不足を分ける',async t=>{
   t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T10:00:00+09:00')})

@@ -158,23 +158,17 @@ type Inbound={id:string;client_id:string;deal_id:string;purchase_order_id:string
   inbound_shipment_items:Array<{id:string;shipment_id:string;item_id:string|null;quantity_unit:string;
     expected_quantity:number;received_quantity:number|null;received_cartons:number|null}>}
 
-// The PO is a direct link. Do not identify goods by their description, unit or
-// price. Only the separately verified supply read may retain an unresolved
-// remainder. A receipt short of its scheduled units is not a future shipment.
-async function allocation(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,link:Link){
-  // A live view may include a delivery registered this morning. Historical
-  // dispatch and usage calculations still end at the original day boundary.
-  const cutoff=link.reviewOn?instantNs(link.observedAt??link.reviewOn+'T00:00:00Z'):null
+// #9 reserves the expected units once per non-cancelled line, even after a
+// short receipt. The first booking can precede creation of an inventory item.
+async function bookings(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,link:Link,cutoff:bigint|null){
   const rows=await readPages<Inbound>((from,to)=>db.from('inbound_shipments').select(
     'id,client_id,deal_id,purchase_order_id,status,received_by,received_at,'+
-    (cutoff===null?'':'eta_date,shipped_on,updated_at,')+
+    (cutoff===null?'':link.reviewOn?'eta_date,shipped_on,updated_at,':'updated_at,')+
     'inbound_shipment_items(id,shipment_id,item_id,quantity_unit,expected_quantity,received_quantity,received_cartons)',
     {count:'exact'}).eq('purchase_order_id',link.orderId).order('id').range(from,to).returns<Inbound[]>())
   check(!rows.error,mismatch)
   const ids=new Set<string>(),shipments=new Set<string>()
-  const postings=new Map<string,number|null>()
-  const inTransit:{quantity:number;eta:string|null}[]=[]
-  let total=0,scheduled=0,shortReceived=0,cancelledCount=0,itemId:string|undefined
+  let scheduled=0,cancelledCount=0
   for(const plan of rows.rows){
     check(uuid(plan.id) && !shipments.has(plan.id) && plan.client_id===item.client && plan.deal_id===item.deal &&
       plan.purchase_order_id===link.orderId && Array.isArray(plan.inbound_shipment_items) &&
@@ -195,29 +189,58 @@ async function allocation(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,l
     }
     // #9 excludes cancelled plans from the allocation. Verify the original
     // plan had no receipt; even a recorded zero is different from SQL null.
-    if(plan.status==='cancelled' || (cutoff!==null && plan.status==='in_transit')){
+    if(plan.status==='cancelled' || plan.status==='in_transit'){
       check(plan.received_by===null && plan.received_at===null &&
         line.received_quantity===null && line.received_cartons===null,mismatch)
-      if(plan.status==='in_transit'){
-        // A PO without an explicit destination item cannot cover a shortage
-        // on this item. An ETA alone never reserves stock or confirms arrival.
-        const {eta_date:eta,shipped_on:shipped}=plan
-        check(uuid(line.item_id) && (eta===null || (id(eta) && isoDay(eta))) &&
-          (shipped===null || (id(shipped) && isoDay(shipped) && link.reviewOn && shipped<=link.reviewOn &&
-            (eta===null || shipped<=eta))),mismatch)
-        inTransit.push({quantity:line.expected_quantity,eta})
-      }
+      check(line.item_id===null || uuid(line.item_id),mismatch)
+    }else{
+      check(plan.status==='received' && uuid(plan.received_by) && id(plan.received_at) &&
+        amount(line.received_quantity) && line.received_quantity<=line.expected_quantity &&
+        (uuid(line.item_id) || (line.item_id===null && line.received_quantity===0)) &&
+        (line.received_cartons===null || quantity(line.received_cartons)) &&
+        (line.received_quantity>0 || !line.received_cartons),mismatch)
+    }
+  }
+  return {plans:rows.rows,scheduled,cancelledCount}
+}
+
+// Keep the two booking reads on either side of the signed PO recheck.
+export async function readBookedUnits(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,
+  link:Allocation,observedAt:string,recheck:()=>Promise<void>){
+  check(typeof window==='undefined' && uuid(item.deal) && uuid(item.client) &&
+    uuid(link.orderId) && isInventoryInteger(link.due,1),mismatch)
+  const cutoff=instantNs(observedAt)
+  const owner=await readStockDeal(db,item.deal,item.client)
+  check(owner.actor===link.actor,mismatch)
+  const first=await bookings(db,item,link,cutoff)
+  await recheck()
+  check(stableSnapshot(first)===stableSnapshot(await bookings(db,item,link,cutoff)) &&
+    stableSnapshot(owner)===stableSnapshot(await readStockDeal(db,item.deal,item.client)),mismatch)
+  return first.scheduled
+}
+
+// A stock projection additionally requires a real item and matched postings.
+async function allocation(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,link:Link){
+  const cutoff=link.reviewOn?instantNs(link.observedAt??link.reviewOn+'T00:00:00Z'):null
+  const {plans,scheduled,cancelledCount}=await bookings(db,item,link,cutoff)
+  const postings=new Map<string,number|null>()
+  const inTransit:{quantity:number;eta:string|null}[]=[]
+  let total=0,shortReceived=0,itemId:string|undefined
+  for(const plan of plans){
+    const [line]=plan.inbound_shipment_items
+    if(plan.status==='cancelled')continue
+    if(plan.status==='in_transit'){
+      const {eta_date:eta,shipped_on:shipped}=plan
+      check(cutoff!==null && uuid(line.item_id) && (eta===null || (id(eta) && isoDay(eta))) &&
+        (shipped===null || (id(shipped) && isoDay(shipped) && link.reviewOn && shipped<=link.reviewOn &&
+          (eta===null || shipped<=eta))),mismatch)
+      inTransit.push({quantity:line.expected_quantity,eta})
       continue
     }
-    check(plan.status==='received' && uuid(plan.received_by) && id(plan.received_at) &&
-      uuid(line.item_id) && amount(line.received_quantity) && line.received_quantity<=line.expected_quantity &&
-      (line.received_cartons===null || quantity(line.received_cartons)),mismatch)
+    check(uuid(line.item_id) && line.received_quantity!==null && plan.received_by && plan.received_at,mismatch)
     itemId??=line.item_id
     shortReceived+=line.expected_quantity-line.received_quantity
-    if(line.received_quantity===0){
-      check(!line.received_cartons,mismatch)
-      continue // #9 posts no inventory movement for a zero receipt.
-    }
+    if(line.received_quantity===0)continue // #9 posts no movement for a zero receipt.
     total+=line.received_quantity
     // #9 posts the receipt and the movement in the same transaction. Two
     // indistinguishable postings cannot establish a one-to-one match.
@@ -227,11 +250,11 @@ async function allocation(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,l
   }
   const unplanned=link.due-scheduled
   check(total>0 && (link.trackRemainder || (!shortReceived && !unplanned)),mismatch)
-  check(uuid(itemId) && rows.rows.every(p=>{
+  check(uuid(itemId) && plans.every(p=>{
     const key=p.inbound_shipment_items[0].item_id
     return key===null || key===itemId
   }),mismatch)
-  return {postings,plans:rows.rows,itemId,received:total,inTransit:cutoff===null?undefined:inTransit,
+  return {postings,plans,itemId,received:total,inTransit:cutoff===null?undefined:inTransit,
     remainder:{remaining:link.due-total,unplanned,shortReceived,cancelledCount}}
 }
 

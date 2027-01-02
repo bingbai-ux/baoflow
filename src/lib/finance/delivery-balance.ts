@@ -5,7 +5,7 @@ import { todayInJapan } from '../process/stages'
 import { completedNotes } from '../shipping/completed-notes'
 import { readPages } from '../supabase/read-pages'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
-import { closedReceiptPlans, readAllocatedStock, preparePurchaseStock, readStockDeal, type PurchaseRegister } from './stock-source'
+import { closedReceiptPlans, readAllocatedStock, preparePurchaseStock, readBookedUnits, readStockDeal, type PurchaseRegister } from './stock-source'
 import { prepareReplenishment, type InboundItem, type PurchaseReplenishmentReader, type SupplyReader } from './replenishment'
 import { stockId } from '../warehouse/stock-ledger'
 import { readInvoicePackets, readReceiptScope } from './factory-receipts'
@@ -576,6 +576,22 @@ async function assignedCase<T>(db:SupabaseClient,dealId:string,
       },scope.issuerId,first.plans)
     },true)
   }catch{return {state:'held'} as const}
+}
+
+// Before the first warehouse booking there is no stock item to select.
+// This is the PO remainder only. QC and the write-time limit belong to #9.
+export function readPurchaseInboundAllocation(db:SupabaseClient,dealId:string,orderId:string){
+  return assignedCase(db,dealId,async(ref,rows,periodFor,recheck)=>{
+    const matches=rows.filter(row=>row.order.id===orderId)
+    check(matches.length===1,reason)
+    const {line,link}=matches[0]
+    const period=periodFor(previousDay(todayInJapan()))
+    check(period.observedAt,reason)
+    const booked=await readBookedUnits(db,{deal:ref.dealId,client:ref.clientId},link,period.observedAt,recheck)
+    check(todayInJapan()===period.asOf,reason)
+    return {state:'read',orderId,unit:line.unit,ordered:line.ordered,
+      directPlanned:line.planned,inboundBooked:booked,unallocated:link.due-booked} as const
+  })
 }
 
 // Current sales handoff for a fully received, dedicated warehouse allocation.
