@@ -351,6 +351,7 @@ test('G07/K08 営業と異なる管理者に発行した対象期間・成約だ
   assert.ok(value)
   const {invalidated,...result}=value
   assert.deepEqual(result,{...scope,ownerId:'sales',directorId:'director',saleRevision:1,evidenceId:'cost-release',revision:2,
+    accessUntilMs:live.untilMs,
     currency:'JPY',tax:'excluded',lines:[{...orders[0],state:'confirmed',costJpy:700},{...orders[1],state:'confirmed',costJpy:0}]})
   assert.deepEqual(x.calls,[])
   assert.equal(await read({role:'sales',actorId:'sales'},scope),null)
@@ -403,6 +404,14 @@ test('G07/K08 営業と異なる管理者に発行した対象期間・成約だ
   })
   assert.equal(await publishedOrderCosts(x.db,{...resources,access:changed})(actor,scope),null)
   assert.equal(seen,2)
+  // The same inspection and publication cannot silently extend this read.
+  let deadlines=0
+  const extended=publishedCostAccess({
+    decision:async()=>decision,
+    current:async()=>({...live,untilMs:live.untilMs+deadlines++}),
+  })
+  assert.equal(await publishedOrderCosts(x.db,{...resources,access:extended})(actor,scope),null)
+  assert.equal(deadlines,2)
   // Matching flags cannot replace the retained period and decision.
   const absentProof=async()=>({release:approved,purpose:inspection.purpose,
     atDecision:'matched',asOf:'matched',invalidated:permission.signal})

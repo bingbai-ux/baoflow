@@ -6,7 +6,7 @@ import { completedNotes } from '../shipping/completed-notes'
 import { readPages } from '../supabase/read-pages'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
 import { closedReceiptPlans, readAllocatedStock, preparePurchaseStock, readStockDeal, type PurchaseRegister } from './stock-source'
-import { prepareReplenishment, type PurchaseReplenishmentReader, type SupplyReader } from './replenishment'
+import { prepareReplenishment, type InboundItem, type PurchaseReplenishmentReader, type SupplyReader } from './replenishment'
 import { stockId } from '../warehouse/stock-ledger'
 import { readInvoicePackets, readReceiptScope } from './factory-receipts'
 
@@ -359,7 +359,44 @@ function stockView({order,quote,line}:StockLine,stock:Stock,prepared?:Prepared){
     stock:{...counts,...(review?{dispatchReview:{...review,previousProductionDays}}:{})}} as const
 }
 
-async function prepareLine(db:SupabaseClient,ref:OrderRef,row:StockLine,period:Period,reader?:SupplyReader|'catalog'){
+// The PO query cannot see a second shipment newly assigned to the same
+// shelf. Read the reverse links with the same staff session, in full.
+export async function readItemInflows(db:SupabaseClient,itemId:string,register?:PurchaseRegister){
+  check(typeof window==='undefined' && stockId.test(itemId),reason)
+  type Line=InboundItem & {inbound_shipments:Partial<Pick<PurchaseRegister['plans'][number],
+    'received_by'|'received_at'|'shipped_on'>>|null}
+  const fields=register?',received_by,received_at,shipped_on':''
+  const lines=await readPages<Line>((start,end)=>db.from('inbound_shipment_items')
+    .select('id,item_id,shipment_id,quantity_unit,expected_quantity,received_quantity,received_cartons,'+
+      'inbound_shipments(id,client_id,deal_id,purchase_order_id,status,updated_at,eta_date'+fields+')',{count:'exact'})
+    .eq('item_id',itemId).order('id').range(start,end).returns<Line[]>())
+  check(!lines.error && lines.rows.length>0,reason)
+  if(register){
+    const expected=new Map(register.plans.flatMap(({inbound_shipment_items,...plan})=>inbound_shipment_items
+      .filter(line=>line.item_id===itemId).map(line=>[line.id,{...line,inbound_shipments:plan}] as const)))
+    for(const row of lines.rows){
+      const plan=row.inbound_shipments
+      check(id(row.id) && row.item_id===itemId && plan && id(plan.id) &&
+        plan.id===row.shipment_id && plan.client_id===register.item.client,reason)
+      if(expected.has(row.id)){
+        check(stableSnapshot(expected.get(row.id))===stableSnapshot(row),reason)
+        expected.delete(row.id)
+        continue
+      }
+      // A different order is immaterial only when the records prove that
+      // it contributed no stock. A missing receipt is not a zero receipt.
+      check((plan.status==='cancelled' && plan.received_at===null && plan.received_by===null &&
+        row.received_quantity===null && row.received_cartons===null) ||
+        (plan.status==='received' && id(plan.received_at) && id(plan.received_by) &&
+        row.received_quantity===0 && (row.received_cartons===null || row.received_cartons===0)),reason)
+    }
+    check(!expected.size,reason)
+  }
+  return lines.rows
+}
+
+async function prepareLine(db:SupabaseClient,ref:OrderRef,row:StockLine,period:Period,
+  reader?:SupplyReader|{source:'catalog';itemId:string}){
   const {order,link}=row
   check(amount(link.due,1),reason)
   let prepared:Prepared|undefined
@@ -369,7 +406,14 @@ async function prepareLine(db:SupabaseClient,ref:OrderRef,row:StockLine,period:P
     purchase={...ref,salesId:link.actor,orderId:order.id,
       agreementRevision:order.revision,variantId:order.variant,specRevision:order.spec,
       itemId:register.item.id,updatedAt:register.item.updatedAt,unit:link.unit,asOf:period.asOf,from:period.from}
-    if(reader==='catalog')return async()=>check(todayInJapan()===period.asOf,reason)
+    if(reader.source==='catalog'){
+      const verify=async()=>{
+        if(register.item.id===reader.itemId)await readItemInflows(db,reader.itemId,register)
+        check(todayInJapan()===period.asOf,reason)
+      }
+      await verify()
+      return verify
+    }
     prepared=await prepareReplenishment(reader,purchase,register)
     return prepared.recheck
   }:undefined
@@ -429,7 +473,7 @@ export function readCaseStockItem<T>(db:SupabaseClient,dealId:string,from:string
     const pending=[]
     for(const row of rows){
       if(row.link.due===0)continue // Fully direct, no warehouse allocation.
-      const {finish,purchase}=await prepareLine(db,ref,row,period,'catalog')
+      const {finish,purchase}=await prepareLine(db,ref,row,period,{source:'catalog',itemId})
       check(purchase,reason)
       pending.push({finish,purchase})
     }

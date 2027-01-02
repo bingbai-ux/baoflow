@@ -1,11 +1,10 @@
 // Server-side adapter for readCurrentOrderSupply. Each owner returns the
 // scope read from its own source, not a copy of the caller's lookup key.
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { readPages } from '../supabase/read-pages'
 import { stockId } from '../warehouse/stock-ledger'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
-import { readCaseStockItem, readCurrentCaseSupply, readCurrentOrderSupply } from './delivery-balance'
-import { matchesPurchaseMaster, type InboundItem, type PurchaseReplenishmentReader } from './replenishment'
+import { readCaseStockItem, readCurrentCaseSupply, readCurrentOrderSupply, readItemInflows } from './delivery-balance'
+import { matchesPurchaseMaster, type PurchaseReplenishmentReader } from './replenishment'
 import type { UsageStatement } from './usage'
 import { matchesStockMaster, sameHolding } from './warehouse'
 
@@ -345,13 +344,10 @@ function purchaseReader(db:SupabaseClient,dealId:string,orderId:string,from:stri
       const confirmations=structuredClone(proof.record.confirmations)
       const remaining=new Map(confirmations.map(c=>[c.lineId,c]))
       check(remaining.size===confirmations.length,reason)
-      const lines=await readPages<InboundItem>((start,end)=>db.from('inbound_shipment_items')
-        .select('id,item_id,shipment_id,quantity_unit,expected_quantity,received_quantity,received_cartons,'+
-          'inbound_shipments(id,client_id,deal_id,purchase_order_id,status,updated_at,eta_date)',{count:'exact'})
-        .eq('item_id',purchase.itemId).order('id').range(start,end).returns<InboundItem[]>())
-      check(!lines.error && lines.rows.length>0 && !proof.invalidated.aborted,reason)
+      const lines=await readItemInflows(db,purchase.itemId)
+      check(!proof.invalidated.aborted,reason)
       const arrivals:Arrival[]=[]
-      for(const row of lines.rows){
+      for(const row of lines){
         const plan=row.inbound_shipments
         check(id(row.id) && row.item_id===purchase.itemId && row.quantity_unit===purchase.unit &&
           plan && plan.id===row.shipment_id && plan.client_id===purchase.clientId &&
@@ -366,7 +362,7 @@ function purchaseReader(db:SupabaseClient,dealId:string,orderId:string,from:stri
         arrivals.push({...c,quantity:row.expected_quantity,eta:plan.eta_date,status:'in_transit'})
       }
       check(!remaining.size,reason)
-      return {purchase:proof.purchase,invalidated:proof.invalidated,record:{ordersVerified:true,arrivals,itemLines:lines.rows}}
+      return {purchase:proof.purchase,invalidated:proof.invalidated,record:{ordersVerified:true,arrivals,itemLines:lines}}
     },
   })
 }

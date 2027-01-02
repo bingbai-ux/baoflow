@@ -706,6 +706,36 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
       assert.equal(selected.invalidated.aborted,true)
       assert.equal(await readCatalog(buyer,b.itemId),null)
       assert.deepEqual(selections,Array(5).fill('catalog:'+signed.orderId))
+      // Another PO may name the same shelf without posting any stock.
+      // Such a plan is absent from the current agreement's forward read.
+      const shared=twoOrders()
+      const extraLine=structuredClone(shared.inbound_shipment_items[2])
+      extraLine.id=uuid(81)
+      extraLine.shipment_id=extraLine.inbound_shipments.id=uuid(82)
+      extraLine.inbound_shipments.purchase_order_id=uuid(83)
+      extraLine.received_quantity=0
+      shared.inbound_shipment_items.push(extraLine)
+      const trial=(hook?:Hook)=>{
+        const read=bindAssignedUsageCatalog(async()=>({...scope,scope:buyer,itemId:b.itemId,issue,
+          db:local(shared,hook,actor).db,invalidated}))
+        return read(buyer,b.itemId)
+      }
+      assert.ok(await trial()) // confirmed zero
+      extraLine.received_quantity=null
+      assert.equal(await trial(),null) // unconfirmed receipt
+      Object.assign(extraLine.inbound_shipments,{status:'cancelled',received_by:null,received_at:null})
+      assert.ok(await trial())
+      extraLine.inbound_shipments.client_id=uuid(84)
+      assert.equal(await trial(),null)
+      extraLine.inbound_shipments.client_id=ref.clientId
+      const incoming=structuredClone(shared.inbound_shipment_items[1])
+      incoming.id=uuid(85)
+      incoming.shipment_id=incoming.inbound_shipments.id=uuid(86)
+      incoming.inbound_shipments.purchase_order_id=uuid(83)
+      incoming.item_id=b.itemId
+      assert.equal(await trial((table,n)=>{
+        if(table==='inbound_shipment_items'&&n===1)shared.inbound_shipment_items.push(incoming)
+      }),null) // new allocation while the catalog was open
       const declaration=first.declaration
       assert.ok(typeof declaration==='function')
       let lookups=0

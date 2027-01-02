@@ -282,7 +282,10 @@ export interface CostPublications extends Pick<CaseCostRecords,'publisher'|'cost
     proof:Readonly<Pick<JournalApproval,'approvalId'>&{approvedMs:number;fromMs:number;untilMs:number}>}>
   publication:ReadPublication<{state:'issued';orders:readonly ReleasedLine[]}>
 }
-type PublishedResult=OrderCostResult & Pick<Release,'companyId'|'evidenceId'|'revision'|'ownerId'|'saleRevision'>
+// Only the director's private projection retains the exclusive read deadline
+// for the remaining asynchronous checks, never the approval or office record.
+type PublishedResult=OrderCostResult & Pick<Release,'companyId'|'evidenceId'|'revision'|'ownerId'|'saleRevision'> &
+  Readonly<{accessUntilMs:number}>
 
 type Inspection=Pick<JournalApproval,'approvalId'> & Readonly<{actor:StaffScope;purpose:'case-contribution'}>
 export interface CostAccessOriginals {
@@ -429,7 +432,7 @@ export function publishedOrderCosts(db:SupabaseClient,records:CostPublications|n
         same(ledger.data,capture(extract).data)&&same(source.data,capture(history).data)&&
         first.active()&&last.active(),reason)
       return {directorId,ref,period,invoiceRevision,statementRevision,currency:'JPY',tax:'excluded',
-        companyId,evidenceId,revision,ownerId,saleRevision,lines,invalidated}
+        companyId,evidenceId,revision,ownerId,saleRevision,accessUntilMs:first.grant.data.proof.untilMs,lines,invalidated}
     }catch{return null}
   }
 }
