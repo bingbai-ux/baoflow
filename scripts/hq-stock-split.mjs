@@ -165,6 +165,43 @@ export function readAtClose(asOf){
 }
 `
 
+
+// The split uses each owner's signed-in desk. Synthetic carrier identities
+// must be ready before the sales operator opens the order. Keep the rejected
+// release attempts. The separate direct run retains the release race checks.
+function splitTransfers(input){
+  let flow=input
+  function edit(from,to){flow=change(flow,from,to)}
+  edit(`  const lotId=uuid()
+  await checked(execute(staff,'lot',lot,lotId))`,'')
+  edit('  const foodId=uuid()',`  const {openLotDesk}=await import('../hq-five-lot')
+  const {approveCartons}=await import('../hq-five-allocation')
+  await role('staff')
+  const {lotId,food}=await openLotDesk(page,deal,orderId,lot,current)
+  const origin=await checked(staff.from('fulfillment_lots')
+    .select('order_id,submission_id,created_by').eq('id',lotId).single())
+  expect(origin).toEqual({order_id:orderId,submission_id:submission.submission_id,created_by:sessions.get('staff')?.user.id})
+  let foodId:string=uuid()`)
+  edit(`  await checked(execute(staff,'food',{
+    expected_revision:0,approved:true,inspection_required:true,filing_required:true,certificate:'Synthetic food cert 1',
+    manufacturer:'Synthetic manufacturer',material_scope:'Cup and coating',examiner:'Synthetic examiner',
+  },foodId))`,'  foodId=await food()')
+  const race=flow.slice(flow.indexOf('  const first=release(20,100),key=uuid()'),flow.indexOf('  const planned=(await current()).plans'))
+  if(!race.includes("await checked(execute(staff,'release',release(20,60)))")||!race.includes('const competing=await Promise.all('))
+    throw Error('Review original approval and allocation checks')
+  edit(race,'  await approveCartons(page,initial,release,current)\n')
+  edit(`  for(const p of planned)await checked(execute(factory,'report',{
+    plan_id:p.id,kind:'factory_dispatched',clearance_id:p.clearance_id,occurred_at,source:'Synthetic dispatch',reference:'CN-'+uuid(),
+  }))`,`  const {dispatchPlans}=await import('../hq-five-dispatch')
+  await role('factory')
+  await dispatchPlans(page,orderId,planned,stamp,current)
+  const issued=await checked(staff.from('fulfillment_reports').select('plan_id,created_by')
+    .in('plan_id',planIds).eq('kind','factory_dispatched'))
+  expect(issued?.map(r=>r.plan_id).sort()).toEqual([...planIds].sort())
+  expect(issued?.every(r=>r.created_by===sessions.get('factory')?.user.id)).toBe(true)`)
+  return flow
+}
+
 // Keep terms, money and proof on the login of their owner. This fixture is
 // pinned above. Refuse to produce a synthetic success for an unrecognised path.
 function supplierAndProof(input){
@@ -275,7 +312,13 @@ if(five){
     "  expect(page.url()).toBe('http://127.0.0.1:3200/leads')")
   example=change(example,"import {leadToProject} from './phase1-leads-flow'",'')+
     '\n'+intake.slice(intake.indexOf('async function leadToProject('))
-  partial=shippingForms(partial)
+  partial=splitTransfers(shippingForms(partial,true))
+  example=change(example,"    await view(detail+'/production?order='+orderId)",`    const {openSupply}=await import('../hq-five-stock-entry')
+    await openSupply(page,dealId,orderId)`)
+  example=change(example,`      await view('/portal?tab=stock')
+      const {showUsage}`,`      const {openMyStock}=await import('../hq-five-stock-entry')
+      await openMyStock(page)
+      const {showUsage}`)
   // The factory attaches all three originals on its order, with a fourth
   // label only after staff approved this same submission. No batch upload.
   const fixture=partial.slice(partial.indexOf('  const upload=async (kind:string,bytes:Buffer)=>{'),

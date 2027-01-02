@@ -8,7 +8,7 @@ import {accountingReview,mockAccounting} from '../src/lib/finance/accounting.ts'
 import {storageInvoiceAmounts} from '../src/lib/utils/storage-invoice.ts'
 import {paperCup} from './fixtures/standard-cup.ts'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
-import {readOrderStock,readOrderStockByPurchase,readOrderSupplyByPurchase,readPurchaseDeliveryReview} from '../src/lib/finance/delivery-balance.ts'
+import {readOrderStock,readOrderStockByPurchase,readOrderSupplyByPurchase,readCurrentOrderSupply,readPurchaseDeliveryReview} from '../src/lib/finance/delivery-balance.ts'
 import {readCompanyStorageBill,readCurrentStorageEstimateByPurchase,readStorageAccounting,
   readStorageBillByPurchase} from '../src/lib/finance/storage-bill.ts'
 import {stockVersion} from '../src/lib/warehouse/stock-ledger.ts'
@@ -165,7 +165,14 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
   await reference(2)
   if(inspect)await inspect('received',40,'250円')
   async function handoff(reserved,outbound,requestNo){
-    const review=await readPurchaseDeliveryReview(staff,dealId,orderId)
+    // Assigned sales can look up the printed request in the same read as the
+    // stock position. A purchase's ordinary supply view never needs that number.
+    const snapshot=await readCurrentOrderSupply(staff,dealId,orderId,'outbound-requests')
+    check(snapshot.state==='read'&&snapshot.orderId===orderId&&snapshot.stock.onHand===40-outbound&&
+      snapshot.stock.reserved===reserved&&snapshot.stock.available===40-outbound-reserved&&snapshot.deliveryReview,
+      'same order, delivery and outbound reading')
+    const review={state:snapshot.state,orderId:snapshot.orderId,unit:snapshot.unit,ordered:snapshot.ordered,
+      ...snapshot.deliveryReview,outboundRequests:snapshot.outboundRequests}
     check(review.state==='read'&&review.unit==='個'&&review.ordered===100&&review.orderId===orderId&&
       review.direct.planned===60&&review.direct.accepted===60&&review.direct.openDefects===0&&review.direct.documented===0&&
       same(review.stock,{received:40,onHand:40-outbound,reserved,available:40-outbound-reserved,outbound,
@@ -180,6 +187,7 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
     await handoff(0,0)
     held(await readPurchaseDeliveryReview(colleague,dealId,orderId))
     held(await readPurchaseDeliveryReview(client,dealId,orderId))
+    for(const db of [client,colleague,foreign])held(await readCurrentOrderSupply(db,dealId,orderId,'outbound-requests'))
   }
   held(await estimate(colleague))
   held(await estimate(client))
@@ -257,7 +265,12 @@ export async function verifyOrderStock({warehouse,staff,colleague,client,foreign
   // Pending requests are not reservations. Check the effect of further
   // requests and cancellation against the same selected purchase.
   const posted=await snapshot()
-  if(warehouse)await handoff(0,10,header.request_no)
+  if(warehouse){
+    await handoff(0,10,header.request_no)
+    const ordinary=await readCurrentOrderSupply(staff,dealId,orderId)
+    check(ordinary.state==='read'&&ordinary.stock.onHand===30&&!('outboundRequests' in ordinary)&&
+      !JSON.stringify(ordinary).includes(header.request_no),'no request numbers on ordinary supply')
+  }
   const afterShipment=await inventory()
   check(afterShipment.quantity_on_hand===30 && afterShipment.cartons_on_hand===2 && afterShipment.cartons_verified===false,
     'shipment left an unverified former carton count')

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import type {DeliveryPlan} from '../src/lib/fulfillment/model'
 import {shipmentTimestamp} from './local/production-dates'
 import {measureTask} from './hq-five-counts'
 import { expect, type Locator, type Page } from '@playwright/test'
@@ -46,11 +47,35 @@ export async function checkShipmentWidth(surface: Locator) {
 }
 
 type Plan = { id: string, shipping_ref: string, quantity: number, cartons: number }
+type Report = {
+  id: string, plan_id: string, leg_id: string, created_by: string, kind: string,
+  occurred_at: string, reference: string, source: string, evidence: string
+}
+type Split = {
+  index: number, planned: readonly DeliveryPlan[], actorId: string | undefined,
+  records: () => Promise<Report[] | null>
+}
 
-// 第一便の成功操作だけを通常の担当画面で行う。権限・順序違反の確認は元の通し試験が担う。
+// Every split carton has the same quantity. Resolve by the original plan
+// and leg IDs, never by quantity, display order or a shared destination.
+async function reports(split: Split, actor: string, kind: string, count: number) {
+  const {planned,actorId} = split
+  const rows = await split.records()
+  if (!rows || rows.length !== count || new Set(rows.map(r => r.id)).size !== count) throw Error()
+  return planned.slice(0,count).map(p => {
+    const leg = p.legs.filter(l => l.segment === actor)
+    const row = rows.find(r => r.plan_id === p.id)
+    if (!row || !uuid.test(row.id) || leg.length !== 1 || !leg[0].live || leg[0].revoked ||
+        !uuid.test(leg[0].id) || row.leg_id !== leg[0].id || row.kind !== kind || row.created_by !== actorId ||
+        row.source !== 'Synthetic logistics proof' || row.evidence !== 'Synthetic verified custody record') throw Error()
+    return row
+  })
+}
+
+// 全量直送は代表の1便、分納は全3便を各担当の通常画面で記録する。
 export async function recordShipment(
   page: Page, role: (name: string) => Promise<void>, orderId: string,
-  plan: Plan, actor: string, kind: string, dispatchedAt: string,
+  plan: Plan, actor: string, kind: string, dispatchedAt: string, split?: Split,
 ): Promise<void> {
   const step = steps.find(([owner, event]) => actor === owner && kind === event)
   if (!step || process.env.BAO_TEST_STACK !== 'isolated' || process.env.NEXT_PUBLIC_APP_URL !== origin ||
@@ -59,13 +84,23 @@ export async function recordShipment(
       !uuid.test(orderId) || !uuid.test(plan.id) || !plan.shipping_ref.startsWith('SYN-') ||
       !uuid.test(plan.shipping_ref.slice(4)) || plan.quantity !== 20 || plan.cartons !== 1)
     throw Error('専用環境の合成便と担当区間を確認できません')
+  if (split) {
+    const {planned,index,actorId} = split
+    if (!actorId || !uuid.test(actorId) || ![0,1,2].includes(index) || planned.length !== 3 ||
+        planned[index].id !== plan.id || planned[index].shipping_ref !== plan.shipping_ref ||
+        new Set(planned.map(p => p.id)).size !== 3 || new Set(planned.map(p => p.shipping_ref)).size !== 3 ||
+        planned.some(p => !uuid.test(p.id) || p.quantity !== 20 || p.cartons !== 1 ||
+          !p.shipping_ref.startsWith('SYN-') || !uuid.test(p.shipping_ref.slice(4)) ||
+          p.legs.filter(l => l.segment === actor && l.live && !l.revoked).length !== 1))
+      throw Error('分納の3便と担当者を確認できません')
+  }
 
   return withShipmentViewport(page, actor === 'export', () =>
-    recordEvent(page, role, orderId, plan, step, dispatchedAt))
+    recordEvent(page, role, orderId, plan, step, dispatchedAt, split))
 }
 
 async function recordEvent(page: Page, role: (name: string) => Promise<void>, orderId: string,
-  plan: Plan, [actor, kind, title]: typeof steps[number], dispatchedAt: string) {
+  plan: Plan, [actor, kind, title]: typeof steps[number], dispatchedAt: string, split?: Split) {
   let stage = '担当者のログイン'
   try {
     await role(actor)
@@ -74,7 +109,7 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
     const list = '/logistics/shipments'
     const path = `${list}/${orderId}?plan=${plan.id}`
     await expect(page).toHaveURL(origin + list)
-    const finish=measureTask(page,actor+'-'+kind)
+    const finish=measureTask(page,actor+'-'+kind+(split?'-'+(split.index+1):''))
     const link = page.locator(`a.partner-order[href="${path}"]`).filter({ hasText: plan.shipping_ref })
     await expect(link).toContainText('・ ' + plan.quantity + '個')
     await checkShipmentWidth(link)
@@ -99,6 +134,8 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
     const button = page.getByRole('button', { name: title + 'を記録', exact: true })
     const form = view.locator('form').filter({ has: button })
     await expect(form).toBeVisible()
+    stage = '同じ実績の未登録と他便の原本'
+    const prior = split ? await reports(split, actor, kind, split.index) : []
     // Use the same isolated clock and browser timezone as the factory.
     const stamp = await shipmentTimestamp(page, dispatchedAt)
     const reference = 'REF-' + randomUUID()
@@ -110,6 +147,8 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
     stage = '実績の入力欄の横幅'
     await checkShipmentWidth(view)
     stage = '記録の保存'
+    if (page.url() !== origin + path) throw Error()
+    await expect(selected).toHaveValue(plan.id)
     await form.getByRole('button', { name: title + 'を記録', exact: true }).click()
     await expect(view.getByRole('status').filter({hasText:'記録しました。'})).toBeVisible({timeout:15000})
 
@@ -125,6 +164,15 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
     await expect(report).toBeVisible()
     stage = '同じ便の実績名'
     await expect(report).toContainText(' ／ ' + title)
+    if (split) {
+      stage = '原本の便・担当区間・記録者・実績日時と他便の不変'
+      const saved = await reports(split, actor, kind, split.index + 1)
+      expect(saved.slice(0,split.index)).toEqual(prior)
+      const actual = saved[split.index]
+      const when = await page.evaluate(local => new Date(local).getTime(), stamp)
+      if (actual.plan_id !== plan.id || actual.reference !== reference || Date.parse(actual.occurred_at) !== when)
+        throw Error()
+    }
     stage = '履歴の横幅'
     await checkShipmentWidth(view)
     stage = '画面操作数'

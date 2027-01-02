@@ -176,7 +176,10 @@ export function cupForms(input,stock){
   return source
 }
 
-export function shippingForms(input){
+export function shippingForms(input,all=false){
+  if(typeof all!=='boolean'||all&&(!input.includes('release(20,60)')||!input.includes('[20,20,20]')||
+    !input.includes('cartons:1,shipping_ref')||input.includes('release(60,60)')))
+    throw Error('Expected three assigned twenty-unit shipments for split delivery')
   let flow=replace(input,"import { localRole } from './local-session'",`import {fiveLogin} from '../hq-five-login'
 import {measureTask} from '../hq-five-counts'
 import {qualityFlow} from '../hq-five-quality'
@@ -200,9 +203,20 @@ import {recordShipment} from '../hq-five-shipment'`)
     'domestic.out_for_delivery','domestic.carrier_delivered']
   if([...flow.matchAll(saved)].map(([,role,kind])=>role+'.'+kind).join()!==expected.join())
     throw Error('Review shipment responsibilities')
-  // Keep the original rejection and replay checks, and use the ordinary
-  // assigned screen for each transfer of custody on the first consignment.
-  flow=flow.replace(saved,(call,actor,kind)=>
+  // Only replace successful reports. Keep every rejection and replay check.
+  // Staff reread the exact event across all three plans without exposing
+  // any private proof or another carrier's assignment in the browser.
+  if(all){
+    const loop='  for (const [index,p] of planned.entries()) {'
+    flow=replace(flow,loop,loop+`
+    const assigned=(part:Segment,kind:string)=>recordShipment(page,role,orderId,p,part,kind,occurred_at,{
+      index,planned,actorId:sessions.get(part)?.user.id,
+      records:()=>checked(staff.from('fulfillment_reports')
+        .select('id,plan_id,leg_id,created_by,kind,occurred_at,reference,source,evidence').in('plan_id',planIds).eq('kind',kind)),
+    })`)
+  }
+  flow=flow.replace(saved,(call,actor,kind)=>all?
+    "    await assigned('"+actor+"','"+kind+"')":
     "    if(index===0)await recordShipment(page,role,orderId,p,'"+actor+"','"+kind+"',occurred_at)\n    else "+call.trim())
   if(flow.includes("const customerView=page.getByRole")){
     flow=replace(flow,"      await next.press('Enter')",`      const inspectFirst=measureTask(page,'client-inspect-first')
