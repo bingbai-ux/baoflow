@@ -67,7 +67,10 @@ function checkExercise(group,images) {
     assert(doc.split('\n').some(line=>line.includes(']('+file.slice(5)+')')&&line.includes(hash)),file)
   }
 }
-checkExercise('five',{'quote-wide':[1280,900],'quote-phone':[390,844],'release-phone':[390,844],'recover-phone':[390,844]})
+checkExercise('five',{'case-wide':[1280,900],'spec-wide':[1280,900],'customer-phone':[390,844],
+  'changes-phone':[390,844],'invite-phone':[390,844],'factory-phone':[390,844],'quote-wide':[1280,900],
+  'quote-phone':[390,844],'export-phone':[390,844],'release-phone':[390,844],
+  'recover-phone':[390,844]})
 checkExercise('history',{order:[1280,900],expiry:[390,844],'portal-wide':[1280,900],
   'repeat-wide':[1280,900],'review-mobile':[390,924],'quote-mobile':[390,844]})
 checkExercise('sales',{'review-wide':[1280,900],'plan-mobile':[390,844],'lookup-mobile':[390,844]})
