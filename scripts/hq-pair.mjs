@@ -20,6 +20,7 @@ const business=accounts||referral||operationsScreen||process.argv.length===3 && 
 const supplyScreen=process.argv.length===3 && process.argv[2]==='--supply-screen'
 const supply=supplyScreen||process.argv.length===3 && process.argv[2]==='--supply'
 const clock='tests/local/hq-pair-close.mjs'
+const journal='tests/local/hq-pair-journal.cjs'
 const integrated=business||supply
 const screens=[
   ['src/lib/finance/purchase-stock.tsx',supplyScreen?'5a30e67d810ca9525ced3d585133a9dc54ebccd4':'d2c7ee71ba69ac2835de22f1db4d2508c456dcb6'],
@@ -44,7 +45,7 @@ if((process.argv.length!==2 && !film && !integrated) || process.env.BAO_TEST_STA
   git('hash-object',flow)!=='5268fb4d5a8a478cba828f70a8860e075037c0b4' ||
   (integrated?screens.some(([path,hash])=>git('hash-object',path)!==hash):
     git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be') ||
-  [file,'.next',...(supplierScreen?['supplier.png']:[]),...(supply?[clock]:[]),...(referral?['referral.png']:[]),...(supplyScreen?['replenishment.png']:[]),...(business?['finance.png','quality.png','purchases.png','account.png','handoff.png','shipment.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
+  [file,'.next',...(business?[journal]:[]),...(supplierScreen?['supplier.png']:[]),...(supply?[clock]:[]),...(referral?['referral.png']:[]),...(supplyScreen?['replenishment.png']:[]),...(business?['finance.png','quality.png','purchases.png','account.png','handoff.png','shipment.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Expected the pinned isolated integration workspace')
 for(const path of [...(film?[multi,'src/lib/product/film-order.ts','src/lib/product/catalog-adoption.ts',
   'tests/hq-catalog.mjs','tests/fixtures/product-adoption.ts']:[]),
@@ -512,9 +513,7 @@ function adminCase(){
     (observed===dayAtStart?' same calendar day, timezone unproved':' DIFFERENT, default finance date unresolved'))
   const {tsImport:loadClock}=await import('tsx/esm/api')
   const {withInvoiceClock}=await loadClock(resolve(testInfo.file,'../../hq-checkout-session.mjs'),testInfo.file)
-  // Keep the journal, its observation types and the server's JSX together.
-  // The browser runner otherwise rewrites JSX to a Playwright descriptor.
-  const {verifyPairJournals}=await loadClock(resolve(testInfo.file,'../../hq-journal.mjs'),testInfo.file)
+  const {verifyPairJournals}=await import('./hq-pair-journal.cjs')
   const invoice=await readCaseCollections(staff,dealId,date(),null)
   expect(invoice).toMatchObject({state:'held',invoice:{totalJpy,upfrontJpy:5573,balanceJpy:0,
     netJpy:5573,pendingReports:0},payment:null})
@@ -683,6 +682,14 @@ const content=film?filmExample():supply?supplyExample():accounts?original.slice(
   referral?example.replace('合成紙カップ2規格の個別校正と両便検収','紹介条件の登録と取消を案件から商談履歴まで確認'):
   business?example+'\n'+adminCase():example
 const generated=[[file,content]]
+if(business){
+  // Use the server JSX runtime, not the browser runner's component transform.
+  // Include the journal and its readers together so their class identities
+  // (CashPositionReader and CollectionObservations) agree at every boundary.
+  const built=buildSync({entryPoints:['tests/hq-journal.mjs'],bundle:true,platform:'node',packages:'external',
+    write:false,format:'cjs',jsx:'automatic'})
+  generated.push([journal,built.outputFiles[0].text])
+}
 if(supply){
   // As in hq-stock-split, only the isolated calculation advances to the
   // next close. The auth client, records and browser keep their own clocks.
