@@ -43,12 +43,20 @@ export async function approveFactoryProof(page: Page, orderId: string, proofId: 
     requireOrder(page, orderId)
     await panel.getByRole('button', { name: /^V2 · (承認を確定|确认批准)$/ }).click()
     stage = '工場の回答と顧客の確認待ち'
-    await expect(panel.getByText(/^(顧客の確認待ち|客户待确认)$/)).toBeVisible({ timeout: 12000 })
-    await expect(panel.getByText(/^(工場 · 承認|工厂 · 已批准)$/)).toBeVisible()
+    await expect(panel.locator('p.font-semibold')).toHaveText(/^(顧客の確認待ち|客户待确认)$/, { timeout: 12000 })
+    stage = '回答者と判断'
+    const decision = panel.locator('b').filter({hasText:/工場|工厂/})
+    await expect(decision).toHaveText(/^(工場\s*·\s*承認|工厂\s*·\s*已批准)$/)
+    stage = '両者承認前は製造不可'
     await expect(page.getByRole('button', { name: startButton })).toHaveCount(0)
+    stage = '操作の記録'
     await finish()
   } catch {
-    throw Error('合成校正の確認に失敗しました。' + stage)
+    const scope=page.getByRole('region',{name:/^(入稿・校正|印刷校样)$/})
+    const status=await scope.locator('p.font-semibold').allTextContents()
+    const state=status.map(text=>/顧客・工場|客户・工厂/.test(text)?'both':/顧客|客户/.test(text)?'client':
+      /工場|工厂/.test(text)?'factory':'other').join(',')
+    throw Error('合成校正の確認に失敗しました。'+stage+' ('+state+', alerts '+await scope.getByRole('alert').count()+')')
   }
 }
 
