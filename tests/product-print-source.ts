@@ -14,7 +14,7 @@ import {quoteArtwork,type Draft} from '../src/lib/product/artwork'
 import {checkAdoptedMaster,reviewContent,sampleD1} from '../src/lib/product/catalog'
 import {bindCupCatalog,type CupCatalogStore,type CupCatalogOriginal} from '../src/lib/product/catalog-adoption'
 import {selectedCupLine} from '../src/lib/product/catalog-selection'
-import type {CupMaterialSource} from '../src/lib/product/material-proof'
+import {retainPrintMaterials,type CupMaterialSource} from '../src/lib/product/material-proof'
 import {centred} from '../src/lib/product/placement'
 import {bindCustomerPrintQuote,type PrintQuoteGrant,type ResolvePrintUpload} from '../src/lib/product/print-upload'
 import {connectPrintOwner,type PrintOwner,type PrintReview} from '../src/lib/product/print-owner'
@@ -206,6 +206,7 @@ async function prepare(c:Case){
   const designs={V1,V2:designed(facts,catalog,c.revisedSha,V1.source.artwork.draft)}
   // A distinct synthetic packaging grant, fixed before upload. Neither the
   // quote permission below nor the synthetic finish overlay authorises reuse.
+  const packagingOwner=new AbortController()
   const packaging=structuredClone({...designs.V2.source.use,scope:'packaging-print' as const,
     buyer:facts.viewer,draft:designs.V2.source.artwork.draft,digest:c.revisedSha,version:'V2',preview:null})
   // Independent synthetic preview permission prepared before either upload.
@@ -343,15 +344,11 @@ async function prepare(c:Case){
         agreementId:c.agreementId,agreementRevision:facts.selected.revision}
       const registered=item.originals
       check(registered,'retained V2 lookup')
-      await materials({...key},{catalog:registered.catalog,async read(selection){
-        if(!same(selection,key))return null
-        const row=await registered.submitted({...ref,actorId:facts.viewer.actorId})
-        if(!row?.adopted||!row.current?.print||!same(row.current.source.viewer,packaging.buyer)||
-          !same(row.current.print,row.adopted.print)||row.invalidated!==registered.invalidated)return null
-        const {artwork,...print}=row.adopted.print
-        const adopted={...print,scope:packaging.scope,buyer:facts.viewer,draft:artwork.draft,preview:null}
-        return {key,adopted,current:{...packaging,key:ref},invalidated:row.invalidated}
-      }})
+      const source=await retainPrintMaterials(currentProof,registered,{
+        key,use:{...packaging,key:ref},invalidated:packagingOwner.signal,
+      })
+      check(source,'retained packaging use for the same submitted V2')
+      await materials({...key},source)
     }
     check(same(await current(),currentProof)&&item.lookup==='verified','unchanged proof and original order after estimate')
   }

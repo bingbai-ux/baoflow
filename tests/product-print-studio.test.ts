@@ -5,6 +5,8 @@ import type {Proof} from '../src/lib/process/artwork'
 import {quoteArtwork} from '../src/lib/product/artwork'
 import {checkAdoptedMaster,reviewContent} from '../src/lib/product/catalog'
 import {centred} from '../src/lib/product/placement'
+import {openProofMaterials,retainPrintMaterials} from '../src/lib/product/material-proof'
+import type {CustomerPrintSource} from '../src/lib/product/submission'
 import {bindPendingStudio,bindPrintStudio,type ResolvePrintStudio} from '../src/lib/product/print-studio'
 import type {PrintQuoteGrant} from '../src/lib/product/print-upload'
 import {adoptedCup} from './fixtures/product-adoption'
@@ -79,9 +81,35 @@ async function exercise(first:boolean){
   const controller=new AbortController(),invalidated=controller.signal
   let current=grant
   // Even a source returning its original row after a login change must fail closed.
-  const resolve:ResolvePrintStudio=async()=>({product:key,variantId,source:{forProof:async()=>[current],
-    originals:{invalidated,active:async()=>null,submitted:async()=>({invalidated,adopted,current:{source,print,sample:null}}),
-      catalog:{read:store.read,forQuote:async()=>[{key:quote,originalId:original.id,decisionId:decision.id,packingRevision}]}}}})
+  const originals:CustomerPrintSource={invalidated,active:async()=>null,
+    submitted:async()=>({invalidated,adopted,current:{source,print,sample:null}}),
+    catalog:{read:store.read,forQuote:async()=>[{key:quote,originalId:original.id,decisionId:decision.id,packingRevision}]}}
+  const resolve:ResolvePrintStudio=async()=>({product:key,variantId,source:{forProof:async()=>[current],originals}})
+  // Later sales reads are bound to this proof and their own packaging grant.
+  // Closing the customer reader after registration must not reopen it.
+  const selection={...quote,orderId,proofId,actorId:randomUUID(),agreementId:agreement.id,agreementRevision}
+  const issued=new AbortController()
+  const permit={key:selection,invalidated:issued.signal,
+    use:{...use,scope:'packaging-print' as const,buyer,key:print.key,draft,version,digest,preview:null}}
+  let reads=0
+  const registered={...originals,submitted:async(...args:Parameters<CustomerPrintSource['submitted']>)=>{
+    reads++
+    return originals.submitted(...args)
+  }}
+  assert.equal(await retainPrintMaterials(proof,registered,null),null)
+  assert.equal(await retainPrintMaterials(proof,registered,{...permit,key:{...selection,proofId:previousProofId}}),null)
+  assert.equal(reads,0)
+  const material=await retainPrintMaterials(proof,registered,permit)
+  assert.ok(material)
+  const matched=await openProofMaterials(material,selection,proof)
+  assert.ok(matched)
+  assert.ok(matched.valid()&&await matched.recheck())
+  assert.equal(matched.changes.lighting,'unknown')
+  assert.equal(await material.read({...selection,actorId:randomUUID()}),null)
+  assert.equal(reads,1)
+  issued.abort()
+  assert.equal(matched.valid(),false)
+  assert.equal(await material.read(selection),null)
   const desk=bindPrintStudio(db,orderId,proofId,resolve)
   const view=await desk.studio()
   assert.equal(view.state,'quote')

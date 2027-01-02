@@ -87,6 +87,7 @@ interface CatalogRegistration<T extends CatalogBasis>{
   register?(expected:T,actorId:string):Promise<'saved'|'conflict'>
 }
 export interface CupCatalogStore extends CatalogDecisions<CupCatalogOriginal>, CatalogRegistration<CupCatalogCandidate> {
+  read:AdoptionCatalog['read']
   // The existing quote-side record must pin a decision, never locate it by dimensions.
   forQuote(key:CupLineKey):Promise<readonly Link[]|null>
 }
@@ -345,29 +346,39 @@ async function adoptedEdition(store:Pick<PrintCatalog,'read'>,pin:PrintAdoption)
   return studio&&studio.shapeRevision===pin.shapeRevision?{entry,studio}:null
 }
 
-// Common supplier original for an initial proof and an existing order.
-// This checks the administrator's adoption only, never a customer grant.
-export async function readAdoptedCup(store:AdoptionCatalog,pin:PrintAdoption){
+function watchCup(store:AdoptionCatalog){
   const lookup=store.read
-  const pins=new Map<string,AbortSignal|undefined>()
+  const pins=new Map<string,{signal:AbortSignal|undefined;valid:()=>boolean}>()
+  const current=()=>store.read===lookup&&[...pins.values()].every(pin=>pin.valid())
   // Keep live signals outside the cloned originals. A reissue with identical
   // contents cannot replace either owner during the final read.
   const catalog:Pick<PrintCatalog,'read'>={async read(id){
-    if(store.read!==lookup)return null
+    if(!current())return null
     const row=await lookup.call(store,id)
-    if(!row||store.read!==lookup)return null
+    if(!row||!current())return null
     const {invalidated,...entry}=row
     if(('invalidated' in row&&(!(invalidated instanceof AbortSignal)||invalidated.aborted))||
-      (pins.has(id)&&pins.get(id)!==invalidated))return null
-    pins.set(id,invalidated)
+      (pins.has(id)&&pins.get(id)?.signal!==invalidated))return null
+    pins.set(id,{signal:invalidated,valid:()=>invalidated?
+      row.invalidated===invalidated&&!invalidated.aborted:!('invalidated' in row)})
     return entry
   }}
+  function signal(){
+    const signals=[...pins.values()].flatMap(pin=>pin.signal?[pin.signal]:[])
+    return signals.length>1?AbortSignal.any(signals):signals[0]??null
+  }
+  return {catalog,current,signal}
+}
+
+// Common supplier original for an initial proof and an existing order.
+// This checks the administrator's adoption only, never a customer grant.
+export async function readAdoptedCup(store:AdoptionCatalog,pin:PrintAdoption){
+  const watch=watchCup(store),{catalog}=watch
   const current=await adoptedEdition(catalog,pin)
   if(!current)return null
-  const signals=[...pins.values()].filter((s):s is AbortSignal=>s!==undefined)
-  const invalidated=signals.length?AbortSignal.any(signals):null
+  const invalidated=watch.signal()
   const o=current.entry.original
-  const active=()=>store.read===lookup&&!invalidated?.aborted&&currentCatalog(o)
+  const active=()=>watch.current()&&currentCatalog(o)
   if(!active())return null
   const {detail}=current.studio
   const master:CupRevision={product:o.product,detail,diagram:o.drawing,minimumUnits:o.minimumUnits,
@@ -552,7 +563,7 @@ function cupCandidate(db:SupabaseClient,store:CupCatalogStore|null|undefined,inp
 
 /** Server composition only. A missing store cannot enable writes or reuse. */
 export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
-  const {review,load}=catalogDecisions(db,store,inspect,matchesRegistration)
+  const {review}=catalogDecisions(db,store,inspect,matchesRegistration)
   async function resolve(selection:CupLineSelection,stock=false) {
     try {
       if(typeof window!=='undefined' || !store)return held('source')
@@ -574,7 +585,8 @@ export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
         const terms=readSupply(line.supply)
         if(!terms||!namedPlace(terms.named_place)||line.key.quantity<line.minimumUnits)return held('selection')
       }
-      const current=await load(link.originalId)
+      const watch=watchCup(store)
+      const current=await load(watch.catalog,link.originalId,inspect)
       if(!current)return held('source')
       const {checked,entry,content}=current
       if(checked.state==='held')return checked
@@ -585,10 +597,10 @@ export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
       if(!same(line.specification,original.product.specification) || !same(line.diagram,original.drawing))return held('specification')
       if(!matchesCupCarton(line,original.carton.packing,original.minimumUnits))return held('packing')
       if('order' in key && (await readProductionCheck(db,key)).packing.state!=='match')return held('packing')
-      if(!same(links,await store.forQuote({...line.key})) || !await unchangedCup(entry,store) ||
-         !same(line,await selected()) || !same(selection,key) || !currentCatalog(original))return held('changed')
+      if(!same(links,await store.forQuote({...line.key})) || !await unchangedCup(entry,watch.catalog) ||
+         !same(line,await selected()) || !same(selection,key) || !currentCatalog(original)||!watch.current())return held('changed')
       const view={state:'adopted',decisionId:decision.id,spec:checked.spec,...restricted} as const
-      return {view,link,line,original}
+      return {view,link,line,original,invalidated:stock?watch.signal():null}
     }catch{return held('source')}
   }
   async function read(selection:CupLineSelection){
@@ -613,7 +625,8 @@ export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
     const {order:orderId}=selection,{read,forQuote}=store
     const result=await resolve(selection,true)
     if(!('view' in result)||selection.order!==orderId||store.read!==read||store.forQuote!==forQuote)return null
-    const {line,link,original,view:{spec}}=result
+    const {line,link,original,view:{spec},invalidated}=result
+    if(invalidated?.aborted)return null
     const {sku,specRevision,catalogId,unit,material,fields,drawing}=spec
     const {name,standard,basis}=original.product
     if(typeof name!=='string'||!name.trim())return null
@@ -624,7 +637,7 @@ export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
     const packing:FactoryPacking['packing']={sku,specRevision,unit,...spec.packing,
       basis:{kind:carton.basis.kind,reference:carton.basis.reference}}
     return {salesId:line.actor,key:line.key,orderId,agreementRevision:line.revision,
-      originalId:link.originalId,decisionId:link.decisionId,product,packing} as const
+      originalId:link.originalId,decisionId:link.decisionId,product,packing,...(invalidated?{invalidated}:{})} as const
   }
   return {review,read,readForInitial,readForStock,candidate:(input:CandidateIntent)=>cupCandidate(db,store,input)}
 }

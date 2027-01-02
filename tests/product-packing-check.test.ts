@@ -622,6 +622,25 @@ test('管理者採用と包装印刷の利用記録を選択発注に限定。�
     // The same unchanged signed PO crosses the inclusive Japanese deadline.
     t.mock.timers.tick(1)
     assert.deepEqual(await catalog.readForStock(page),expected)
+    // A signed adoption and its withdrawal channel have separate lifetimes.
+    const issue=new AbortController()
+    const stock=(signal:()=>{invalidated?:AbortSignal})=>bindCupCatalog(db,{
+      async read(id){const entry=await store.read(id);return entry&&{...entry,...signal()}},
+      forQuote:async()=>[link],
+    }).readForStock(page)
+    const attached=()=>({invalidated:issue.signal})
+    const published=await stock(attached)
+    assert.ok(published)
+    assert.equal(published.invalidated,issue.signal)
+    assert.deepEqual(published,{...expected,invalidated:issue.signal})
+    for(const replacement of [{},{invalidated:undefined},{invalidated:new AbortController().signal}]){
+      let n=0
+      assert.equal(await stock(()=>++n===1?attached():replacement),null)
+    }
+    assert.equal(await stock(()=>({invalidated:undefined})),null)
+    issue.abort()
+    assert.equal(published.invalidated.aborted,true)
+    assert.equal(await stock(attached),null)
     assert.equal((await catalog.read(page)).state,'held')
     const initial=await catalog.readForInitial({id:deal_id,quote:quote_id})
     assert.ok(initial.state==='held'&&initial.reason==='selection')
