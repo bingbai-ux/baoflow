@@ -7,10 +7,10 @@ const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{1
 
 // 運賃の記録後、同じ営業画面で審査する。ローカル受信と発行原本は呼出元で突合する。
 export async function issueSalesOffer(
-  page: Page, dealId: string, customerMail: string, verify: () => Promise<void>,
+  page: Page, dealId: string, customerMail: string, verify: () => Promise<void>, fromHome = false,
 ): Promise<void> {
   await limitDesk(page.context())
-  const target = app + '/deals/' + dealId + '?step=6'
+  const target = app + '/deals/' + dealId + (fromHome ? '?step=6&from=%2F' : '?step=6')
   if (!uuid.test(dealId) || page.url() !== target ||
       !customerMail.startsWith('cup-') || !customerMail.endsWith('@example.test') ||
       !uuid.test(customerMail.slice(4, -'@example.test'.length)) ||

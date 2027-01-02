@@ -9,7 +9,7 @@ import {cupForms,shippingForms} from './hq-five.mjs'
 
 const root=realpathSync(process.cwd())
 const base='tests/local/phase1-paper-cup.spec.ts',flow='tests/local/phase1-fulfillment-flow.ts'
-const leads='tests/local/phase1-leads-flow.ts'
+const leads='tests/local/phase1-leads-flow.ts',freight='tests/local/phase1-freight-flow.ts'
 const file='tests/local/hq-stock-split.spec.ts',delivery='tests/local/hq-stock-delivery.ts'
 const clock='tests/local/hq-stock-close.mjs'
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
@@ -34,6 +34,7 @@ if((process.argv.length!==2 && !business) || process.env.BAO_TEST_STACK!=='isola
     'src/components/process/invoice-panel.tsx',...(business?[]:['src/components/portal/client-portal.tsx'])) ||
   git('hash-object',base)!=='ddffc34debbd5aac314987a2c67bbdb4d92dfd2b' ||
   git('hash-object',flow)!=='5268fb4d5a8a478cba828f70a8860e075037c0b4' ||
+  (five && git('hash-object',freight)!=='fe5f3f469fc45fe2d05df67b1d9f0e9470f5ee18') ||
   (five && git('hash-object',leads)!=='26b76f808c5177c034147618e842d29ed299a3fb') ||
   (business?screens.some(([path,hash])=>git('hash-object',path)!==hash):
     git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be') ||
@@ -163,8 +164,39 @@ export function readAtClose(asOf){
   return financeReader.readPurchaseSupply
 }
 `
+const helpers=[]
 if(five){
   example=cupForms(example,true)
+  example=change(example,"  const issued=await ok(staff.rpc('save_issuer_company',{p_payload:issuer}))",'')
+  example=change(example,'  await openFiveIntake(page,staff)',`  const {prepareIssuer}=await import('../hq-five-issuer')
+  const issued=await prepareIssuer(page,staff,issuer)
+  await openFiveIntake(page,staff)`)
+  // Keep the original promised date in the ordinary case. The standalone
+  // #9 example still exercises a separate date change on a signed order.
+  example=change(example,"  await ok(staff.from('deals').update({desired_delivery_date:date(46)}).eq('id',dealId))",
+    "  expect((await ok(staff.from('deals').select('desired_delivery_date').eq('id',dealId).single())).desired_delivery_date).toBe(date(45))")
+  // The operator is already on this quote. Use this panel's own refresh
+  // rather than opening a second copy of the case to record the same freight.
+  example=change(example,"import {enterFreight,reconcileFreight} from './phase1-freight-flow'",
+    "import {enterFreight,reconcileFreight} from './hq-stock-freight'")
+  example=change(example,'  await enterFreight(page,dealId)','  await enterFreight(page,dealId,quote.id)')
+  example=change(example,'issueSalesOffer(page,dealId,customerMail,verify)',
+    'issueSalesOffer(page,dealId,customerMail,verify,true)')
+  let shipping=change(readFileSync(freight,'utf8'),
+    "  const path=target(dealId)+'?step='+step\n  await page.goto(path)",
+    "  const path=target(dealId)+'?step='+step+(step===6?'&from=%2F':'')\n  if(step===13)await page.goto(path)")
+  shipping=change(shipping,'export async function enterFreight(page:Page,dealId:string) {',
+    'export async function enterFreight(page:Page,dealId:string,quoteId:string) {')
+  shipping=change(shipping,'  const panel=await openPanel(page,dealId,6)',`  const panel=await openPanel(page,dealId,6)
+  const active=panel.getByRole('combobox',{name:'商品・数量別の見積',exact:true})
+  await expect(active).toHaveValue(quoteId)`)
+  shipping=change(shipping,'  const saved=await openPanel(page,dealId,6)',`  await panel.getByRole('button',{name:'最新に更新',exact:true}).click()
+  await expect(panel.getByText('記録しました。',{exact:true})).toHaveCount(0)
+  await expect(active).toHaveValue(quoteId)
+  await expect(active.locator('option:checked')).toContainText('100個')
+  await expect(panel.getByText('保存送料 ／ 1 USD',{exact:true})).toBeVisible()
+  const saved=panel`)
+  helpers.push(['tests/local/hq-stock-freight.ts',shipping])
   // openFiveIntake already reached this list from the mobile menu. Reuse
   // #9's form and guards in the generated spec, which imports the same helpers.
   const intake=change(readFileSync(leads,'utf8'),"  await page.goto('/leads')",
@@ -173,7 +205,7 @@ if(five){
     '\n'+intake.slice(intake.indexOf('async function leadToProject('))
   partial=shippingForms(partial)
 }
-const generated=[[delivery,partial],[file,example],[clock,closedReader]]
+const generated=[[delivery,partial],[file,example],[clock,closedReader],...helpers]
 for(const [path,content] of generated)transformSync(content,{sourcefile:path,loader:'ts',logLevel:'silent'})
 const created=[]
 try{

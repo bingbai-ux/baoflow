@@ -34,14 +34,21 @@ export async function issueAgreement(page:Page,dealId:string,customerMail:string
     if(contract.p_deal_id!==dealId||!uuid.test(dealId)||!uuid.test(issuer)||
       ![issued,due].every(d=>/^\d{4}-\d\d-\d\d$/.test(d)&&new Date(d).toISOString().slice(0,10)===d)||
       Date.parse(due)-Date.parse(issued)!==30*86400000)throw Error()
-    stage='営業の請求明細'
     const url=origin+'/deals/'+dealId+'?step=8'
-    stage='顧客が承認した見積と請求への案内'
+    stage='見積回答通知の案件と見積版'
     if(page.url()!==origin+'/deals/'+dealId+'?step=6')throw Error()
     const approved=page.getByRole('region',{name:'価格の提示',exact:true})
-    await expect(approved.getByText(/^第1回 承認済み/)).toBeVisible()
-    await expect(approved.getByText(/営業が記録/)).toHaveCount(0)
-    await approved.getByRole('button',{name:'請求・契約を開く',exact:true}).click()
+    const first=approved.getByRole('heading',{level:3}).filter({hasText:'第1回 承認済み'})
+    await expect(first).toBeVisible()
+    await expect(first).not.toContainText('営業が記録')
+    // A reply opens the original quotation. Invoicing is now the current task.
+    stage='営業の次の対応'
+    const next=page.getByRole('region',{name:'次の対応',exact:true})
+    await expect(next.getByRole('heading',{level:2})).toContainText('請求書を発行')
+    stage='承認済み見積からの再開'
+    const resume=measureTask(page,'staff-resume-invoice')
+    await next.getByRole('button',{name:'今の作業に戻る',exact:true}).click({timeout:8000})
+    await resume()
     stage='承認済みの請求明細'
     await expect(page).toHaveURL(url)
     const panel=page.getByRole('region',{name:'請求書と契約',exact:true})

@@ -125,10 +125,12 @@ export function fiveReceipts(page:Page,staff:SupabaseClient,dealId:string,custom
       const scope=await checkDesk()
       const {kind,issuer,receipt}=handoff
       if(scope.address!==issuer||scope.revision!==handoff.revision)throw Error()
-      const original=await staff.from(documents[kind].table).select('status,created_by,snapshot')
+      const fields={confirm:'status,created_by,snapshot,via:confirmed_via',
+        offer:'status,created_by,snapshot,via:decided_via',invoice:'status,created_by,snapshot,via:agreed_via'} as const
+      const original=await staff.from(documents[kind].table).select(fields[path])
         .eq('deal_id',dealId).eq('id',receipt.id).eq('send_status','accepted').single()
       const answer={confirm:'confirmed',offer:'approved',invoice:'agreed'}[path]
-      if(original.error||original.data?.created_by!==scope.actor||original.data.status!==answer||
+      if(original.error||original.data?.created_by!==scope.actor||original.data.status!==answer||original.data.via!=='link'||
          !same(original.data.snapshot,receipt.snapshot))throw Error()
       stage='営業宛の新着1通'
       const m=await receive(issuer,handoff.before,false)
@@ -150,7 +152,12 @@ export function fiveReceipts(page:Page,staff:SupabaseClient,dealId:string,custom
       const target=app+'/deals/'+dealId+'?step='+detail.step
       if(m.subject!==detail.subject||m.text!==detail.text+'\n案件を開く\n'+target)throw Error()
       issued.delete(path)
-      return visitCapturedLink(page.context(),m,target,path,true)
+      const returned=await visitCapturedLink(page.context(),m,target,path,true)
+      const size=page.viewportSize()
+      if(!size)throw Error()
+      await returned.next.setViewportSize(size)
+      console.log('PASS HQ original reply /',path,answer,'by link, same author and version')
+      return returned
     }catch{
       throw Error('回答通知を保留 '+path+' / '+stage)
     }
