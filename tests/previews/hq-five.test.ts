@@ -56,6 +56,10 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
         assert.match(await job.innerText(),/良品19個・再検収で1個/)
         assert.doesNotMatch(await job.innerText(),/合計100個/)
       }
+      if(['bank','report'].includes(s.id)){
+        assert.match(await job.locator('.five-note').first().innerText(),/1,394円/)
+        assert.equal(await job.locator('.five-numbers dd').first().textContent(),'1,394円')
+      }
       if(s.id==='sign')assert.match(await job.innerText(),/1月31日までに届く数量は未定/)
       if(s.id==='handover')assert.match(await job.innerText(),/国内の配送担当/)
       if(width<=390){
@@ -170,6 +174,10 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
         assert.ok(await button(s.action).isDisabled())
         const consent=job.getByLabel(s.check)
         assert.equal(await consent.isChecked(),false)
+        if(width<=390)assert.equal(await consent.evaluate(el=>{
+          const box=el.getBoundingClientRect()
+          return box.y>=0&&box.bottom<=innerHeight&&document.elementFromPoint(box.x+box.width/2,box.y+box.height/2)===el
+        }),true,'チェック欄 '+s.id)
         await consent.check()
         actions++
       }

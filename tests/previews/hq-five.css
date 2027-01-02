@@ -171,11 +171,13 @@ body .five-root button.work-primary {white-space:normal;font-size:14px;min-heigh
   .five-qty strong{font-size:18px}
   .five-message{padding:13px 0}
   .five-message p{font-size:14px}
-  .five-work>.five-actions{
+  .five-command{
     position:sticky;bottom:0;z-index:2;padding:8px 0 calc(8px + env(safe-area-inset-bottom));
     background:white;box-shadow:0 -8px 12px -5px #fff;
   }
-  .five-work :is(summary,.five-attest,input){scroll-margin-bottom:calc(90px + env(safe-area-inset-bottom))}
+  .five-work :is(summary,.five-attest,input){scroll-margin-bottom:calc(130px + env(safe-area-inset-bottom))}
+  .five-command .five-actions{margin-top:0}
+  .five-command .five-attest{font-size:13px;margin:0 0 4px}
   .five-work>.five-attest{font-size:13px}
   .five-actions{flex-wrap:nowrap;gap:8px;margin-top:16px}
   .five-actions button.work-primary{flex:1;min-height:46px;padding:9px}
@@ -203,9 +205,17 @@ body .five-root button.work-primary {white-space:normal;font-size:14px;min-heigh
   .five-header>div>span:not(.five-person),.five-header>div>svg{display:none}
   .five-body{padding:14px 12px}
   .five-body h1{font-size:20px}
-  .five-doc{display:grid;grid-template-columns:60px 1fr;gap:7px}
-  .five-cup{width:60px;height:72px}
-  .five-qty{grid-column:1/-1;border-top:var(--rule);margin:0;padding-top:7px;display:flex;justify-content:space-between;align-items:center}
+  .five-incoming{margin-top:12px}
+  .five-stage{gap:3px}
+  .five-stage span{gap:3px}
+  .five-stage svg{display:none}
+  .five-doc{display:grid;grid-template-columns:50px minmax(0,1fr) auto;gap:6px;padding:10px 0}
+  .five-cup{width:50px;height:63px}
+  .five-source{margin:11px 0}
+  .five-source>div,.five-message,.five-source>details,.five-source>.five-numbers,.five-source>.five-note{margin:0 10px}
+  .five-qty small{font-size:10px}
+  .five-evidence{padding:10px 0;gap:6px 9px}
+  .five-note{font-size:13px}
   .five-title h2{font-size:15px}
   .five-qty strong{font-size:16px}
   .five-diff strong{font-size:14px}
