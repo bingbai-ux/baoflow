@@ -15,8 +15,14 @@ end $guard$;
 -- Keep the locks until both the header AND line have passed the deferred check.
 create function bao_stock.partial_inbound_lock() returns trigger
 language plpgsql security definer set search_path='' as $$
+declare
+  previous_order uuid; next_order uuid; candidate uuid; parent_deal uuid; company uuid;
 begin
-  if tg_op='DELETE' then raise exception 'PARTIAL_INBOUND_IMMUTABLE'; end if;
+  if tg_op<>'INSERT' then previous_order:=old.purchase_order_id; end if;
+  if tg_op<>'DELETE' then next_order:=new.purchase_order_id; end if;
+  if tg_op='DELETE' and old.shipment_no like 'IB-P1-%' then
+    raise exception 'PARTIAL_INBOUND_IMMUTABLE';
+  end if;
   if tg_op='UPDATE' then
     if old.shipment_no like 'IB-P1-%' or new.shipment_no like 'IB-P1-%' then
       if row(old.id,old.shipment_no,old.source_request_key,old.source_input_digest,
@@ -38,18 +44,45 @@ begin
     end if;
   end if;
 
-  -- The existing RPC takes this same order lock before checking a receipt.
-  -- A new ordinary plan must not join a PO which already uses the reviewed
-  -- method. A cancelled receipt does not change the method. In the opposite
-  -- order, partial_inbound_previous checks every prior row (including cancelled).
-  -- This identifies a recorded choice only, not a rule for the FIRST booking.
-  if new.shipment_no is not null and new.shipment_no not like 'IB-P1-%' then
-    if new.purchase_order_id is not null then
-      perform pg_advisory_xact_lock(hashtextextended('factory_inbound:'||new.purchase_order_id::text,0));
-      if exists (select 1 from public.inbound_shipments
-          where purchase_order_id=new.purchase_order_id and shipment_no like 'IB-P1-%')
-      then raise exception 'PARTIAL_INBOUND_METHOD'; end if;
-    end if;
+  -- Keep the method recorded on the PO, including cancelled rows. Changes
+  -- of parent must check BOTH ends in the same order. Ordinary tracking,
+  -- receipt and cancellation do not change the parent and stay untouched.
+  if tg_op='DELETE' or (new.shipment_no is not null and new.shipment_no not like 'IB-P1-%') then
+    for candidate in select distinct k.id from unnest(array[previous_order,next_order]) k(id)
+        where k.id is not null order by k.id loop
+      if candidate=next_order then
+        perform pg_advisory_xact_lock(hashtextextended('factory_inbound:'||candidate::text,0));
+        if exists (select 1 from public.inbound_shipments
+            where purchase_order_id=candidate and shipment_no like 'IB-P1-%')
+        then raise exception 'PARTIAL_INBOUND_METHOD'; end if;
+        if tg_op='INSERT' and exists(select from public.inbound_shipments where purchase_order_id=candidate)
+        then continue; end if;
+      end if;
+
+      -- A frozen cup specification identifies the scope even if live
+      -- quote or QC evidence has since expired. Only the dedicated check
+      -- below can accept such a split, after revalidating those originals.
+      select o.deal_id into parent_deal from public.factory_purchase_orders o
+        where o.id=candidate and o.snapshot ? 'spec_revision'
+          and (o.snapshot#>>'{specification,template}'='cup' or exists(
+            select from public.deal_product_variants v join public.deal_products p on p.id=v.product_id
+            where v.id::text=o.snapshot->>'variant_id' and p.deal_id=o.deal_id and p.category_l1='紙カップ'));
+      if not found then continue; end if;
+      if candidate is distinct from next_order then
+        perform pg_advisory_xact_lock(hashtextextended('factory_inbound:'||candidate::text,0));
+      end if;
+      -- Release locks the deal then the PO before inserting its load.
+      -- Read direct allocations only after these locks, including when
+      -- there are no plan rows yet. Never treat a busy order as empty.
+      select client_id into company from public.deals where id=parent_deal for update nowait;
+      perform 1 from public.factory_purchase_orders
+        where id=candidate and deal_id=parent_deal for update nowait;
+      if not found then raise exception 'PARTIAL_INBOUND_ORDER'; end if;
+      perform 1 from public.clients where id=company for share nowait;
+      perform 1 from public.shipment_plans where order_id=candidate order by id for share nowait;
+      if found then raise exception 'PARTIAL_INBOUND_METHOD'; end if;
+    end loop;
+    if tg_op='DELETE' then return old; end if;
     return new;
   end if;
   if new.shipment_no is not null or auth.uid() is null or new.created_by is distinct from auth.uid()
@@ -226,13 +259,18 @@ begin
   if public.fulfillment_qc_current(po.id,qc.id) is not true
       or public.factory_order_ship_ready(po.id) is not true
   then raise exception 'PARTIAL_INBOUND_QC'; end if;
-  perform 1 from public.shipment_plans where order_id=po.id for share nowait;
+  perform 1 from public.shipment_plans where order_id=po.id order by id for share nowait;
   select sum(quantity) into direct from public.shipment_plans where order_id=po.id;
   approved:=public.factory_qc_approved_quantity(po.id);
   reserved:=public.factory_qc_reserved_quantity(po.id,line.id);
-  if exists(select from public.shipment_plans where order_id=po.id and
-       (deal_id is distinct from s.deal_id or client_id is distinct from s.client_id
-        or factory_id is distinct from po.factory_id or snapshot->>'quantity_unit' is distinct from '個'))
+  if exists(select from public.shipment_plans p where p.order_id=po.id and
+       (p.deal_id is distinct from s.deal_id or p.client_id is distinct from s.client_id
+        or p.factory_id is distinct from po.factory_id or p.snapshot->>'quantity_unit' is distinct from '個'
+        or not exists(select from public.fulfillment_loads a
+          join public.fulfillment_lots l on l.id=a.lot_id
+          join public.fulfillment_clearances c on c.plan_id=a.plan_id
+          where a.plan_id=p.id and l.order_id=po.id and l.deal_id=s.deal_id
+            and l.unit='個' and a.created_by=p.created_by)))
     or (direct>0 and reserved=direct+coalesce(origin.received_quantity,0)
         and approved=qc.quantity and approved<=po.quantity
         and reserved+units<=approved and reserved+units<=po.quantity) is not true
@@ -333,7 +371,8 @@ create trigger a_partial_inbound_original before update on public.inbound_shipme
     or old.purchase_order_id is distinct from new.purchase_order_id)
   execute function bao_stock.partial_inbound_lock();
 create trigger a_partial_inbound_keep before delete on public.inbound_shipments
-  for each row when (old.shipment_no like 'IB-P1-%') execute function bao_stock.partial_inbound_lock();
+  for each row when (old.purchase_order_id is not null or old.shipment_no like 'IB-P1-%')
+  execute function bao_stock.partial_inbound_lock();
 create trigger a_partial_inbound_line before insert or update or delete on public.inbound_shipment_items
   for each row execute function bao_stock.partial_inbound_line();
 create constraint trigger partial_inbound_received after update on public.inbound_shipment_items
