@@ -288,8 +288,14 @@ export function createCaseCreativeStore(reader:Omit<CaseCreativeStore,'commit'>,
           saved.assigned.reviewEvidence?.version===current.assigned.reviewEvidence?.version&&
           digest(saved.copy?.assessment??null)===digest(review?.assessment??null))
         const final=await saved.confirm()
-        final.validate(await databaseTime(tx))
-        checkCreativeCommit(tx,at=>final.validate(at))
+        // The opening and the writer can hold separate subscriptions to
+        // the same two expenses. A new pin cannot undo a prior withdrawal.
+        const verify=(at:number)=>{
+          expected.reviewEvidence?.current(at)
+          final.validate(at)
+        }
+        verify(await databaseTime(tx))
+        checkCreativeCommit(tx,verify)
         return saved.link
       })
     },

@@ -143,7 +143,7 @@ test('制作 | 再開時に原本と許諾を再読し、読取中の取消・�
 test('案件から依頼・差戻し・改版・独立採用を再読。費用は同期間の管理者だけ、履歴欠落や停止で保留',t=>exerciseCase(t))
 for(const result of ['adopted','held','unknown'] as const)
   test('G06 改稿の独立審査から同じ版の確定結果を再照会 '+result,t=>exerciseCase(t,result))
-test('G06 最終の担当照合中に本文の期限が来れば非開示、保存後の撤回は再送せず結果不明',t=>exerciseCase(t,'withdrawn'))
+test('G06 費用の撤回で確定せず、最終照合中の本文期限切れは非開示、保存後の撤回は結果不明',t=>exerciseCase(t,'withdrawn'))
 
 async function exerciseCase(t:TestContext,result?:'adopted'|'held'|'unknown'|'withdrawn'){
   const {left,right,choice}=await pair()
@@ -196,6 +196,7 @@ async function exerciseCase(t:TestContext,result?:'adopted'|'held'|'unknown'|'wi
   type Assignment=NonNullable<Awaited<ReturnType<CaseCreativeStore['current']>>>
   let link:Assignment['link']=null,work:Assignment['campaign']['production']=null,version=1
   let reviewEvidence:Assignment['reviewEvidence']
+  let lockedEvidence:Assignment['reviewEvidence'],withdrawExpense:AbortController|undefined
   let report:Awaited<ReturnType<NonNullable<CaseCreativeStore['report']>>>=null
   let measuredCase:Awaited<ReturnType<NonNullable<CaseCreativeStore['measurement']>>>=null
   let loseReply=false,expenseReads=0
@@ -267,6 +268,7 @@ async function exerciseCase(t:TestContext,result?:'adopted'|'held'|'unknown'|'wi
       }}}
       return {actor:operator,scope:{...scope,source:pinned},
         assigned:{...assigned,link:staged.link,version:staged.version,
+          reviewEvidence:lockedEvidence??assigned.reviewEvidence,
           writerId:changed?ref.clientId:assigned.writerId,campaign:{...assigned.campaign,
             production:production&&{...production,source:pinned}}}}
     },
@@ -275,6 +277,7 @@ async function exerciseCase(t:TestContext,result?:'adopted'|'held'|'unknown'|'wi
       const row=staged.row
       if(!row?.times||row.assessment||row.attempt!==review.attempt||!await archive.read(review.binding))return 0
       staged.row={...row,assessment:review.assessment,times:{...row.times,recorded:at}}
+      withdrawExpense?.abort()
       return 1
     },
     async replace(connection,id,fromVersion,next){
@@ -385,6 +388,19 @@ async function exerciseCase(t:TestContext,result?:'adopted'|'held'|'unknown'|'wi
   assert.equal(review.history?.length,4)
   const decide=(input=accepted)=>desk(reviewer).decideRevision(dealId,stamp,tokenV2,input)
   if(result==='withdrawn'){
+    // The read before opening the writer has its own withdrawal signal.
+    // An equal-version copy retained by the writer cannot revive it.
+    const stopped=new AbortController()
+    withdrawExpense=stopped
+    lockedEvidence=evidence(1,1)
+    reviewEvidence={...lockedEvidence,current(){stopped.signal.throwIfAborted()}}
+    assert.deepEqual(await decide(),{state:'unknown'})
+    assert.ok(stopped.signal.aborted)
+    assert.equal(version,5)
+    assert.equal(archived.row?.assessment,null)
+    reviewEvidence=lockedEvidence
+    lockedEvidence=undefined
+    withdrawExpense=undefined
     const revoked=new AbortController()
     permission={...permit,invalidated:revoked.signal}
     let afterRead=()=>{}
