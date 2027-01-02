@@ -8,7 +8,7 @@ import type { Campaign } from './campaign'
 import { checkCreativeCase, type CaseCreativeStore } from './case-creative'
 import { databaseTime } from './clock'
 import { isAssignedClaim, type AssignedClaim, type bindCreativeDispatch } from './creative-assigned'
-import { checkCreativeCommit } from './creative-transaction'
+import { checkCreativeCommit, recordRehearsalClaim } from './creative-transaction'
 import { createCaseCreativeStore, creativeSelection, type CreativePersistence } from './creative-handoff'
 import type { CreativePlanReader } from './creative-plan'
 import { isAppointedCreativeQuota, verifyCreativeQuota, type CreativeQuotaReader } from './creative-quota'
@@ -216,22 +216,11 @@ function connectStorage(host:CreativeHost,reviewQuota?:CreativeQuotaReader){
       root.id!==row.id&&root.status==='done'&&row.status==='done'&&
       root.attempts===1&&root.data.copy?.attempt===1&&row.attempts===1&&row.data.copy?.attempt===1&&
       root.data.units!==null&&row.data.units!==null&&host.quota===reviewQuota)
-    // Use the original #11 row and its archived binding. The revised CRM
-    // event cannot supply the initial job's revision, usage or expense.
-    const {kind,owner_id,source_id,request_id,revision}=root
-    const job={kind,owner_id,source_id,request_id,revision}
-    const {draft}=root.data.copy
-    need(draft.requestId===request_id&&draft.revision===revision&&draft.writerId===owner_id&&
-      row.data.copy.previous===request_id&&root.data.intakeId===row.data.intakeId&&
-      root.data.leadId===row.data.leadId&&root.data.clientId===row.data.clientId&&root.data.contactId===row.data.contactId)
-    checkDraft(root,job,1)
     checkDraft(row,f.job,1)
-    const original=quotaTarget({...f,row:root,key:root.data,job})
-    const first=await verifyCreativeQuota(reviewQuota,tx,original,c.policy,root.data.units,row.request_id)
-    const cost=await verifyCreativeQuota(reviewQuota,tx,quotaTarget(f),c.policy,row.data.units)
+    const cost=await checkQuota(reviewQuota,tx,f,row.data.units)
     const reviewEvidence={
-      version:digest([c.salesRequestId,root.id,row.id,first.receipt,cost.receipt]),
-      current(at:number){need(host.quota===reviewQuota);first.current(at);cost.current(at)},
+      version:digest([c.salesRequestId,root.id,row.id,cost.initialReceipt,cost.receipt]),
+      current(at:number){need(host.quota===reviewQuota);cost.current(at)},
     }
     return {...result,assigned:{...result.assigned,reviewEvidence}}
   }
@@ -375,6 +364,24 @@ function quotaTarget({row,job,key}:Frame){
   return {job,jobId:row.id,attempt:row.attempts,rootId,campaignRevision,authority,binding:row.data.binding}
 }
 
+// Use the original #11 row and its archived binding on every correction.
+// The revised CRM event cannot supply the first job or its consumed units.
+function checkQuota(read:CreativeQuotaReader,tx:Transaction,f:Frame,units:number|null){
+  const {current:c,row,root}=f
+  const target=quotaTarget(f)
+  if(root.id===row.id)return verifyCreativeQuota(read,tx,target,c.policy,units)
+  const {kind,owner_id,source_id,request_id,revision}=root
+  const job={kind,owner_id,source_id,request_id,revision}
+  checkDraft(root,job,1)
+  need(root.data.copy?.attempt===1&&root.data.units!==null&&
+    (!row.data.copy||row.data.copy.previous===request_id)&&root.data.intakeId===row.data.intakeId&&
+    root.data.leadId===row.data.leadId&&root.data.clientId===row.data.clientId&&root.data.contactId===row.data.contactId)
+  const {draft}=root.data.copy
+  need(draft.requestId===request_id&&draft.revision===revision&&draft.writerId===owner_id)
+  const original=quotaTarget({...f,row:root,key:root.data,job})
+  return verifyCreativeQuota(read,tx,target,c.policy,units,{target:original,units:root.data.units})
+}
+
 function dispatchReceipt({row,key}:Frame){
   const {dealId,campaignRevision,rootId,writerId,campaignId,requestId,revision}=key
   return {dealId,campaignRevision,rootId,ownerId:writerId,sourceId:campaignId,requestId,revision,jobId:row.id}
@@ -408,10 +415,11 @@ async function produce(host:CreativeHost,read:CreativeHost['quota'],assigned:Ass
         'select id::text from bao_jobs.claim_draft($1,$2,$3,$4)',params(first.job))
       if(result.rows.length===0)return null
       need(result.rows.length===1&&result.rows[0].id===first.row.id)
+      if(read)recordRehearsalClaim(tx,first.job.request_id)
     }
     const active=await frame(tx,c,true)
     const target=await intent(host,tx,active)
-    const permit=read&&await verifyCreativeQuota(read,tx,quotaTarget(active),c.policy,null)
+    const permit=read&&await checkQuota(read,tx,active,null)
     await target.confirm()
     const now=await databaseTime(tx)
     permit?.current(now)
@@ -442,8 +450,8 @@ async function produce(host:CreativeHost,read:CreativeHost['quota'],assigned:Ass
       row.lease_until===lease.lease_until&&row.started!==null&&row.attempts===1&&row.data.copy===null)
     requireActive(...scope)
     need(bound())
-    const actual=read&&await verifyCreativeQuota(read,tx,quotaTarget(f),c.policy,used[0].units)
-    need(actual?.reservation===claim.permit?.reservation)
+    const actual=read&&await checkQuota(read,tx,f,used[0].units)
+    need(actual?.reservation===claim.permit?.reservation&&actual?.initialReceipt===claim.permit?.initialReceipt)
     const now=await databaseTime(tx)
     claim.permit?.current(now)
     actual?.current(now)
@@ -466,8 +474,8 @@ async function produce(host:CreativeHost,read:CreativeHost['quota'],assigned:Ass
     const current=await frame(tx,c,true)
     need(current.row.status==='done'&&same(current.row.data.copy,saved)&&current.row.data.binding===binding&&
       current.row.data.units===input.units)
-    const verified=read&&await verifyCreativeQuota(read,tx,quotaTarget(current),c.policy,input.units)
-    need(verified?.receipt===actual?.receipt)
+    const verified=read&&await checkQuota(read,tx,current,input.units)
+    need(verified?.receipt===actual?.receipt&&verified?.initialReceipt===actual?.initialReceipt)
     await target.confirm()
     if(verified){
       const at=await databaseTime(tx)
@@ -542,8 +550,11 @@ export function connectCreativeCase(host:CreativeHost,dispatch?:ReturnType<typeo
       need(f.row.data.binding===digest(bindingRecord(grant.binding))&&
         (!f.root.data.link||grant.selection===f.root.data.link.selection))
       const actual=read&&f.row.status==='done'
-        ?await verifyCreativeQuota(read,tx,quotaTarget(f),c.policy,f.row.data.units):null
-      if(actual)need(same((await frame(tx,c,false)).row,f.row))
+        ?await checkQuota(read,tx,f,f.row.data.units):null
+      if(actual){
+        const latest=await frame(tx,c,false)
+        need(same(latest.root,f.root)&&same(latest.row,f.row))
+      }
       await grant.confirm()
       if(actual)actual.current(await databaseTime(tx))
       need(host.quota===read)

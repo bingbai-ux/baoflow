@@ -169,9 +169,15 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
           }else{
             required.add(key.kind)
             if(key.kind==='rights')assert.deepEqual([key.permitId,key.permitRevision],[permitId,permit.revision])
-            else if(key.kind==='quota'&&key.initialFor!==undefined)
-              assert.deepEqual([key.requestId,key.initialFor,expected.actorId],[requestId,event.eventId,reviewer.actorId])
-            else assert.equal(key.requestId,event.eventId)
+            else if(key.kind==='quota'&&key.initialFor!==undefined){
+              assert.deepEqual([key.requestId,key.initialFor],[requestId,event.eventId])
+              assert.ok(key.expenseId&&key.initialFor!==requestId)
+              assert.ok(expected.actorId===sales.actorId||expected.actorId===reviewer.actorId)
+              const revision=keys.find(k=>k.kind==='quota'&&k.requestId===event.eventId)
+              assert.ok(revision?.kind==='quota'&&revision.termsRevision===key.termsRevision&&
+                revision.reservationId!==key.reservationId&&revision.expenseId!==key.expenseId)
+              if(expected.actorId===reviewer.actorId)assert.ok(revision.expenseId)
+            }else assert.equal(key.requestId,event.eventId)
           }
         }
         assert.deepEqual(observed,required)

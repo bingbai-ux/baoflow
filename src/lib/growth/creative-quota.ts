@@ -84,7 +84,7 @@ export function appointedCreativeQuota(read:CreativeQuotaReader,campaignId:strin
   return review
 }
 
-export async function verifyCreativeQuota(read:CreativeQuotaReader,tx:Transaction,target:Bound,
+async function verifyEntry(read:CreativeQuotaReader,tx:Transaction,target:Bound,
   policy:PilotPolicy,used:number|null,initialFor?:string){
   const {job,jobId,attempt}=target
   check(typeof window==='undefined'&&job.kind==='draft'&&/^[1-9]\d*$/.test(jobId)&&attempt===1)
@@ -121,11 +121,39 @@ export async function verifyCreativeQuota(read:CreativeQuotaReader,tx:Transactio
   }
   const reservation=stableRecord([t,approved,{...r,expense:null}])
   const receipt=stableRecord([reservation,expense])
-  current(await databaseTime(tx))
+  const at=await databaseTime(tx)
+  current(at)
   trackCreativeSource(tx,{kind:'quota',campaignId:job.source_id,campaignRevision:target.campaignRevision,
     requestId:job.request_id,reservationId:r.id,revision:r.revision,termsRevision:t.revision,
     expenseId:expense?.evidenceId??null,expenseRevision:expense?.revision??null,validUntil:t.validUntil,
     ...(initialFor===undefined?{}:{initialFor})},invalidated)
   checkCreativeCommit(tx,current)
-  return {reservation,receipt,current,amountJpy:expense?.amountJpy??null}
+  return {reservation,receipt,current,at,row}
+}
+
+// The owner's totals already include this ticket. Only the original's
+// confirmed consumption belongs in the lower bound, never its historic
+// totals. Other reservations can share the same budget.
+export async function verifyCreativeQuota(read:CreativeQuotaReader,tx:Transaction,target:Bound,
+  policy:PilotPolicy,used:number|null,prior?:Readonly<{target:Bound;units:number}>){
+  const {job,rootId}=target
+  if(prior){
+    const first=prior.target
+    check(first.rootId===rootId&&first.job.request_id===rootId&&first.jobId!==target.jobId&&
+      first.job.owner_id===job.owner_id&&first.job.source_id===job.source_id&&first.job.revision<job.revision&&
+      first.campaignRevision===target.campaignRevision&&first.authority===target.authority)
+  }else check(rootId===job.request_id)
+  const initial=prior&&await verifyEntry(read,tx,prior.target,policy,prior.units,job.request_id)
+  const entry=await verifyEntry(read,tx,target,policy,used)
+  const {row,reservation,receipt}=entry
+  if(initial){
+    initial.current(entry.at)
+    const first=initial.row.expense
+    check(first&&amount(first.amountJpy)&&same(initial.row.terms,row.terms)&&
+      initial.row.reservation.id!==row.reservation.id&&first.evidenceId!==row.expense?.evidenceId&&
+      row.calls>=2&&row.units-(used??row.reservation.reservedUnits)>=first.units&&
+      row.allocatedJpy-(row.expense?.amountJpy??row.reservation.reservedJpy)>=first.amountJpy)
+  }
+  return {reservation,receipt,initialReceipt:initial?.receipt??null,amountJpy:row.expense?.amountJpy??null,
+    current(at:number){initial?.current(at);entry.current(at)}}
 }

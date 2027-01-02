@@ -35,7 +35,7 @@ export type RetainCreativeSources=(tx:Transaction,records:readonly RecordKey[])=
 }>|null>
 
 type ClaimGuard=Readonly<{invalidated:AbortSignal;beforeCommit():void;confirmed():boolean}>
-type Pins={records:Map<RecordKey['kind']|'initialQuota',RecordKey>;signals:Set<AbortSignal>;claim?:ClaimGuard}
+type Pins={records:Map<RecordKey['kind']|'initialQuota',RecordKey>;signals:Set<AbortSignal>;claim?:ClaimGuard;rehearsal?:string}
 const pending=new WeakMap<object,Pins>()
 export function trackCreativeSource(tx:object,key:RecordKey,...signals:AbortSignal[]){
   const pins=pending.get(tx)
@@ -68,6 +68,18 @@ export function retainCreativeClaim(tx:Transaction,key:Readonly<{dealId:string;s
   return true
 }
 
+// Only the isolated claim_draft path may record a successful synthetic
+// acquisition. An environment flag alone never identifies a reservation.
+export function recordRehearsalClaim(tx:Transaction,requestId:string){
+  const pins=pending.get(tx)
+  if(!pins)return
+  const assignment=pins.records.get('assignment')
+  if(process.env.BAO_TEST_STACK!=='isolated'||pins.claim||pins.rehearsal!==undefined||
+    assignment?.kind!=='assignment'||assignment.requestId!==requestId)
+    throw Error('制作の試験受付を再確認してください')
+  pins.rehearsal=requestId
+}
+
 async function retainSources(tx:Transaction,pins:Pins,retain:RetainCreativeSources){
   const quota=pins.records.get('quota')
   if(pins.claim&&(!pins.records.has('rights')||quota?.kind!=='quota'||quota.expenseId!==null))
@@ -75,9 +87,14 @@ async function retainSources(tx:Transaction,pins:Pins,retain:RetainCreativeSourc
   const records=[...pins.records.values()]
   const root=pins.records.get('recovery')??pins.records.get('assignment')
   const first=pins.records.get('initialQuota')
-  if(first&&(pins.claim||first.kind!=='quota'||quota?.kind!=='quota'||first.initialFor!==quota.requestId||
+  // Acquisition retains the settled first charge alongside the unused
+  // correction reservation. Settlement and review require two expenses.
+  const reserving=quota?.kind==='quota'&&quota.expenseId===null&&quota.expenseRevision===null&&
+    pins.records.has('rights')&&(!!pins.claim||pins.rehearsal===quota.requestId)
+  if(first&&(first.kind!=='quota'||quota?.kind!=='quota'||first.initialFor!==quota.requestId||
     first.requestId===quota.requestId||first.reservationId===quota.reservationId||
-    !first.expenseId||!quota.expenseId||first.expenseId===quota.expenseId))
+    first.termsRevision!==quota.termsRevision||first.validUntil!==quota.validUntil||
+    !first.expenseId||(!reserving&&!quota.expenseId)||first.expenseId===quota.expenseId))
     throw Error('初稿と改稿の費用記録を照合してください')
   if(!root||root.kind==='recovery'&&records.length!==1||records.some(r=>
     r.campaignId!==root.campaignId||r.campaignRevision!==root.campaignRevision||

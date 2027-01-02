@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
-import { stableRecord } from '../src/lib/growth/archive'
+import { stableRecord,type Saved } from '../src/lib/growth/archive'
 import { checkCreativeCase } from '../src/lib/growth/case-creative'
 import type { CreativeDispatch } from '../src/lib/growth/creative-assigned'
 import { creativeSelection } from '../src/lib/growth/creative-handoff'
 import { connectCreativeService, type AssignedCreative } from '../src/lib/growth/creative-owner'
-import { creativeWriter, trackCreativeSource, type CreativeSession } from '../src/lib/growth/creative-transaction'
+import { creativeWriter, retainCreativeClaim, trackCreativeSource, type CreativeSession } from '../src/lib/growth/creative-transaction'
 import { appointedCreativeQuota, bindCreativeQuota, verifyCreativeQuota, type CreativeQuotaReader } from '../src/lib/growth/creative-quota'
 import { creativeTicket } from '../src/lib/growth/creative-receipt'
 import { connectCreativeCase, type CreativeHost } from '../src/lib/growth/creative-storage'
 import { AgentExercise } from '../src/lib/growth/engine'
-import { director, event, id, mockPlanner, MockSales, pilot, reviewer } from './fixtures/growth'
+import { accepted, director, event, id, mockPlanner, MockSales, pilot, reviewer } from './fixtures/growth'
 import { archiveFor, pair } from './fixtures/growth-creative'
 import { sales } from './fixtures/standard-cup'
 
@@ -52,13 +52,14 @@ async function exercise(){
   const planning={plan:async()=>plan,permit:async()=>permit}
   const writerId=sales.actorId,reviewerId=reviewer.actorId
   const job=creativeTicket(first,writerId,campaignId),jobId='7'
-  let row:{id:string;data:{authority:string;binding:string;version:number;attempt:number;link:unknown}
-    status:string;attempts:number;started:number|null;lease_until:string|null;result_id:string|null}|null=null
+  type Row={id:string;data:{authority:string;binding:string;version:number;attempt:number;link:unknown;copy:Saved|null}
+    status:string;attempts:number;started:number|null;lease_until:string|null;result_id:string|null}
+  let row:Row|null=null,root:Row|null=null
   let commits=0,claims=0
   const db:CreativeHost['db']={
     async transaction(run){
-      const original=structuredClone(row)
-      try{return await run(db)}catch(error){row=original;throw error}
+      const original=structuredClone({root,row})
+      try{return await run(db)}catch(error){root=original.root;row=original.row;throw error}
     },
     async query<T>(sql:string,args:unknown[]=[]){
       const rows=(...items:unknown[])=>({rows:structuredClone(items) as T[]})
@@ -66,17 +67,19 @@ async function exercise(){
       if(sql.includes('from public.profiles'))return rows(...[sales,reviewer,director].map(p=>({id:p.actorId,role:p.role})))
       if(sql.includes('from sales_lead_queue q'))return rows({owner:writerId,intakeOwner:writerId,
         intakeOn:'2027-01-04',permission:live.decision,evidenceVersion:1,recordedAt:event.occurredAt,agreed:false})
-      if(sql.includes('creative_archive as data'))return row?rows(row):rows()
-      if(sql.includes('bao_jobs.enqueue_draft'))return rows({id:jobId})
+      if(sql.includes('creative_archive as data'))return root?rows(root,row):row?rows(row):rows()
+      if(sql.includes('bao_jobs.enqueue_draft'))return rows({id:row?'8':jobId})
       if(sql.includes('bao_jobs.write_creative')){
         const input=JSON.parse(String(args[6]))
-        if(args[5]==='register')row={...job,id:jobId,status:'queued',attempts:0,started:null,
-          lease_until:null,result_id:null,data:{...input,version:1,link:null,copy:null,units:null}}
-        else{
+        if(args[5]==='register'){
+          root=row
+          row={...creativeTicket(scope.event,writerId,campaignId),id:String(args[0]),status:'queued',attempts:0,started:null,
+            lease_until:null,result_id:null,data:{...input,version:root?0:1,link:null,copy:null,units:null}}
+        }else{
           assert.ok(row&&args[5]==='produce')
           row.data={...row.data,...input}
         }
-        return rows({id:jobId,data:row.data})
+        return rows({id:row.id,data:row.data})
       }
       assert.ok(row)
       if(sql.includes('bao_jobs.claim_draft')){
@@ -84,11 +87,11 @@ async function exercise(){
         assert.equal(row.status,'queued')
         row={...row,attempts:1,status:'running',started:at,lease_until:new Date(at+300000).toISOString(),
           data:{...row.data,attempt:1}}
-        return rows({id:jobId})
+        return rows({id:row.id})
       }
       assert.match(sql,/bao_jobs\.finish/)
       commits++
-      row={...row,status:'done',lease_until:null,result_id:first.eventId}
+      row={...row,status:'done',lease_until:null,result_id:scope.event.eventId}
       return rows({status:'done'})
     },
   }
@@ -128,6 +131,42 @@ async function exercise(){
       allocation=after
       return mockPlanner.generate(input,signal)
     }}))
+  }
+  async function revision(){
+    assert.equal(await run(),'recorded')
+    const original=registered()
+    assert.ok(original?.data.copy?.times)
+    const assessment={...accepted,decision:'revise' as const,requestId:first.eventId,reviewerId,at}
+    original.data.copy={...original.data.copy,assessment,times:{...original.data.copy.times,recorded:at}}
+    original.data.link={selection,stage:'returned',history:[{},{},{}],edition:{requestId:first.eventId},
+      assessment:createHash('sha256').update(stableRecord(assessment)).digest('hex')}
+    original.data.version=4
+    target.lead={...target.lead,version:first.revision+1}
+    live.record={...live.record,ref:target.lead}
+    scope.event={...first,eventId:id(849),lead:target.lead,revision:target.lead.version}
+    assert.equal(await open().register(),'registered')
+    const ticket={...await open().quotaRequest(),attempt:1}
+    const revised={...expense,requestId:ticket.job.request_id,jobId:ticket.jobId,evidenceId:id(850),amountJpy:42}
+    const reservation={...reserved.reservation,id:id(851),target:ticket}
+    const held={...reserved,reservation,calls:2,units:expense.units+reservation.reservedUnits,
+      allocatedJpy:expense.amountJpy+reservation.reservedJpy}
+    const actual={...held,expense:revised,reservation:{...reservation,expense:revised},appliedTo:revised.requestId,
+      units:expense.units+revised.units,allocatedJpy:expense.amountJpy+revised.amountJpy}
+    let current:RecordView=held
+    let changed=false
+    const read=bindCreativeQuota(ticket,async()=>{
+      if(changed&&root)root.data.binding='別の初稿'
+      return [current]
+    },{expense,read:quota})
+    const worker=connectCreativeCase({...host,quota:read})
+    return {held,actual,lookup:worker.lookup,changeOriginal:()=>{changed=true},produce(before:RecordView,after:RecordView){
+      current=before
+      return withStack(true,()=>worker.produce(new AgentExercise(pilot),{...mockPlanner,async generate(input,signal){
+        runs++
+        current=after
+        return mockPlanner.generate(input,signal)
+      }}))
+    }}
   }
   // Same CRM and existing creative receipt through the dedicated owner.
   // Only the role, grant and COMMIT acknowledgement are simulated here.
@@ -192,7 +231,7 @@ async function exercise(){
   }
   const other=()=>connectCreativeCase({...host,
     resolve:async()=>({actor:reviewer,writerId,reviewerId,policy:pilot,scope,campaign})})
-  return {open,run,connected,other,claims:()=>claims,reserved,settled,expense,supply:(value:RecordView|null)=>{allocation=value},counts:()=>[runs,commits]}
+  return {open,run,revision,connected,other,claims:()=>claims,reserved,settled,expense,supply:(value:RecordView|null)=>{allocation=value},counts:()=>[runs,commits]}
 }
 
 test('通常の制作は費用枠だけでは取得せず、任命のない接続からは実行しない',async()=>{
@@ -246,6 +285,33 @@ test('制作の原受付で一度だけ生成し、別の照会でも独立し�
   await assert.rejects(x.open().lookup(),/利用枠/)
 })
 
+test('改稿予約 | 同じ枠で初稿の確定分を含める。回数・使用量・金額不足は生成前に保留',async()=>{
+  const x=await exercise()
+  const {held,actual,produce,lookup,changeOriginal}=await x.revision()
+  assert.deepEqual([held.allocatedJpy,actual.allocatedJpy],[163,105])
+  for(const row of [{...held,calls:1},{...held,units:held.units-1},{...held,allocatedJpy:162},
+    {...held,terms:{...held.terms,revision:3},reservation:{...held.reservation,termsRevision:3}}]){
+    await assert.rejects(produce(row,actual),/利用枠/)
+    assert.equal((await lookup()).status,'queued')
+    assert.deepEqual(x.counts(),[1,1])
+  }
+  // Extra usage is not another charge for either draft.
+  assert.equal(await produce({...held,units:7,allocatedJpy:170},{...actual,units:5,allocatedJpy:112}),'recorded')
+  assert.equal((await lookup()).amountJpy,42)
+  changeOriginal()
+  await assert.rejects(lookup(),/制作/)
+  assert.deepEqual(x.counts(),[2,2])
+})
+
+test('改稿精算 | 改稿単体の実費を超えていても、初稿と合わせた実費を下回れば確定しない',async()=>{
+  const x=await exercise()
+  const {held,actual,produce,lookup}=await x.revision()
+  await assert.rejects(produce(held,{...actual,allocatedJpy:104}),/利用枠/)
+  assert.equal(await produce(held,actual),'lookup')
+  assert.equal((await lookup()).status,'running')
+  assert.deepEqual(x.counts(),[2,1])
+})
+
 test('改稿審査 | 初稿と改稿を同じ取引で別々に照合。同額別版・別処理・欠測・確定中の撤回は保留',async()=>{
   const {settled,expense:first}=await exercise()
   const {target:root}=settled.reservation
@@ -259,6 +325,7 @@ test('改稿審査 | 初稿と改稿を同じ取引で別々に照合。同額�
   const at=settled.terms.validFrom+1
   assert.throws(()=>bindCreativeQuota(revised,async()=>[row]),/利用枠/)
   async function review(mode:string){
+    const reserving=mode==='claim'
     const stop=new AbortController(),operations:string[]=[]
     const lease:CreativeSession={
       async query<T>(sql:string){assert.match(sql,/clock_timestamp/);return {rows:[{at}] as T[]}},
@@ -272,7 +339,8 @@ test('改稿審査 | 初稿と改稿を同じ取引で別々に照合。同額�
     const writer=creativeWriter(lease,async(tx,keys)=>{
       assert.equal(transaction,tx)
       assert.deepEqual(keys.filter(k=>k.kind==='quota').map(k=>[k.requestId,k.expenseId,k.expenseRevision,k.initialFor]),
-        [[first.requestId,first.evidenceId,first.revision,next.requestId],[next.requestId,next.evidenceId,next.revision,undefined]])
+        [[first.requestId,first.evidenceId,first.revision,next.requestId],
+          [next.requestId,reserving?null:next.evidenceId,reserving?null:next.revision,undefined]])
       if(mode==='withdraw')stop.abort()
       return {transaction:tx,records:keys,invalidated:row.invalidated,confirmed(){
         if(mode==='confirm')stop.abort()
@@ -283,6 +351,12 @@ test('改稿審査 | 初稿と改稿を同じ取引で別々に照合。同額�
       transaction=tx
       trackCreativeSource(tx,{...campaign,kind:'assignment',requestId:next.requestId,revision:revised.job.revision,
         salesRequestId:id(854),dealId:id(811)})
+      if(reserving){
+        trackCreativeSource(tx,{...campaign,kind:'rights',permitId:id(834),permitRevision:1,validUntil:'2027-02-01T00:00:00Z'})
+        assert.ok(retainCreativeClaim(tx,{dealId:id(811),sourceId:campaign.campaignId,campaignRevision:campaign.campaignRevision,
+          requestId:next.requestId,revision:revised.job.revision},{invalidated:row.invalidated,
+          beforeCommit(){assert.ok(!row.invalidated.aborted)},confirmed:()=>operations.at(-1)==='commit'}))
+      }
       const original=bindCreativeQuota(root,async(owner,ticket)=>{
         assert.equal(owner,tx)
         assert.deepEqual(ticket,{job:root.job,jobId:first.jobId,attempt:first.attempt})
@@ -293,23 +367,26 @@ test('改稿審査 | 初稿と改稿を同じ取引で別々に照合。同額�
       const linked=bindCreativeQuota(revised,async(owner,ticket)=>{
         assert.equal(owner,tx)
         assert.deepEqual(ticket,{job:revised.job,jobId:next.jobId,attempt:next.attempt})
-        return [row]
+        if(reserving)return [{...row,expense:null,appliedTo:null,units:first.units+row.reservation.reservedUnits,
+          allocatedJpy:first.amountJpy+row.reservation.reservedJpy,reservation:{...row.reservation,expense:null}}]
+        return [mode==='calls'?{...row,calls:1}:mode==='units'?{...row,units:3}:
+          mode==='short'?{...row,allocatedJpy:104}:mode==='terms'?{...row,terms:{...row.terms,maxJpy:400}}:row]
       },{expense:first,read:original})
-      const read=appointedCreativeQuota(linked,campaign.campaignId,first,next)
+      const read=reserving?linked:appointedCreativeQuota(linked,campaign.campaignId,first,next)
       const initial=mode==='job'?{...root,jobId:'9'}:mode==='attempt'?{...root,attempt:2}:
         mode==='old-first'?{...root,job:{...root.job,revision:root.job.revision-1}}:root
       const current=mode==='old-update'?{...revised,job:{...revised.job,revision:root.job.revision}}:revised
-      await verifyCreativeQuota(read,tx,initial,pilot,first.units,next.requestId)
-      await verifyCreativeQuota(read,tx,current,pilot,next.units)
+      await verifyCreativeQuota(read,tx,current,pilot,reserving?null:next.units,{target:initial,units:first.units})
     })
-    if(mode==='normal')await decide
+    if(mode==='normal'||reserving)await decide
     else if(mode==='ack'||mode==='confirm')await assert.rejects(decide,{next:'lookup'})
     else if(mode==='withdraw')await assert.rejects(decide,{reason:'unavailable'})
     else await assert.rejects(decide,/利用枠/)
     return operations.slice(1)
   }
+  assert.deepEqual(await review('claim'),['commit'])
   assert.deepEqual(await review('normal'),['commit'])
-  for(const mode of ['job','attempt','old-first','old-update','revision','missing','withdraw'])
+  for(const mode of ['job','attempt','old-first','old-update','revision','missing','calls','units','short','terms','withdraw'])
     assert.deepEqual(await review(mode),['rollback'],mode)
   assert.deepEqual(await review('ack'),['commit','discard'])
   assert.deepEqual(await review('confirm'),['commit','discard'])
