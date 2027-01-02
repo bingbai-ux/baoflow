@@ -1617,6 +1617,32 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
       issued.arrive()
       const arrived=await consult({action:'communication',dealId})
       assert.deepEqual(arrived.history,{...observed.history,arrival:'delivered'})
+      step='case / signed-in sales owner reads the client and contact through the original receipt'
+      // This fixture retires both messages before the unsent follow. Check
+      // the clientMail input while the original exists, without inventing
+      // a schedule or using the newer accepted mail for this destination.
+      const owner=await reentry.identify(),records=source()
+      assert.ok(owner?.actor===assignment.ownerId&&'dispatch' in records)
+      const issuedMail=await records.dispatch(structuredClone(expectedKey))
+      assert.ok(issuedMail&&!issuedMail.invalidated.aborted)
+      assert.deepEqual(issuedMail.key,expectedKey)
+      const {attempt,attributionVersion}=issuedMail
+      const {data:row,error}=await owner.db.from('phase1_talk_receipts')
+        .select(`id,revision,communication_id,handoff_source,created_by,party,status,
+          outgoing:deal_communications!communication_id(id,deal_id,author_user_id,author_role,channel),
+          customer:deals!deal_id(id,client_id,contact_id,sales_user_id,archived_at,person:client_contacts!contact_id(id,client_id))`)
+        .eq('deal_id',dealId).eq('id',attempt.id).single()
+      assert.ok(!error&&row&&!issuedMail.invalidated.aborted)
+      /** @type {NonNullable<import('../src/lib/growth/communication.ts').ScheduledContact['clientMail']>} */
+      const clientMail={attributionVersion,attempt,handoffSource:row.handoff_source}
+      const original=await records.attribution(structuredClone(expectedKey))
+      assert.ok(original?.attempt&&!original.invalidated.aborted&&!issuedMail.invalidated.aborted)
+      assert.deepEqual(clientMail,{attributionVersion:original.version,attempt:original.attempt,handoffSource:null})
+      assert.deepEqual(row,{...attempt,handoff_source:null,created_by:owner.actor,party:'client',status:'accepted',
+        outgoing:{id:attempt.communication_id,deal_id:dealId,author_user_id:owner.actor,author_role:'staff',channel:'email'},
+        customer:{id:dealId,client_id:lead.clientId,contact_id:lead.contactId,sales_user_id:owner.actor,archived_at:null,
+          person:{id:lead.contactId,client_id:lead.clientId}}})
+      step='case / independent reply attribution on the same receipt'
       issued.link()
       const linked=await consult({action:'communication',dealId})
       assert.deepEqual(linked.history,{...arrived.history,reply:'matched'})
