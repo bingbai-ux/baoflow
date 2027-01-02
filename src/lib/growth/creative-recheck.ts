@@ -1,5 +1,5 @@
 import { staffForLeads } from '../leads/repository'
-import { connectIssuedCreativeReview, type CreativeReviewIssuer, type ReviewGuard } from './creative-issuer'
+import { connectIssuedCreativeReview, type CreativeReviewIssuer, type KeepReviewGuard, type ReviewGuard } from './creative-issuer'
 import type { connectCreativeService } from './creative-owner'
 import type { CreativeSession } from './creative-transaction'
 import { canonicalId } from './lead'
@@ -8,7 +8,7 @@ import type { Review } from './review'
 
 export type CaseReviewDesk=Pick<ReturnType<typeof connectCreativeService>['desk'],'recheck'|'decideRevision'>
 export type ReviewSource=(login:NonNullable<Awaited<ReturnType<typeof staffForLeads>>>,dealId:string,
-  keep?:(guard:ReviewGuard)=>void)=>Promise<CaseReviewDesk|null>
+  keep?:KeepReviewGuard)=>Promise<CaseReviewDesk|null>
 const blocked={state:'blocked'} as const
 
 // The server supplies the existing writer lease and current owner binding.
@@ -37,13 +37,18 @@ async function desk(dealId:string,actor:string,source:ReviewSource,identify:type
   if(!login||login.actor!==actor)return null
   const before=await assigned(login,dealId)
   if(!before||before.actor!==actor)return null
-  const guards:ReviewGuard[]=[]
-  const access=await source(login,dealId,guard=>{guards.push(guard)})
+  const guards=new Set<ReviewGuard>(),checks:(()=>Promise<void>)[]=[]
+  const access=await source(login,dealId,(guard,verify)=>{
+    guards.add(guard)
+    if(verify)checks.push(verify)
+  })
   if(!access)return null
-  const active=()=>guards.every(valid=>valid(actor,before.owner)===true)
+  const active=()=>[...guards].every(valid=>valid(actor,before.owner)===true)
   if(!active())return null
   return {access,active,async sameOwner(){
-    return sameAssignment(before,await assigned(await identify(),dealId))
+    if(!sameAssignment(before,await assigned(await identify(),dealId)))return false
+    for(const verify of checks)await verify()
+    return true
   }}
 }
 

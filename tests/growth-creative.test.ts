@@ -6,7 +6,8 @@ import type { CreativePlanReader } from '../src/lib/growth/creative-plan'
 import type { CreativeAssetReader } from '../src/lib/growth/creative-assets'
 import type { CaseCreativeStore } from '../src/lib/growth/case-creative'
 import type { StaffScope } from '../src/lib/contracts/work'
-import { createCaseCreativeHandoff, createCaseCreativeStore } from '../src/lib/growth/creative-handoff'
+import { createCaseCreativeHandoff, createCaseCreativeStore, type KeepReviewCheck } from '../src/lib/growth/creative-handoff'
+import { caseRecheck } from '../src/lib/growth/creative-recheck'
 import { creativeTicket } from '../src/lib/growth/creative-receipt'
 import { AgentExercise } from '../src/lib/growth/engine'
 import { readCreativeTask } from '../src/lib/growth/marketing'
@@ -142,8 +143,9 @@ test('制作 | 再開時に原本と許諾を再読し、読取中の取消・�
 test('案件から依頼・差戻し・改版・独立採用を再読。費用は同期間の管理者だけ、履歴欠落や停止で保留',t=>exerciseCase(t))
 for(const result of ['adopted','held','unknown'] as const)
   test('G06 改稿の独立審査から同じ版の確定結果を再照会 '+result,t=>exerciseCase(t,result))
+test('G06 最終の担当照合中に本文の期限が来れば非開示、保存後の撤回は再送せず結果不明',t=>exerciseCase(t,'withdrawn'))
 
-async function exerciseCase(t:TestContext,result?:'adopted'|'held'|'unknown'){
+async function exerciseCase(t:TestContext,result?:'adopted'|'held'|'unknown'|'withdrawn'){
   const {left,right,choice}=await pair()
   const live=new MockSales()
   const {archive,source:base,store:archived}=archiveFor(live)
@@ -293,7 +295,7 @@ async function exerciseCase(t:TestContext,result?:'adopted'|'held'|'unknown'){
       return stopOnSave&&connection===tx?{...permit,decision:'stopped'}:permission
     },
   })
-  function desk(actor:typeof director,assets?:CreativeAssetReader){
+  function desk(actor:typeof director,assets?:CreativeAssetReader,keep?:KeepReviewCheck){
     operator=actor
     const profile={select(){return this},eq(){return this},async single(){return {error:null,data:{role:actor.role}}}}
     const invoice={select(){return this},eq(){return this},inWindow:false,
@@ -302,7 +304,7 @@ async function exerciseCase(t:TestContext,result?:'adopted'|'held'|'unknown'){
       async maybeSingle(){return {data:this.inWindow?bill:null,error:null}}}
     const login=async()=>({actor:actor.actorId,db:{from:(table:string)=>table==='profiles'?profile:invoice,
       rpc:async(name:string)=>({error:null,data:name==='phase1_operation_case'?ledger:null})}})
-    return createCaseCreativeHandoff(store,login as unknown as Parameters<typeof createCaseCreativeHandoff>[1],undefined,assets)
+    return createCaseCreativeHandoff(store,login as unknown as Parameters<typeof createCaseCreativeHandoff>[1],undefined,assets,undefined,keep)
   }
   async function save(actor:typeof director,command:Parameters<ReturnType<typeof desk>['save']>[2]){
     const current=await desk(actor).open(dealId)
@@ -382,6 +384,35 @@ async function exerciseCase(t:TestContext,result?:'adopted'|'held'|'unknown'){
   assert.deepEqual(opened,{state:'review',stamp,version:review.version,text:archived.row?.draft.text,previous})
   assert.equal(review.history?.length,4)
   const decide=(input=accepted)=>desk(reviewer).decideRevision(dealId,stamp,tokenV2,input)
+  if(result==='withdrawn'){
+    const revoked=new AbortController()
+    permission={...permit,invalidated:revoked.signal}
+    let afterRead=()=>{}
+    const actor=reviewer.actorId
+    const login=async()=>({actor,db:{from(table:string){
+      return {select(){return this},eq(){return this},single(){
+        if(table==='profiles')return {data:{id:actor,role:'admin'}}
+        assert.equal(table,'deals')
+        afterRead()
+        return {data:{id:dealId,client_id:ref.clientId,sales_user_id:sales.actorId,archived_at:null}}
+      }}
+    }}})
+    const route=caseRecheck(dealId,actor,async(_,selected,keep)=>desk(reviewer,undefined,verify=>{
+      keep?.((viewer,owner)=>viewer===actor&&owner===sales.actorId&&selected===dealId,verify)
+    }),login as unknown as Parameters<typeof caseRecheck>[3])
+    assert.deepEqual(await route.lookup(),opened)
+    let reads=0
+    afterRead=()=>{if(++reads===2)assetTime=Date.parse(permit.validUntil)}
+    assert.deepEqual(await route.lookup(),blocked)
+    assert.equal(reads,2)
+    assetTime=at
+    afterRead=()=>{if(version===6)revoked.abort()}
+    assert.deepEqual(await route.submit(stamp,tokenV2,accepted),{state:'unknown'})
+    assert.ok(revoked.signal.aborted)
+    assert.deepEqual(await route.lookup(),blocked)
+    assert.equal(version,6)
+    return
+  }
   if(result){
     loseReply=result==='unknown'
     const input=result==='held'?{...accepted,decision:'hold' as const,note:'権利表記を確認するまで保留。'}:accepted

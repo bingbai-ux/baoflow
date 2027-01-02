@@ -302,13 +302,14 @@ export function createCreativeHandoff(store:CreativeStore|null=null,identify=sta
 
 // Only the case number is supplied by the caller. A missing resolver never
 // makes it a campaign number or enables the standalone exercise path.
+export type KeepReviewCheck=(verify:()=>Promise<void>)=>void
 export function createCaseCreativeHandoff(store:CaseCreativeStore|null=null,identify=staffForLeads,
-  records?:CampaignRecords,assets?:CreativeAssetReader,approval?:CreativeApprovalReader){
-  return handoff(store,identify,store,records,assets,approval)
+  records?:CampaignRecords,assets?:CreativeAssetReader,approval?:CreativeApprovalReader,keepReview?:KeepReviewCheck){
+  return handoff(store,identify,store,records,assets,approval,keepReview)
 }
 
 function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:CaseCreativeStore|null,
-  records?:CampaignRecords,assets?:CreativeAssetReader,approval?:CreativeApprovalReader){
+  records?:CampaignRecords,assets?:CreativeAssetReader,approval?:CreativeApprovalReader,keepReview?:KeepReviewCheck){
   async function login(){
     const staff=await identify()
     check(staff&&canonicalId(staff.actor))
@@ -366,12 +367,22 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
 
   async function openRequest(input:string,reviewerOnly=false){
     const current=await inspect(input)
-    const {actor,assigned,inspected,confirm}=current
+    const {actor,scope,assigned,inspected,confirm}=current
     const {choice}=assigned.campaign
     const {director,project,stage,history,edition,action,token,copy,link}=inspected
     if(reviewerOnly)check(byCase&&project?.media&&actor.role==='admin'&&actor.actorId===assigned.reviewerId)
     const {report,verify}=await observe(current)
-    const {decide}=await confirm()
+    const {decide,validate}=await confirm()
+    // The case route still has to await the authenticated assignment. Retain
+    // this exact text grant, brand edition and both costs through that read.
+    if(reviewerOnly&&scope&&keepReview){
+      const observed=scope.source.now()
+      keepReview(async()=>{
+        const at=await databaseTime(scope.ownerDb)
+        check(at>=observed)
+        validate(at)
+      })
+    }
     verify?.()
     // A returning reviewer can see their own reason while judging the
     // replacement. No previous copy, scores or note in the shared history.

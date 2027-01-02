@@ -11,7 +11,7 @@ import type { CampaignRecords } from './campaign-records'
 import { salesClock } from './clock'
 import type { CreativeApprovalReader } from './creative-approval'
 import type { CreativeAssetReader } from './creative-assets'
-import { createCaseCreativeHandoff } from './creative-handoff'
+import { createCaseCreativeHandoff, type KeepReviewCheck } from './creative-handoff'
 import { connectRecoveryRoster, type CreativeRecoveryAuthority, type RecoveryRoster } from './creative-recovery'
 import { AssignedClaimUnconfirmed, bindCreativeDispatch, type CreativeDispatch } from './creative-assigned'
 import { CreativeCommitUnconfirmed, creativeWriter, trackCreativeSource, type CreativeSession, type RetainCreativeSources } from './creative-transaction'
@@ -219,8 +219,8 @@ function connectOwner(service:AssignedCreative,dealId:string,identify:Session,di
     }}
   },identify)
   return {...worker,desk:{...desk,summary:(keep?:KeepCampaignCheck)=>summary(dealId,keep)},
-    reviewDesk(){
-      const {recheck,decideRevision}=createCaseCreativeHandoff(worker.reviewStore(),identify)
+    reviewDesk(keepReview?:KeepReviewCheck){
+      const {recheck,decideRevision}=createCaseCreativeHandoff(worker.reviewStore(),identify,undefined,undefined,undefined,keepReview)
       return {recheck,decideRevision}
     }}
 }
