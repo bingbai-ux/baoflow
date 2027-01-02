@@ -276,6 +276,18 @@ if(five){
   example=change(example,"import {leadToProject} from './phase1-leads-flow'",'')+
     '\n'+intake.slice(intake.indexOf('async function leadToProject('))
   partial=shippingForms(partial)
+  // The factory attaches all three originals on its order, with a fourth
+  // label only after staff approved this same submission. No batch upload.
+  const fixture=partial.slice(partial.indexOf('  const upload=async (kind:string,bytes:Buffer)=>{'),
+    partial.indexOf("  const overall=await upload("))
+  if(!fixture.includes("qc(factory,'register_asset'")||!fixture.includes("Customer could access a private QC file"))
+    throw Error('Check the pinned QC file handling')
+  partial=change(partial,fixture,`  const {fiveAssets}=await import('../hq-five-assets')
+  const upload=fiveAssets(page,role,orderId,factory,client)
+`)
+  partial=change(partial,'import { createHash, randomUUID as uuid }','import { randomUUID as uuid }')
+  partial=change(partial,"    ()=>checked(factory.rpc('factory_qc_context',{p_order_id:orderId})))",
+    "    ()=>checked(factory.rpc('factory_qc_context',{p_order_id:orderId})),'uploaded')")
 }
 const generated=[[delivery,partial],[file,example],[clock,closedReader],...helpers]
 for(const [path,content] of generated)transformSync(content,{sourcefile:path,loader:'ts',logLevel:'silent'})

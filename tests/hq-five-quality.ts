@@ -1,5 +1,6 @@
 import { expect, type Page } from '@playwright/test'
 import {measureTask} from './hq-five-counts'
+import {limitDesk} from './hq-five-login'
 import { qcKindNames, type QcContext } from '../src/lib/factory-workflow/qc-types'
 
 const origin = 'http://127.0.0.1:3200'
@@ -7,11 +8,12 @@ const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/
 const kinds = ['overall_photo', 'packing_photo', 'video'] as const
 const productionNote = 'Synthetic production'
 
-// 登録・原本とのバイト照合・権限の負例は元の通し試験で維持する。
+// 分納では工場が3点を登録した発注を開いたまま提出する。全量直送では従来の登録試験を維持する。
 // read は同じ発注への factory_qc_context の読取だけ。提出と承認はそれぞれの画面から行う。
 export function qualityFlow(
   page: Page, role: (name: string) => Promise<void>, orderId: string, deal: string,
   ids: readonly [string, string, string], read: () => Promise<QcContext>,
+  source: 'direct' | 'uploaded' = 'direct',
 ) {
   const panel = page.getByRole('region', { name: '製造期限・QC・出荷条件', exact: true })
   const cards = panel.getByRole('article')
@@ -25,10 +27,31 @@ export function qualityFlow(
         !process.env.NODE_OPTIONS?.includes('local-mailpit-fetch.cjs') || new URL(page.url()).origin !== origin ||
         ![orderId, deal, ...ids].every(id => uuid.test(id)) || new Set(ids).size !== 3) throw Error()
     stage = '担当者のログインと発注の選択'
-    await role(owner)
-    if (new URL(page.url()).origin !== origin) throw Error()
     const path = owner === 'factory' ? `/factory/orders/${orderId}` : `/deals/${deal}/production?order=${orderId}`
-    await page.goto(origin + path)
+    if (source === 'uploaded') {
+      await limitDesk(page.context())
+      if (owner === 'staff') {
+        await role('staff')
+        await expect(page).toHaveURL(origin+'/')
+        const finish=measureTask(page,'staff-open-qc')
+        const row=page.getByRole('table',{name:'案件一覧',exact:true}).locator('a#case-'+deal)
+        const entry='/deals/'+deal+'?step=11&from=%2F'
+        await expect(row).toHaveAccessibleName('コーヒースタンド 紙カップ')
+        await expect(row).toHaveAttribute('href',entry)
+        await row.click()
+        await expect(page).toHaveURL(origin+entry)
+        const work=page.getByRole('group',{name:'発注ごとに検品・出荷を確認',exact:true})
+        const link=work.getByRole('link',{name:'製造・検品を確認',exact:true})
+        await expect(link).toHaveAttribute('href',path)
+        await link.click()
+        await expect(page).toHaveURL(origin+path)
+        await finish()
+      }
+    } else if (source === 'direct') {
+      await role(owner)
+      if (new URL(page.url()).origin !== origin) throw Error()
+      await page.goto(origin + path)
+    } else throw Error()
     await expect(page).toHaveURL(origin + path)
     if (owner === 'factory' && await page.locator('.factory-order-work[lang="zh-CN"]').count()) {
       await page.getByRole('button', { name: '日本語', exact: true }).click()
