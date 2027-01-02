@@ -5,12 +5,15 @@ import type {Proof} from '../src/lib/process/artwork'
 import {quoteArtwork} from '../src/lib/product/artwork'
 import {checkAdoptedMaster,reviewContent} from '../src/lib/product/catalog'
 import {centred} from '../src/lib/product/placement'
-import {bindPrintStudio,type ResolvePrintStudio} from '../src/lib/product/print-studio'
+import {bindPendingStudio,bindPrintStudio,type ResolvePrintStudio} from '../src/lib/product/print-studio'
 import type {PrintQuoteGrant} from '../src/lib/product/print-upload'
 import {adoptedCup} from './fixtures/product-adoption'
 import {buyer,priceBook} from './fixtures/standard-cup'
 
-test('登録したV2の本人だけが採用内容を再読でき、別会社・改版・許諾取消で未送信見積も保留する',async()=>{
+test('初稿の未回答版から規格だけを読み、見積を下書きに留める',()=>exercise(true))
+test('登録したV2の本人だけが採用内容を再読でき、別会社・改版・許諾取消で未送信見積も保留する',()=>exercise(false))
+
+async function exercise(first:boolean){
   const {original,studio,drawing,rights,decision,period,key,store}=await adoptedCup()
   const {product,carton,minimumUnits}=original,{factoryId,packing}=carton
   const {sku,specRevision}=key,{packingRevision}=packing,materialRevision=studio.detail.material.revision
@@ -18,12 +21,14 @@ test('登録したV2の本人だけが採用内容を再読でき、別会社・
   const content=reviewContent(master,checkAdoptedMaster(master))
   assert.ok(content)
   const dealId=randomUUID(),orderId=randomUUID(),variantId=randomUUID(),productId=randomUUID()
-  const proofId=randomUUID(),previousProofId=randomUUID(),digest='b'.repeat(64),version='V2'
+  const proofId=randomUUID(),previousProofId=randomUUID(),digest='b'.repeat(64),version=first?'V1':'V2'
   const proof:Proof={role:'client',dealId,orderId,variantId,revision:specRevision,started:false,
     label:product.name,diagram:drawing,history:[
       {id:proofId,version,digest,at:'2026-12-01T00:02:00Z',decisions:[]},
       {id:previousProofId,version:'V1',digest:'a'.repeat(64),at:'2026-12-01T00:00:00Z',
         decisions:[{party:'client',verdict:'return',basis:'印刷位置',at:'2026-12-01T00:01:00Z'}]}]}
+  if(first)proof.history.pop()
+  const proofs=[proof]
   const shipment={actor:'client',case_id:dealId,id:orderId,item_name:product.name,
     quantity:100,unit:'個',proof:'review',plans:[]}
   let actorId:string=buyer.actorId,companyId:string=buyer.clientId,scope=true
@@ -35,7 +40,7 @@ test('登録したV2の本人だけが採用内容を再読でき、別会社・
       return {order(){return this},range(){return {data:structuredClone(page),count:2,error:null}}}
     }
     if(name==='phase1_shipping_queue')return {data:[shipment],error:null}
-    if(name==='phase1_proofs')return {data:[proof],error:null}
+    if(name==='phase1_proofs')return {data:proofs,error:null}
     if(name==='phase1_upload_scope')return {data:scope,error:null}
     throw Error('unexpected call')
   }} as unknown as Parameters<typeof bindPrintStudio>[0]
@@ -51,7 +56,8 @@ test('登録したV2の本人だけが採用内容を再読でき、別会社・
   const target={dealId,orderId,variantId,specRevision}
   const receipt={...target,actorId,requestId:randomUUID(),fileId:proofId,digest,version}
   const grant:PrintQuoteGrant={...period,...key,buyer,purpose:'quote-preview',decision,shapeRevision,drawing,
-    rightsId:rights.id,catalogId:product.catalogId,materialRevision,packingRevision,factoryId,receipt,previousProofId,use}
+    rightsId:rights.id,catalogId:product.catalogId,materialRevision,packingRevision,factoryId,receipt,
+    previousProofId:first?null:previousProofId,use}
   const quoteId=priceBook.tiers[0].quoteId!,priceRevision=priceBook.priceRevision,agreementRevision=randomUUID()
   const quote={dealId,companyId,productId,variantId,specRevision,quantity:100,factoryId,quoteId,priceRevision}
   const line={quote_id:quoteId,price_revision:priceRevision,name:product.name,quantity_unit:'個',
@@ -88,15 +94,42 @@ test('登録したV2の本人だけが採用内容を再読でき、別会社・
   for(const value of [proofId,receipt.requestId,drawing.id,records[0].recordId,decision.id,digest])
     assert.ok(!JSON.stringify(view).includes(value))
   const held={state:'held',...limits}
+  const pending=bindPendingStudio(db,orderId,resolve)
+  assert.deepEqual(await pending.open(),{proofId,version,props:view.props})
+  assert.deepEqual(await pending.readQuote(proofId,request),draftQuote)
+  if(first)return
+  const unavailable=bindPendingStudio(db,orderId,null)
+  assert.equal(await unavailable.open(),null)
+  assert.deepEqual(await unavailable.readQuote(proofId,request),held)
+  assert.deepEqual(await pending.readQuote(previousProofId,request),held)
+  proofs.push(proof)
+  assert.equal(await pending.open(),null)
+  proofs.pop()
+  proof.started=true
+  assert.equal(await pending.open(),null)
+  proof.started=false
+  const replied=bindPendingStudio(db,orderId,async(...args)=>{
+    // Both the authenticated projection and the original now carry the
+    // factory answer. The buyer's task is still marked for review.
+    proof.history[0].decisions.push({party:'factory',verdict:'approve',basis:'寸法',at:'2026-12-01T00:03:00Z'})
+    source.evidence.link.proof=structuredClone(proof)
+    return resolve(...args)
+  })
+  assert.deepEqual(await replied.readQuote(proofId,request),held)
+  assert.equal(await pending.open(),null)
+  proof.history[0].decisions.pop()
+  source.evidence.link.proof=structuredClone(proof)
   for(const [oid,pid] of [[randomUUID(),proofId],[orderId,previousProofId]])
     assert.deepEqual(await bindPrintStudio(db,oid,pid,resolve).studio(),{...held,props:null})
   for(const change of [{quantity:0},{quantity:12.5},{edition:'0'.repeat(64)},{sku:'other'},{price:1}])
     assert.deepEqual(await desk.readQuote({...request,...change}),held)
   companyId=randomUUID()
   assert.deepEqual(await desk.studio(),{...held,props:null})
+  assert.equal(await pending.open(),null)
   companyId=buyer.clientId
   actorId=randomUUID()
   assert.deepEqual(await desk.readQuote(request),held)
+  assert.deepEqual(await pending.readQuote(proofId,request),held)
   actorId=buyer.actorId
   scope=false
   assert.deepEqual(await desk.readQuote(request),held)
@@ -111,6 +144,7 @@ test('登録したV2の本人だけが採用内容を再読でき、別会社・
   current=grant
   assert.deepEqual(await desk.readQuote(request),draftQuote)
   controller.abort()
+  assert.deepEqual(await pending.readQuote(proofId,request),held)
   assert.deepEqual(await desk.readQuote(request),held)
   assert.deepEqual(await desk.studio(),{...held,props:null})
-})
+}
