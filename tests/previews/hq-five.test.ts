@@ -23,7 +23,7 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
     const click=async(name:string)=>button(name).click()
     const job=page.locator('.five-work')
     const choose=async(id:string)=>page.getByLabel('場面を選んで見本をやり直す').selectOption(id)
-    const see=async (part:string)=>page.getByText(part,{exact:true}).first().waitFor({state:'visible'})
+    const see=async (part:string)=>page.locator('main').getByText(part,{exact:true}).first().waitFor({state:'visible'})
     const assertFit=async()=>assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1))
     const waitCup=async()=>{
       await page.evaluate(()=>document.fonts.ready)
