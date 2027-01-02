@@ -32,7 +32,7 @@ function install(){
   check(realpathSync(file)===file,'verified candidate path')
   const input=readFileSync(file)
   check(createHash('sha256').update(input).digest('hex')===
-    'a4153f020c4ebe8ad6ca3cc2801a1e704fa847b6dc576aa8384a89f29430717b','reviewed SQL')
+    '524823721f80fd254bd8dfe8d0845ea73d193f49916a6473a9f83a143a078fdb','reviewed SQL')
   const child=spawnSync('docker',['--context',testEnv.DOCKER_CONTEXT,'exec','-i',container,
     'psql','-XqAt','-v','ON_ERROR_STOP=1','-U','postgres','-d','postgres'],{
     env:testEnv,encoding:'utf8',timeout:15000,stdio:['pipe','pipe','pipe'],input})
@@ -91,9 +91,25 @@ export function partialExercise(staff,colleague,actorId,afterRecord){
       receipt.receivedQuantity===null,'exact committed request '+(failure??(stored?'readback':'submission')))
     check(same(receipt,await binding.lookup()) && writes===1,'read-only recovery')
     const wrong={...input,partial:{...input.partial,price_revision:randomUUID()}}
-    const {readSubmittedInboundReceipt}=await import('../src/lib/finance/delivery-balance.ts')
+    const {readSubmittedInboundReceipt,readPurchaseInboundAllocation}=await import('../src/lib/finance/delivery-balance.ts')
     check(same(held,await readSubmittedInboundReceipt(staff,dealId,orderId,wrong)) &&
       same(held,await readSubmittedInboundReceipt(colleague,dealId,orderId,input)),'price and actor must match')
+    if(first===null){
+      // A separate ordinary PO booking fits the remaining quantity but cannot mix methods with W01.
+      const before=await readPurchaseInboundAllocation(staff,dealId,orderId)
+      check(same(before,{state:'read',orderId,unit:'個',ordered:100,directPlanned:60,inboundBooked:20,unallocated:20}),
+        'one carton booked, one still unallocated')
+      const ordinary={request_key:randomUUID(),client_id:company,deal_id:dealId,purchase_order_id:orderId,lines:input.lines}
+      check(ordinary.request_key!==requestKey,'distinct ordinary booking request')
+      const day=new Date().toISOString().slice(0,10).replaceAll('-','')
+      const reply=await staff.rpc(command,{p_input:ordinary,p_shipment_no:`IB-${day}-${randomUUID().slice(0,4).toUpperCase()}`})
+      check(!reply.data && reply.error?.message==='PARTIAL_INBOUND_METHOD','ordinary booking held after W01')
+      const {data,error}=await staff.from('inbound_shipments').select('id,source_request_key')
+        .eq('purchase_order_id',orderId).single()
+      check(!error && data?.id===receipt.shipmentId && data.source_request_key===requestKey &&
+        same(await binding.lookup(),receipt) && writes===1 &&
+        same(await readPurchaseInboundAllocation(staff,dealId,orderId),before),'only original W01 and unchanged totals')
+    }
     console.log('PASS HQ versioned receipt /',first?'W02 posted source confirmed':'W01 response withheld',
       'one write, no retry, no dates, stale QC rejected')
     return {input,...receipt}

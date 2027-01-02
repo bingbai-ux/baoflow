@@ -14,18 +14,18 @@ const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 // New, explicitly assigned slices of #9 and #11. Keep the inherited base
 // and performance snapshots intact. Pin both sides of every replacement.
 const owners=[
-  [phase1,'57beed3c7e88ba61e9d6033d731600b48ec37441',{
-    'scripts/phase1/partial-inbound.sql':'d32c6113ffc53647e73162f6b405e1b522d2982a',
+  [phase1,'409853e86c560d75f986ab8f12fa771165ea7367',{
+    'scripts/phase1/partial-inbound.sql':'b693c441d2b37cfd5d8773a7ec862cc546cce511',
     'scripts/phase1/purchase-confirmation.sql':'0ecf3aa18fd7bb02964a2a1d1bb0e6c273259dfd',
     'scripts/phase1/sales-scope.sql':'ac7360d5390c036f7fd1fab292faaed56585a69c',
     'src/components/fulfillment/panel.tsx':'01ab7e316706391e696eaf0ee978c5e0dcd5e7e7',
     'src/components/fulfillment/plan.tsx':'2e551eb0a67e5ba19e90759c3309ffc0227d5edd',
     'src/lib/actions/fulfillment.ts':'21b22277d0280e0e9482c530c9fa97b65bc7053d',
-    'src/lib/actions/partial-inbound.ts':'c52314d14b765410b2d5c6e7e8ed2900a2a2df14',
+    'src/lib/actions/partial-inbound.ts':'9af4e764d92da30774c0d74f48a0326bc62bafd1',
     'src/lib/fulfillment/receipt.ts':'c1bc1c2c1077a92fcfff8e22000c0517c5552e45',
     'src/lib/process/reply-notices.ts':'d4641ef1f0915c8282b384125d488655b88334ed',
     'tests/phase1-fulfillment-receipt.test.ts':'4d5cf3357e803a1a107926f4b121ada955eeb903',
-    'tests/phase1-partial-inbound.test.ts':'f774c9a5669e8841ceb9dd5f73038a95b84b3199',
+    'tests/phase1-partial-inbound.test.ts':'25639f59090c5ae35ebd43e4b738e1cffb98f03e',
     'tests/phase1-purchase-confirmation.test.mjs':'02fca130c42c5f246ca9a675a4928a5ad3a81dba',
     'tests/phase1-reply-notices.test.ts':'58a1787d8c9cd73c58365a7c3e6148026ed82ae8',
   },{
@@ -35,8 +35,8 @@ const owners=[
     'src/lib/process/reply-notices.ts':'f89f0cecaa90eb9823df3a0b6e8b20e600971ce8',
     'tests/phase1-reply-notices.test.ts':'d9d844385670e69ddd4fc753efff4487b3f1039c',
   }],
-  [perf,'c0fd0548e7f177b716b3f73c20a9f121aa917c14',{
-    'docs/Production_Readiness_Standard.md':'ae4fc5f6029418c9f7d9944a76db1052e38d1cd8',
+  [perf,'cc6d81c4bbab199b055c4739199657f2a2bb78f0',{
+    'docs/Production_Readiness_Standard.md':'83333eb2244ddd2f2536b38cbd5af1c525589a1b',
     'scripts/perf/jobs/dispatch.mjs':'55f28ce912ec7fed866d2ed5f29e5d69a54b6f22',
     'scripts/perf/jobs/draft.sql':'58da0f054246babe4cc0af71082b561b41c5549b',
     'tests/performance-draft.test.mjs':'cf53aca7e2abe8406c42b7e3a97bd831531ea8e0',
