@@ -35,8 +35,8 @@ const owners=[
     'src/lib/process/reply-notices.ts':'f89f0cecaa90eb9823df3a0b6e8b20e600971ce8',
     'tests/phase1-reply-notices.test.ts':'d9d844385670e69ddd4fc753efff4487b3f1039c',
   }],
-  [perf,'cc6d81c4bbab199b055c4739199657f2a2bb78f0',{
-    'docs/Production_Readiness_Standard.md':'83333eb2244ddd2f2536b38cbd5af1c525589a1b',
+  [perf,'e66504295a4787171cb590aa796fbb5e62591a23',{
+    'docs/Production_Readiness_Standard.md':'fac22cfcfe50c0e53910f0025e7c3b79f8eb5aaf',
     'scripts/perf/jobs/dispatch.mjs':'55f28ce912ec7fed866d2ed5f29e5d69a54b6f22',
     'scripts/perf/jobs/draft.sql':'58da0f054246babe4cc0af71082b561b41c5549b',
     'tests/performance-draft.test.mjs':'cf53aca7e2abe8406c42b7e3a97bd831531ea8e0',
@@ -59,7 +59,7 @@ assert.equal(git(['status','--porcelain','--untracked-files=no']),'','Commit or 
 assert.equal(git(['merge-base',gate,base]),base)
 assert.equal(git(['merge-base',base,phase1]),phase1)
 const files=(a,b)=>git(['diff','--no-renames','--name-only',a,b]).split('\n')
-const images=/^docs\/(?:hq\/(?:cup-wide|cup-phone|compare|cart|growth|guide|case|portal|stock|finance|receipt|sites)|hq-five\/(?:case-wide|spec-wide|customer-phone|changes-phone|invite-phone|factory-phone|quote-wide|quote-phone|export-phone|release-phone|recover-phone|direct-phone|sign-phone|handover-phone|inbound-phone|contract-phone|report-small|lost-phone|schedule-phone)|hq-history\/(?:order|expiry|portal-wide|repeat-wide|review-mobile|quote-mobile)|hq-sales\/(?:review-wide|plan-mobile|lookup-mobile)|hq-creative\/(?:review-wide|decision-mobile|breakdown-mobile|active-wide|active-mobile|active-breakdown|outcome-wide|outcome-detail|outcome-pending|campaign-wide|campaign-mobile|campaign-breakdown)|hq-checkout\/(?:cart-mobile|confirm-mobile|receipt-wide|cup-quote-mobile|cup-quote-wide|usage-wide|usage-confirm|usage-saved|usage-input|usage-agree|usage-current|trial-wide|trial-phone))\.png$/
+const images=/^docs\/(?:hq\/(?:cup-wide|cup-phone|compare|cart|growth|guide|case|portal|stock|finance|receipt|sites)|hq-five\/(?:case-wide|spec-wide|customer-phone|changes-phone|invite-phone|factory-phone|quote-wide|quote-phone|export-phone|release-phone|recover-phone|direct-phone|sign-phone|handover-phone|inbound-phone|contract-phone|report-small|lost-phone|reopened-phone|reopened-wide|schedule-phone)|hq-history\/(?:order|expiry|portal-wide|repeat-wide|review-mobile|quote-mobile)|hq-sales\/(?:review-wide|plan-mobile|lookup-mobile)|hq-creative\/(?:review-wide|decision-mobile|breakdown-mobile|active-wide|active-mobile|active-breakdown|outcome-wide|outcome-detail|outcome-pending|campaign-wide|campaign-mobile|campaign-breakdown)|hq-checkout\/(?:cart-mobile|confirm-mobile|receipt-wide|cup-quote-mobile|cup-quote-wide|usage-wide|usage-confirm|usage-saved|usage-input|usage-agree|usage-current|trial-wide|trial-phone))\.png$/
 const changed=files(base,gate)
 for(const file of changed.filter(f=>images.test(f))){
   assert.match(git(['ls-tree',gate,'--',file]),/^100644 blob /)
