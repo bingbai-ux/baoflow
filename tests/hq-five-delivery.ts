@@ -80,8 +80,13 @@ export function directDelivery(page:Page,initial:StaffOrder,company:string,plann
         const button=panel.getByRole('button',{name:'全便の出荷を案件に反映',exact:true})
         await panel.getByRole('checkbox',{name:'他の発注も含む全便の実出荷を確認しました。',exact:true}).check()
         await button.click()
-        await expect(panel.getByRole('status')).toHaveText('記録しました。',{timeout:20000})
+        stage='出荷記録を保存した後の再読込'
+        // The saved notice and the reload status are shown together.
+        await expect(panel.getByRole('status').filter({hasText:/^記録しました。$/})).toBeVisible({timeout:20000})
+        await expect(panel.getByRole('button',{name:'最新に更新',exact:true})).toBeVisible()
+        await expect(panel.getByRole('alert')).toHaveCount(0)
         await expect(button).toHaveCount(0)
+        stage='保存した3便と発注の照合'
         expect(await current()).toMatchObject({id:orderId,deal_id:deal,spec_revision:version,deal_status:'shipped',
           plans:first.plans.map(p=>({id:p.id,quantity:p.quantity,shipping_ref:p.shipping_ref}))})
       }else{
