@@ -736,6 +736,10 @@ test('管理者採用と包装印刷の利用記録を選択発注に限定。�
     const active=await open()
     assert.equal(active(),'unchanged')
     assert.equal(reads,2)
+    for(const row of [assigned.po,assigned.v,assigned.item])Object.assign(row,{capacity_text:'400ml'})
+    assert.equal((await open())(),'held')
+    for(const row of [assigned.po,assigned.v,assigned.item])Object.assign(row,{capacity_text:'350ml'})
+    assert.equal((await open())(),'unchanged')
     assert.equal((await open(null))(),'held')
     latest.surface.version='F2'
     assert.equal((await open())(),'required')

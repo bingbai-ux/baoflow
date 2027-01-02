@@ -33,6 +33,27 @@ test('採用規格と現在の見本を照合。元の形状を使える場合�
   assert.deepEqual(checkMaster(adopted.master).dimensions,checkMaster(current).dimensions)
 })
 
+test('発注と現品に同じ誤記があっても、各仕様の容量と矛盾したら形状を再利用しない',()=>{
+  function compare(prior:string|null,current:string|null){
+    const row=example()
+    Object.assign(row.adopted.order.snapshot,{capacity_text:prior})
+    Object.assign(row.variant,{capacity_text:current})
+    const before=structuredClone(row)
+    const result=compareCupReuse(row.adopted,row.variant,row.current,'matte')
+    assert.deepEqual(row,before)
+    return [result.shape,result.revision,result.reuseBaseModel,result.manufacture]
+  }
+  for(const text of ['350ml','350.0 mL',null])
+    assert.deepEqual(compare(text,text),['same','same',true,false])
+  for(const text of ['400ml','350.5 mL'])
+    assert.deepEqual(compare(text,text),['unknown','unknown',false,false])
+  for(const pair of [['400ml','350ml'],['350ml','400ml']] as const)
+    assert.deepEqual(compare(pair[0],pair[1]),['unknown','replaced',false,false])
+  // No conversion or substitution for a missing value, an estimate or another unit.
+  for(const text of [null,'約400ml','0.35L','400g','400'])
+    assert.deepEqual(compare(text,'350ml'),['same','replaced',false,false])
+})
+
 test('形状と素材を別々に照合。外寸が同じでも巻き口と底、紙厚、坪量、コーティングの違いを検出',()=>{
   type Case=ReturnType<typeof example>
   const changes:[(row:Case)=>void,string,string][]=[

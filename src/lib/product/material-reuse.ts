@@ -41,6 +41,14 @@ function numeric(a:PackageSpec,b:PackageSpec,fields:string[]):Match {
   if(!fields.every(f=>valid(a.fields[f])&&valid(b.fields[f])))return 'unknown'
   return fields.every(f=>a.fields[f]===b.fields[f])?'same':'changed'
 }
+// The cup template records millilitres. The other field is free text and
+// may even describe a weight. Only an explicit single ml value contradicts
+// the number here. Keep the original text comparison for every other case.
+function conflictingCapacity(spec:PackageSpec,value:unknown){
+  if(typeof value!=='string'||typeof spec.fields.capacity!=='number')return false
+  const ml=/^(\d+(?:\.\d+)?)\s*m[lL]$/.exec(value.trim())
+  return ml!==null&&Number(ml[1])!==spec.fields.capacity
+}
 function catalog(check:typeof checkMaster,master:CupRevision|null,revision:string,spec:PackageSpec){
   if(!master?.product||master.product.specRevision!==revision||!same(master.product.specification,spec))return null
   try{
@@ -76,6 +84,8 @@ function compare(check:typeof checkMaster,adopted:Adopted,variant:Current,curren
   if(before&&after)result.processing=same(before,after)?'same':'changed'
   result.drawingPosition=compareText(a.drawing?.position,b.drawing?.position)
   result.shape=numeric(a,b,['capacity','rim','base','height','thickness'])
+  const conflict=conflictingCapacity(a,prior.capacity_text)||conflictingCapacity(b,variant.capacity_text)
+  if(conflict&&result.shape==='same')result.shape='unknown'
   const paper=numeric(a,b,['thickness','basisWeight'])
   const coating=compareText(a.fields.coating,b.fields.coating)
   const material=compareText(prior.material,variant.material)
@@ -107,7 +117,7 @@ function compare(check:typeof checkMaster,adopted:Adopted,variant:Current,curren
     same(master.diagram,current.diagram)&&same(a.drawing,b.drawing)?'same':'replaced'
   if(result.revision==='unknown'){
     if(old.content!==next.content)result.revision='replaced'
-    else if(!missing)result.revision='same'
+    else if(!missing&&!conflict)result.revision='same'
   }
   // Only the unprinted base model. A studio mask, licence or sample decision
   // cannot be recovered from a variant or carried forward by this comparison.
