@@ -15,7 +15,8 @@ const clock='tests/local/hq-stock-close.mjs'
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
 const resume=process.argv.length===3 && process.argv[2]==='--resume'
 const direct=process.argv.length===3 && process.argv[2]==='--direct'
-const versioned=process.argv.length===3 && process.argv[2]==='--partial'
+const reload=process.argv.length===3 && process.argv[2]==='--partial-reload'
+const versioned=reload||process.argv.length===3 && process.argv[2]==='--partial'
 const five=direct||resume||versioned||process.argv.length===3 && process.argv[2]==='--five'
 const ceiling=process.argv.length===3 && process.argv[2]==='--partial-limit'
 const usage=ceiling||five||process.argv.length===3 && process.argv[2]==='--usage'
@@ -342,6 +343,8 @@ if(five){
   example=change(example,"import {leadToProject} from './phase1-leads-flow'",'')+
     '\n'+intake.slice(intake.indexOf('async function leadToProject('))
   partial=splitTransfers(shippingForms(partial,true))
+  if(reload)partial=change(partial,"index,planned,actorId:sessions.get(part)?.user.id,",
+    "index,planned,actorId:sessions.get(part)?.user.id,reloadAfterSave:index===1 && part==='export' && kind==='china_received',")
   example=change(example,"    await view(detail+'/production?order='+orderId)",`    const {openSupply}=await import('../hq-five-stock-entry')
     await openSupply(page,dealId,orderId)`)
   example=change(example,`      await view('/portal?tab=stock')

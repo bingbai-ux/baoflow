@@ -13,8 +13,9 @@ const actions=`
     window.reads++
     if(orderId!=='PO-A')throw Error('unrelated order')
     if(['read-failed','staff-changed'].includes(scenario)&&window.reads===2)throw Error('no reply')
-    if(scenario==='revoked'&&window.reads>1)return {error:'対象の便または権限を確認できません。'}
-    const plans=['D-01','D-02'].filter(id=>!(scenario==='removed'&&window.reads>1&&id==='D-02')).map(id=>{
+    if(window.change==='revoked'||(scenario==='revoked'&&window.reads>1))return {error:'対象の便または権限を確認できません。'}
+    const removed=window.change==='removed'||(scenario==='removed'&&window.reads>1)
+    const plans=['D-01','D-02'].filter(id=>!(removed&&id==='D-02')).map(id=>{
       const reports=[{kind:'factory_dispatched',occurred_at:'2026-11-01T10:00:00+09:00'}]
       const recorded=window.recorded===id
       if(staff)reports.push({kind:'carrier_delivered',occurred_at:'2026-11-03T13:01:07+09:00'})
@@ -140,21 +141,24 @@ async function exercise(browser,width,scenario,entry=null,change=null) {
         await render(recorded,change)
         for(const count of [1,2]){
           await page.waitForFunction(n=>window.reads===n,count)
-          await expect(alert).toContainText('保留')
+          await expect(alert).toContainText(change==='revoked'?'対象の便または権限を確認できません。':'保留')
           await expect(saved).toHaveCount(0)
           await expect(page.locator('form input:enabled,form button:enabled')).toHaveCount(0)
           if(change){
             await expect(select).toHaveCount(0)
             await expect(page.locator('h3')).toHaveCount(0)
+            await expect(page.locator('fieldset')).toHaveCount(0)
           }else{
             await expect(select).toHaveValue('D-02')
             await expect(select).toBeDisabled()
+            await expect(page.getByRole('heading',{level:3,name:/^D-02・/})).toBeVisible()
+            await expect(page.getByRole('heading',{level:3,name:/^D-01・/})).toHaveCount(0)
             assert.equal(await select.locator('option').first().textContent(),unchanged)
           }
           assert.deepEqual(await page.evaluate(()=>[window.saves.length,window.lookups.length,history.state]),
             [0,0,previous.state])
           assert.equal(page.url(),url)
-          if(count===1)await button('履歴を読み直す').click()
+          if(count===1)await button(change==='revoked'?'再読込':'履歴を読み直す').click()
         }
         assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true)
         assert.deepEqual(errors,[])
@@ -215,7 +219,7 @@ test('the selected plan survives a read, unrelated success clears, lost replies 
       await t.test(width+' '+scenario,()=>exercise(browser,width,scenario))
     for (const width of [320,390,1280]) for(const entry of ['D-01','D-02']) for(const scenario of ['before','after'])
       await t.test(width+' reload '+entry+' '+scenario,()=>exercise(browser,width,scenario,entry))
-    for(const change of ['reassigned','edition'])
+    for(const change of ['reassigned','edition','revoked','removed'])
       await t.test('reload held '+change,()=>exercise(browser,390,'after','D-01',change))
   } finally {await browser.close()}
 })

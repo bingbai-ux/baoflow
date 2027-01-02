@@ -69,6 +69,7 @@ type Report = {
 }
 type Assigned = {
   mode?: ShipmentMode,
+  reloadAfterSave?: boolean,
   index: number, planned: readonly DeliveryPlan[], actorId: string | undefined,
   records: () => Promise<Report[] | null>
 }
@@ -124,16 +125,25 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
     if (new URL(page.url()).origin !== origin) throw Error('専用環境外')
     stage = '担当便の選択'
     const list = '/logistics/shipments'
-    const path = `${list}/${orderId}?plan=${plan.id}`
+    const lost = assigned?.reloadAfterSave === true
+    if (lost && (assigned.index !== 1 || actor !== 'export' || kind !== 'china_received' ||
+        assigned.mode === 'direct' || page.viewportSize()?.width !== 390)) throw Error()
+    const entry = lost ? assigned.planned[0] : plan
+    const path = `${list}/${orderId}?plan=${entry.id}`
     await expect(page).toHaveURL(origin + list)
     const finish=measureTask(page,actor+'-'+kind+(assigned?'-'+(assigned.index+1):''))
-    const link = page.locator(`a.partner-order[href="${path}"]`).filter({ hasText: plan.shipping_ref })
-    await expect(link).toContainText('・ ' + plan.quantity + '個')
+    const link = page.locator(`a.partner-order[href="${path}"]`).filter({ hasText: entry.shipping_ref })
+    await expect(link).toContainText('・ ' + entry.quantity + '個')
     await checkShipmentWidth(link)
     await link.click()
     await expect(page).toHaveURL(origin + path)
     const view = page.getByRole('region', { name: '担当便の進み方', exact: true })
     const selected = view.getByLabel('便を選択')
+    if (lost) {
+      await expect(selected).toHaveValue(entry.id)
+      await selected.selectOption(plan.id)
+      await expect(page).toHaveURL(origin+path)
+    }
     await expect(selected).toHaveValue(plan.id)
     await expect(view.getByRole('heading').filter({ hasText: plan.shipping_ref }))
       .toContainText(plan.shipping_ref + '・' + plan.quantity + '個・' + plan.cartons + '箱 ／ 船便')
@@ -183,8 +193,44 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
       .evaluate(node=>new Date((node as HTMLInputElement).value).getTime())
     if(actualTime!==when || !await page.evaluate(at=>at<=Date.now(),when))throw Error()
     submitted={reference,when}
-    await form.getByRole('button', { name: title + 'を記録', exact: true }).click()
-    await expect(view.getByRole('status').filter({hasText:'記録しました。'})).toBeVisible({timeout:15000})
+    if (lost) {
+      stage = '第2便の記録後に応答だけを失う'
+      // One request to the exact local page, with neither retries nor redirects.
+      // The browser receives no result. Never read or replay a request body.
+      const local = (url:URL) => url.href === origin+path
+      let forwarded=false
+      await page.route(local,async route=>{
+        try {
+          if (route.request().method()==='POST' && route.request().resourceType()==='fetch') {
+            const response=await route.fetch({maxRetries:0,maxRedirects:0})
+            forwarded=response.ok()
+            await response.dispose()
+          }
+        } finally { await route.abort('failed') }
+      },{times:1})
+      await button.click()
+      await expect(view.getByRole('alert')).toContainText('保存結果は未確認です。',{timeout:15000})
+      expect(forwarded).toBe(true)
+      const original=await reports(assigned,actor,kind,2)
+      expect(original.slice(0,1)).toEqual(prior)
+      if (original[1].reference!==reference || Date.parse(original[1].occurred_at)!==when) throw Error()
+      stage='第1便のリンクを再読込しても第2便を保留'
+      await page.reload()
+      for (const readAgain of [false,true]) {
+        if (readAgain) await view.getByRole('button',{name:'履歴を読み直す',exact:true}).click()
+        await expect(view.getByRole('alert')).toContainText('元の受付は未確認です。再入力は保留中です。')
+        await expect(page).toHaveURL(origin+path)
+        await expect(selected).toHaveValue(plan.id)
+        await expect(selected).toBeDisabled()
+        await expect(view.getByRole('heading',{level:3})).toContainText(plan.shipping_ref+'・')
+        await expect(view.locator('form :enabled')).toHaveCount(0)
+        await expect(view.getByRole('status').filter({hasText:'記録しました。'})).toHaveCount(0)
+        expect(await reports(assigned,actor,kind,2)).toEqual(original)
+      }
+    } else {
+      await button.click()
+      await expect(view.getByRole('status').filter({hasText:'記録しました。'})).toBeVisible({timeout:15000})
+    }
 
     stage = '保存した便の選択状態'
     await expect(selected).toHaveValue(plan.id)
@@ -208,6 +254,7 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
     }
     stage = '履歴の横幅'
     await checkShipmentWidth(view)
+    if (lost) console.log('PASS HQ reload / export phone link 1 selected 2 saved once, 1 unchanged, 2 held after refresh and history, same proof')
     stage = '画面操作数'
     await finish()
   } catch {
