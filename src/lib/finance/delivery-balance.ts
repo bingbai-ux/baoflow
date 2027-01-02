@@ -616,9 +616,9 @@ function submittedBooking(input:CreateInboundInput,dealId:string,orderId:string)
     Array.isArray(lines) && lines.length===1,reason)
   const [line]=lines
   check(Object.keys(line).every(k=>['item_id','item_name','quantity_unit','expected_quantity','expected_cartons'].includes(k)) &&
-    (line.item_id===null || id(line.item_id) && stockId.test(line.item_id)) && id(line.item_name) &&
+    (line.item_id==null || id(line.item_id) && stockId.test(line.item_id)) && id(line.item_name) &&
     id(line.quantity_unit) && isQuantityUnit(line.quantity_unit) && isInventoryInteger(line.expected_quantity,1) &&
-    isInventoryInteger(line.expected_cartons,1),reason)
+    (line.expected_cartons==null || isInventoryInteger(line.expected_cartons,0)),reason)
   // 20261231092000 stores SHA-256 of jsonb_strip_nulls(p_input)::text.
   // The allowlist above has only ASCII keys, strings, integer counts
   // and one array with one object. This is NOT a general jsonb encoder.
@@ -653,21 +653,24 @@ async function inboundReceipt(db:SupabaseClient,dealId:string,orderId:string,req
     const {line,link}=matches[0]
     check(!full || line.planned===0,reason)
     const period=periodFor(previousDay(todayInJapan()))
-    check(period.observedAt,reason)
+    const observedAt=period.observedAt
+    check(observedAt,reason)
     const verify=async()=>{
       if(!original)return null
       check(!full && original.client===ref.clientId && original.unit===line.unit,reason)
-      const {data,error}=await db.from('inbound_shipments').select('id,source_input_digest')
+      const {data,error}=await db.from('inbound_shipments').select('id,source_input_digest,status,updated_at')
         .eq('purchase_order_id',orderId).eq('deal_id',dealId).eq('client_id',ref.clientId)
         .eq('source_request_key',requestKey).eq('created_by',link.actor).single()
-      check(!error && data && data.source_input_digest===original.digest && id(data.id),reason)
-      return data.id
+      check(!error && data && data.source_input_digest===original.digest && id(data.id) &&
+        (data.status==='in_transit' || data.status==='received') && id(data.updated_at) &&
+        instantNs(data.updated_at)<=instantNs(observedAt),reason)
+      return {id:data.id,status:data.status,updatedAt:data.updated_at}
     }
     const expected=await verify()
     const receipt=await readBookedReceipt(db,{deal:ref.dealId,client:ref.clientId},
-      {...link,ordered:line.ordered},period.observedAt,recheck,requestKey)
-    if(original)check(receipt.shipmentId===expected && receipt.expectedQuantity===original.quantity &&
-      await verify()===expected,reason)
+      {...link,ordered:line.ordered},observedAt,recheck,requestKey)
+    if(original)check(expected && receipt.shipmentId===expected.id && receipt.status===expected.status &&
+      receipt.expectedQuantity===original.quantity && stableSnapshot(await verify())===stableSnapshot(expected),reason)
     check(todayInJapan()===period.asOf,reason)
     return {state:'read',canResend:false,orderId,unit:line.unit,...receipt} as const
   },'inbound')

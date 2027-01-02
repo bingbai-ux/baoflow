@@ -449,17 +449,37 @@ test('分納受付の原文照合 | 同じ受付・宛先・内容だけを読�
   const plan={...cancelled,id:shipmentId,created_by:actor,source_request_key:key,status:'in_transit',
     updated_at:received+'T12:00:00Z',source_input_digest:'\\x'+createHash('sha256').update(original,'utf8').digest('hex'),
     inbound_shipment_items:[{...cancelled.inbound_shipment_items[0],...line,id:lineId,shipment_id:shipmentId}]}
-  const run=async(submitted=input,change:Record<string,unknown>={})=>{
+  const run=async(submitted:Parameters<typeof readSubmittedInboundReceipt>[3]=input,change:Record<string,unknown>={},hook?:Hook)=>{
     const source={...data,inbound_shipments:[{...plan,...change}]}
-    const {db,requests}=local(source,undefined,actor)
+    const {db,requests}=local(source,hook,actor)
     const result=await readSubmittedInboundReceipt(db,ref.dealId,orderId,submitted)
     assert.ok(requests.every(r=>r.method==='GET'))
     if(result.state==='read')assert.ok(requests.some(r=>r.table==='inbound_shipments'&&r.fields.includes('source_input_digest')))
     return result
   }
   const held={state:'held',canResend:false}
-  assert.deepEqual(await run(),{state:'read',original:'matched',canResend:false,orderId,shipmentId,lineId,
-    status:'in_transit',unit:'個',expectedQuantity:20,receivedQuantity:null})
+  const matched={state:'read',original:'matched',canResend:false,orderId,shipmentId,lineId,
+    status:'in_transit',unit:'個',expectedQuantity:20,receivedQuantity:null}
+  assert.deepEqual(await run(),matched)
+  for(const change of [{status:'cancelled'},{status:'received'},{updated_at:received+'T12:00:01Z'}]){
+    let last=false
+    const actual=await run(input,{},(table,n,rows)=>{
+      if(table==='inbound_shipments' && n===4){
+        rows[0]={...plan,...change}
+        last=true
+      }
+    })
+    assert.ok(last)
+    assert.deepEqual(actual,held)
+  }
+  // A missing carton count is not a submitted count of zero.
+  for(const count of [null,0]){
+    const json=original.replace('"expected_cartons": 1, ',count===null?'':'"expected_cartons": 0, ')
+    const saved={source_input_digest:'\\x'+createHash('sha256').update(json,'utf8').digest('hex')}
+    const submitted=(n:number|null)=>({...input,lines:[{...line,expected_cartons:n}]})
+    assert.deepEqual(await run(submitted(count),saved),matched)
+    assert.deepEqual(await run(submitted(count===0?null:0),saved),held)
+  }
   assert.deepEqual(await run({...input,lines:[{...line,expected_cartons:2}]}),held)
   assert.deepEqual(await run({...input,client_id:uuid(94)}),held)
   for(const change of [{status:'cancelled'},{created_by:uuid(33)},{source_input_digest:null}])
