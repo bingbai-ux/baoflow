@@ -70,6 +70,7 @@ type Report = {
 type Assigned = {
   mode?: ShipmentMode,
   reloadAfterSave?: boolean,
+  reloadBeforeSave?: boolean,
   index: number, planned: readonly DeliveryPlan[], actorId: string | undefined,
   records: () => Promise<Report[] | null>
 }
@@ -101,6 +102,7 @@ export async function recordShipment(
       !uuid.test(orderId) || (!assigned && !matchesShipment(plan,0,'split')))
     throw Error('専用環境の合成便と担当区間を確認できません')
   if (assigned) {
+    if (assigned.reloadBeforeSave && assigned.reloadAfterSave) throw Error('保存前と保存後は同時に指定できません')
     const {planned,index,actorId,mode='split'} = assigned
     if (!actorId || !uuid.test(actorId) || !matchesShipment(plan,index,mode) || !matchesShipmentSet(planned,mode) ||
         planned[index].id !== plan.id || planned[index].shipping_ref !== plan.shipping_ref ||
@@ -125,7 +127,8 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
     if (new URL(page.url()).origin !== origin) throw Error('専用環境外')
     stage = '担当便の選択'
     const list = '/logistics/shipments'
-    const lost = assigned?.reloadAfterSave === true
+    const before = assigned?.reloadBeforeSave === true
+    const lost = assigned && (before || assigned.reloadAfterSave === true)
     if (lost && (assigned.index !== 1 || actor !== 'export' || kind !== 'china_received' ||
         assigned.mode === 'direct' || page.viewportSize()?.width !== 390)) throw Error()
     const entry = lost ? assigned.planned[0] : plan
@@ -194,26 +197,35 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
     if(actualTime!==when || !await page.evaluate(at=>at<=Date.now(),when))throw Error()
     submitted={reference,when}
     if (lost) {
-      stage = '第2便の記録後に応答だけを失う'
+      stage = before ? '第2便の記録を送信前に中断' : '第2便の記録後に応答だけを失う'
       // One request to the exact local page, with neither retries nor redirects.
       // The browser receives no result. Never read or replay a request body.
       const local = (url:URL) => url.href === origin+path
-      let forwarded=false
+      let attempts=0,post=false,forwarded=false
       await page.route(local,async route=>{
         try {
-          if (route.request().method()==='POST' && route.request().resourceType()==='fetch') {
+          attempts++
+          post=route.request().method()==='POST' && route.request().resourceType()==='fetch'
+          if (post && !before) {
             const response=await route.fetch({maxRetries:0,maxRedirects:0})
             forwarded=response.ok()
             await response.dispose()
           }
         } finally { await route.abort('failed') }
-      },{times:1})
-      await button.click()
-      await expect(view.getByRole('alert')).toContainText('保存結果は未確認です。',{timeout:15000})
-      expect(forwarded).toBe(true)
-      const original=await reports(assigned,actor,kind,2)
+      },before ? {} : {times:1})
+      try {
+        await button.click()
+        await expect(view.getByRole('alert')).toContainText('保存結果は未確認です。',{timeout:15000})
+      } finally {
+        // Block any repeat attempt until the hold appears. Release for history reads only.
+        if (before) await page.unroute(local)
+      }
+      expect(attempts).toBe(1)
+      expect(post).toBe(true)
+      expect(forwarded).toBe(!before)
+      const original=await reports(assigned,actor,kind,before?1:2)
       expect(original.slice(0,1)).toEqual(prior)
-      if (original[1].reference!==reference || Date.parse(original[1].occurred_at)!==when) throw Error()
+      if (!before && (original[1].reference!==reference || Date.parse(original[1].occurred_at)!==when)) throw Error()
       stage='第1便のリンクを再読込しても第2便を保留'
       await page.reload()
       for (const readAgain of [false,true]) {
@@ -235,7 +247,15 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
         await expect(view.locator('form :enabled')).toHaveCount(0)
         await expect(view.getByRole('status').filter({hasText:'記録しました。'})).toHaveCount(0)
         stage=phase+'の原本不変'
-        expect(await reports(assigned,actor,kind,2)).toEqual(original)
+        expect(await reports(assigned,actor,kind,original.length)).toEqual(original)
+        if (before) await expect(view.getByText(reference,{exact:true})).toHaveCount(0)
+      }
+      if (before) {
+        stage='保留中の横幅と画面操作数'
+        await checkShipmentWidth(view)
+        await finish()
+        console.log('PASS HQ reload / export phone link 1 selected 2 blocked before save, 1 unchanged, 2 held after refresh and history')
+        return
       }
     } else {
       await button.click()

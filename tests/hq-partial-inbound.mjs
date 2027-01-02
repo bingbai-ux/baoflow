@@ -251,7 +251,7 @@ export async function partialCeiling({staff,actorId,dealId,company,orderId,agree
 
 // Separate isolated fixture. A short receipt fixes the actual units, not the
 // box count or the quantity reserved on the purchase. Never submit W02 here.
-export async function partialShort({staff,actorId,dealId,company,orderId,agreementId,quoteId,afterRecord}){
+export async function partialShort({staff,actorId,dealId,company,orderId,agreementId,quoteId,afterRecord,cancel=false}){
   check(new URL(staff.supabaseUrl).href==='http://127.0.0.1:56081/' && typeof afterRecord==='function',
     'isolated short receipt fixture')
   install()
@@ -288,12 +288,51 @@ export async function partialShort({staff,actorId,dealId,company,orderId,agreeme
       line.expected_quantity===20 && line.expected_cartons===1,'planned units and carton')
     return {header:data,line}
   }
-  const receipt=await booking.submit()
+  // Resolve the first attempt by its exact receipt even if the immediate
+  // result was held. Do not send a second registration or adjust a clock.
+  const result=await booking.submit()
+  const returned=Date.now()
   const planned=await original()
-  check(receipt.state==='read' && receipt.original==='matched' && !receipt.canResend &&
-    receipt.shipmentId===planned.header.id && receipt.lineId===planned.line.id &&
-    receipt.status==='in_transit' && receipt.expectedQuantity===20 && receipt.receivedQuantity===null &&
+  const receipt=await booking.lookup()
+  check(receipt.state==='read' && receipt.original==='matched' && !receipt.canResend,'W01 original after recorded time')
+  check(receipt.shipmentId===planned.header.id && receipt.lineId===planned.line.id,'W01 shipment and line')
+  check(receipt.status==='in_transit' && receipt.expectedQuantity===20 && receipt.receivedQuantity===null &&
     planned.line.item_id===null && planned.line.received_cartons===null,'unposted W01')
+  check(same(result,receipt)||same(result,held),'first response agrees or was explicitly held')
+  console.log('PASS HQ W01 / initial',result.state,'recorded minus returned ms',
+    Date.parse(planned.header.updated_at)-returned,'original read once after recorded time')
+  check(typeof cancel==='boolean','explicit cancellation case')
+  if(cancel){
+    async function unposted(cancelled){
+      const {header,line}=await original()
+      const status=cancelled?'cancelled':'in_transit',booked=cancelled?0:20
+      check(same(header,{...planned.header,status,updated_at:header.updated_at}) &&
+        header.received_by===null && header.received_at===null && line.received_quantity===null &&
+        line.received_cartons===null && line.item_id===null,'only W01, same original line and no receipt')
+      const items=await staff.from('inventory_items').select('id',{count:'exact',head:true})
+        .eq('deal_id',dealId).eq('client_id',company)
+      const postings=await staff.from('inventory_transactions').select('id',{count:'exact',head:true}).eq('deal_id',dealId)
+      check(!items.error && items.count===0 && !postings.error && postings.count===0,'no stock or ledger posting')
+      const quantity=await readPurchaseInboundAllocation(staff,dealId,orderId)
+      const qc=await readInboundQuality(staff,qualityKey)
+      check(same(quantity,{state:'read',orderId,unit:'個',ordered:100,directPlanned:60,
+        inboundBooked:booked,unallocated:40-booked}) && qc.state==='read' && qc.current && qc.approved===100 &&
+        qc.reserved===60+booked && qc.available===40-booked && qc.evidence===input.partial.quality,
+        'same approved edition and only active reservations')
+      return {header,quantity,qc}
+    }
+    await unposted(false)
+    const cancelledRow=await staff.from('inbound_shipments').update({status:'cancelled'})
+      .eq('id',receipt.shipmentId).eq('status','in_transit').select('id').single()
+    check(!cancelledRow.error && cancelledRow.data?.id===receipt.shipmentId,'cancel only the original unposted W01')
+    const cancelled=await unposted(true)
+    check(same(await booking.lookup(),held) && same(await booking.postedFirst(),held),
+      'cancelled receipt cannot be reused or handed off')
+    const next=await readCartonSelection(staff,dealId,orderId,readPackingCheck,readInboundQuality)
+    check(same(next,{state:'held'}) && same(await unposted(true),cancelled),'no replacement or next carton')
+    console.log('PASS HQ isolated cancellation / W01 cancelled before receipt, no stock, only direct 60 reserved, W02 held')
+    return
+  }
   const posted=await staff.rpc('receive_inbound_shipment_atomic',{p_shipment_id:receipt.shipmentId,
     p_received:[{line_id:receipt.lineId,quantity_unit:'個',received_quantity:19,received_cartons:null}]})
   check(!posted.error && posted.data?.success,'post 19 units without carton evidence')

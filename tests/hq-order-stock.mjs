@@ -134,10 +134,10 @@ export async function verifyPartialLimit({staff,colleague,client,foreign,...sele
   return partialCeiling({staff,actorId:actors.get(staff),...selection,afterRecord})
 }
 
-export async function verifyPartialShort({staff,colleague,client,foreign,dealId,company,orderId,agreementId,quoteId}){
+export async function verifyPartialShort({staff,colleague,client,foreign,...selection}){
   const actors=await isolatedActors([staff,colleague,client,foreign])
   const {partialShort}=await import('./hq-partial-inbound.mjs')
-  return partialShort({staff,actorId:actors.get(staff),dealId,company,orderId,agreementId,quoteId,afterRecord})
+  return partialShort({...selection,staff,actorId:actors.get(staff),afterRecord})
 }
 
 async function isolatedStock({staff,colleague,client,foreign,company,dealId,agreementId,today}){

@@ -15,12 +15,14 @@ const clock='tests/local/hq-stock-close.mjs'
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
 const resume=process.argv.length===3 && process.argv[2]==='--resume'
 const direct=process.argv.length===3 && process.argv[2]==='--direct'
-const handback=process.argv.length===3 && process.argv[2]==='--partial-return'
+const unsaved=process.argv.length===3 && process.argv[2]==='--partial-unsaved'
+const handback=unsaved||process.argv.length===3 && process.argv[2]==='--partial-return'
 const reload=handback||process.argv.length===3 && process.argv[2]==='--partial-reload'
 const versioned=reload||process.argv.length===3 && process.argv[2]==='--partial'
 const five=direct||resume||versioned||process.argv.length===3 && process.argv[2]==='--five'
 const ceiling=process.argv.length===3 && process.argv[2]==='--partial-limit'
-const short=process.argv.length===3 && process.argv[2]==='--partial-short'
+const cancel=process.argv.length===3 && process.argv[2]==='--partial-cancel'
+const short=cancel||process.argv.length===3 && process.argv[2]==='--partial-short'
 const usage=ceiling||short||five||process.argv.length===3 && process.argv[2]==='--usage'
 const trial=process.argv.length===3 && process.argv[2]==='--trial'
 const business=usage||trial||process.argv.length===3 && process.argv[2]==='--business'
@@ -175,13 +177,14 @@ if(short||ceiling){
   const workdir=process.cwd()
   try{
     process.chdir(resolve(testInfo.file,'../../..'))
-    await ${verify}({staff,colleague,client,foreign,dealId,company,orderId,
+    await ${verify}({staff,colleague,client,foreign,dealId,company,orderId,${cancel?'cancel:true,':''}
       agreementId:contract.id,quoteId:quote.id})
   }finally{process.chdir(workdir)}
   verifyRender()
 })
 `
   example=change(example,'紙カップ100個の直送と保管を分け、再検収、確保、出庫と残数を照合する',
+    cancel?'直送60個、未受領の倉庫予定20個を取り消し、再利用せずに保留する':
     short?'工場検品100個、最初の倉庫予定20個に対し実入庫19個で次便を保留する':
     '工場検品92個、直送60個の同じ発注で倉庫予定20個の二重割当と自動減数を拒否する')
 }
@@ -352,7 +355,7 @@ if(five){
     '\n'+intake.slice(intake.indexOf('async function leadToProject('))
   partial=splitTransfers(shippingForms(partial,true))
   if(reload)partial=change(partial,"index,planned,actorId:sessions.get(part)?.user.id,",
-    "index,planned,actorId:sessions.get(part)?.user.id,reloadAfterSave:index===1 && part==='export' && kind==='china_received',")
+    "index,planned,actorId:sessions.get(part)?.user.id,"+(unsaved?'reloadBeforeSave':'reloadAfterSave')+":index===1 && part==='export' && kind==='china_received',")
   example=change(example,"    await view(detail+'/production?order='+orderId)",`    const {openSupply}=await import('../hq-five-stock-entry')
     await openSupply(page,dealId,orderId)`)
   example=change(example,`      await view('/portal?tab=stock')
@@ -535,13 +538,14 @@ if(handback){
   partial=change(partial,event,event+`
     if(index===1){
       const {observeDeliveryHold}=await import('../hq-five-return')
-      await observeDeliveryHold(page,role,initial,company.client_id,planned,current)
+      await observeDeliveryHold(page,role,initial,company.client_id,planned,current,${!unsaved})
       return 'observed-hold'
     }`)
   const prefix=before(example,'  await runFulfillmentFlow({orderId,admin,staff,client,factory,page})')
   const footer=before(example,'async function leadToProject(').length
   if(footer<=prefix.length)throw Error('Review return to the assigned shipment')
   example=change(prefix,'紙カップ100個の直送と保管を分け、再検収、確保、出庫と残数を照合する',
+    unsaved?'第2便を保存する前に通信が切れた場合の営業と輸出担当を照合し、再入力はしない':
     '第2便の受領応答が消えた後で営業と輸出担当の通常入口を照合し、次の記録前に止める')+`
   expect(await runFulfillmentFlow({orderId,admin,staff,client,factory,page})).toBe('observed-hold')
   verifyRender()

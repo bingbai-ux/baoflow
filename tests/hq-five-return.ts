@@ -11,10 +11,15 @@ const list='/logistics/shipments'
 const result=/保存結果は未確認|運営の配送担当に確認|元の受付は未確認|再入力は保留中/
 const progress=(tab:Page)=>tab.getByRole('region',{name:'担当便の進み方',exact:true})
 
-async function checkReport(view:Locator,reference:string){
+async function checkReport(view:Locator,reference:string|undefined){
   const page=view.page()
   const history=view.locator('details').filter({has:page.locator('summary').filter({hasText:'確認した実績'})})
   await history.locator('summary').click()
+  if(!reference){
+    await expect(history.locator('ol')).toBeVisible()
+    await expect(history.locator('li').filter({hasText:' ／ 中国物流拠点で受領'})).toHaveCount(0)
+    return
+  }
   const report=history.locator('li').filter({has:page.getByText(reference,{exact:true})})
   await expect(report).toBeVisible()
   await expect(report).toContainText(' ／ 中国物流拠点で受領')
@@ -23,7 +28,7 @@ async function checkReport(view:Locator,reference:string){
 // Observe the limits of the current route. A known case and reference are
 // test oracles, never evidence of a handoff to staff or authority to resume.
 export async function observeDeliveryHold(page:Page,role:(name:string,destination:Page)=>Promise<void>,
-  initial:StaffOrder,company:string,planned:readonly DeliveryPlan[],current:()=>Promise<StaffOrder>){
+  initial:StaffOrder,company:string,planned:readonly DeliveryPlan[],current:()=>Promise<StaffOrder>,saved:boolean){
   const browser=page.context().browser()
   if(!browser)throw Error('独立した確認画面が必要です')
   let stage='確認先の隔離'
@@ -40,9 +45,9 @@ export async function observeDeliveryHold(page:Page,role:(name:string,destinatio
     const target=before.plans[1]
     const records=target.reports.filter(r=>r.kind==='china_received')
     const reference=records[0]?.reference
-    if(records.length!==1||!reference||!/^REF-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(reference)||
-      target.reports.some(r=>r.kind==='export_cleared')||
-      before.plans.some(p=>p!==target&&p.reports.some(r=>r.reference===reference)))throw Error()
+    if(typeof saved!=='boolean'||records.length!==(saved?1:0)||target.reports.some(r=>r.kind==='export_cleared'))throw Error()
+    if(saved&&(!reference||!/^REF-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(reference)||
+      before.plans.some(p=>p!==target&&p.reports.some(r=>r.reference===reference))))throw Error()
     const held=async()=>{
       const view=progress(page)
       await expect(page).toHaveURL(origin+list+'/'+initial.id+'?plan='+planned[0].id)
@@ -69,7 +74,7 @@ export async function observeDeliveryHold(page:Page,role:(name:string,destinatio
     await expect(panel).not.toContainText(result)
     await finish()
     await held()
-    console.log('PASS HQ handback / staff opened known case, default plan',position,'same ref, no matching hold text in table or panel')
+    console.log('PASS HQ handback / staff opened known case, default plan',position,saved?'same ref':'no receipt', 'no matching hold text in table or panel')
 
     // Deliberately sign in again through the normal form. The original
     // phone remains on its own page with an independent session.
@@ -91,14 +96,18 @@ export async function observeDeliveryHold(page:Page,role:(name:string,destinatio
     await checkReport(fresh,reference)
     stage='再訪時の保留と次の操作の表示'
     await expect(fresh).not.toContainText(result)
-    await expect(fresh.getByRole('button',{name:'中国物流拠点で受領を記録',exact:true})).toHaveCount(0)
-    await expect(fresh.getByRole('button',{name:'輸出許可を記録',exact:true})).toBeEnabled()
+    const receive=fresh.getByRole('button',{name:'中国物流拠点で受領を記録',exact:true})
+    const clearance=fresh.getByRole('button',{name:'輸出許可を記録',exact:true})
+    // Observe availability. Never enter data or submit from this session.
+    await expect(saved?receive:clearance).toHaveCount(0)
+    await expect(saved?clearance:receive).toBeEnabled()
     await again()
     check()
     stage='元画面の保留と3便の原本不変'
     await withShipmentViewport(page,true,held)
     expect((await current()).plans).toEqual(before.plans)
-    console.log('PASS HQ handback / fresh export same ref, no receipt re-entry, clearance form enabled, original still held, 3 plans unchanged, no release')
+    console.log('PASS HQ handback / fresh export',saved?'same ref, clearance enabled':'no receipt, entry enabled',
+      'original still held, 3 plans unchanged, no release')
   }catch{throw Error('合成の第2便を照合できません。'+stage)}
   finally{await desk.close()}
 }
