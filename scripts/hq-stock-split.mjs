@@ -13,7 +13,8 @@ const leads='tests/local/phase1-leads-flow.ts',freight='tests/local/phase1-freig
 const file='tests/local/hq-stock-split.spec.ts',delivery='tests/local/hq-stock-delivery.ts'
 const clock='tests/local/hq-stock-close.mjs'
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
-const five=process.argv.length===3 && process.argv[2]==='--five'
+const resume=process.argv.length===3 && process.argv[2]==='--resume'
+const five=resume||process.argv.length===3 && process.argv[2]==='--five'
 const usage=five||process.argv.length===3 && process.argv[2]==='--usage'
 const trial=process.argv.length===3 && process.argv[2]==='--trial'
 const business=usage||trial||process.argv.length===3 && process.argv[2]==='--business'
@@ -331,6 +332,47 @@ if(five){
   partial=change(partial,'import { createHash, randomUUID as uuid }','import { randomUUID as uuid }')
   partial=change(partial,"    ()=>checked(factory.rpc('factory_qc_context',{p_order_id:orderId})))",
     "    ()=>checked(factory.rpc('factory_qc_context',{p_order_id:orderId})),'uploaded')")
+}
+// Resume at the login page opened by the contract. A second case exercises
+// the same amount and title family. Stop at the buyer's pending report.
+if(resume){
+  const menu="  await role('client')\n  await page.setViewportSize({width:360,height:800})\n  const {fivePortal}="
+  const first='  const poArgs=',last='  const report=await pay.report(1394)',tail='async function leadToProject('
+  let prefix=before(example,menu)
+  prefix=change(prefix,'紙カップ100個の直送と保管を分け、再検収、確保、出庫と残数を照合する',
+    '契約からログインし、同額の2案件から対象の見積を承認して前金を申告する')
+  prefix=change(prefix,'  await guest.close()','  // Keep the recipient on the original sign-in screen.')
+  const enter="  await buyerPage.getByRole('link',{name:'顧客ポータルで支払条件を確認'}).press('Enter')"
+  prefix=change(prefix,enter,`  await expect(buyerPage.getByText('番号 '+contract.snapshot.invoice_number+' ・ 発行日',{exact:false})).toBeVisible()
+${enter}`)
+  const start=before(example,first).length,end=before(example,last).length+last.length,footer=before(example,tail).length
+  if(start<=prefix.length||end<=start||footer<=end)throw Error('Check the signed quote boundary')
+  let answer=example.slice(start,end)
+  answer=change(answer,'approveQuote(page,approved,','approveQuote(buyerPage,approved,')
+  answer=change(answer,'revision:contract.snapshot.revision,quoteId:quote.id}', 'revision:contract.snapshot.revision,quoteId:quote.id,pendingQuotes:2}')
+  const invoice=before(answer,'  const inv={packet_id:invoice.id}').length
+  const billing=before(answer,'  await portal.billing()').length
+  if(invoice<=billing)throw Error('Check the signed billing boundary')
+  answer=change(answer,answer.slice(billing,invoice),'  await check.toInvoice(invoice.id)\n')
+  answer=change(answer,'paymentFlow(page,role,dealId,invoice.id,','paymentFlow(buyerPage,role,dealId,invoice.id,')
+  example=prefix+`  const {prepareOtherQuote}=await import('../hq-pair-agreement.mjs')
+  const {watchOtherQuote}=await import('../hq-five-resume')
+  const other=await prepareOtherQuote({staff,client,external,supplier,company,dealId,cup,issuer,sellerId:issued.id,date,uuid})
+  const actorId=sessions.get('client')?.user.id
+  const check=await watchOtherQuote(buyerPage,staff,client,{company,actorId,dealId,signed,invoiceNumber:contract.snapshot.invoice_number,other})
+  await buyerPage.setViewportSize({width:390,height:844})
+  await access.continueBuyer(buyerPage,actorId,company)
+  await observeDesk(buyerPage)
+${answer}
+  await check.verify(report.report_id,invoice.id)
+  await width(buyerPage)
+  buyerCheck()
+  await guest.close()
+  verifyRender()
+  console.log('PASS HQ matched original contract / second of two equal quotes, answered edition reopened, one pending 1394, other unchanged')
+})
+
+`+example.slice(footer)
 }
 const generated=[[delivery,partial],[file,example],[clock,closedReader],...helpers]
 for(const [path,content] of generated)transformSync(content,{sourcefile:path,loader:'ts',logLevel:'silent'})

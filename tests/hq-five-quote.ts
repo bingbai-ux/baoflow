@@ -6,11 +6,12 @@ import {limitDesk} from './hq-five-login'
 const origin='http://127.0.0.1:3200'
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/
 type Answer={packet_id:string;decision:string;note:string}
-type Scope={company:string;dealId:string;actorId:string|undefined;offerId:string;agreementId:string;revision:string;quoteId:string}
+type Scope={company:string;dealId:string;actorId:string|undefined;offerId:string;agreementId:string;revision:string;quoteId:string
+  pendingQuotes?:2}
 type Packet={
   id:string;client_id:string;deal_id:string;document_type:string;status:string;approval_packet_id:string|null
   snapshot:{
-    type:string;document_id:string;number:string;customer_name:string;agreement_id:string;revision:string
+    type:string;document_id:string;number:string;deal_name:string;customer_name:string;agreement_id:string;revision:string
     subtotal:string;tax:string;total:string;freight_scope:string;schedule:string;due_date:string
     payment_conditions:{mode:string;upfront_jpy:string;balance_due:string;total_jpy:string;shipment_required_jpy:string}
     lines:{quote_id:string;quantity:string;quantity_unit:string;unit_jpy:string;net:string;gross:string}[]
@@ -26,7 +27,9 @@ export async function approveQuote(page:Page,approval:Answer,scope:Scope,
     await limitDesk(page.context())
     const {company,dealId,actorId,offerId,agreementId,revision,quoteId}=scope
     const ids=[company,dealId,actorId,offerId,agreementId,revision,quoteId,approval.packet_id]
-    if(new URL(page.url()).origin!==origin||new URL(page.url()).pathname!=='/portal'||
+    const list='/portal/documents',pair=scope.pendingQuotes===2,start=new URL(page.url())
+    if(start.origin!==origin||(scope.pendingQuotes!==undefined&&!pair)||
+      (pair?![origin+'/portal',origin+list].includes(start.href):start.pathname!=='/portal')||
       ids.some(id=>!id||!uuid.test(id))||new Set(ids).size!==ids.length||
       approval.decision!=='approved'||approval.note!=='合計と前払い・送料を確認')throw Error()
     function verify(p:Packet,kind:'quotation'|'invoice'){
@@ -47,12 +50,39 @@ export async function approveQuote(page:Page,approval:Answer,scope:Scope,
     const quote=verify(before[0],'quotation')
     stage='顧客の案件から本人の見積版を開く'
     const finish=measureTask(page,'client-approve-quote')
-    const link=page.getByRole('link',{name:/見積を確認して回答/})
-    const path='/portal/documents/'+approval.packet_id
+    let link=page.getByRole('link',{name:/見積を確認して回答/})
+    const path=list+'/'+approval.packet_id
+    if(pair){
+      stage='同額の回答待ちから見積番号と案件名を照合'
+      if(quote.deal_name!=='コーヒースタンド 紙カップ'||!quote.number.trim())throw Error()
+      if(page.url()===origin+'/portal'){
+        const documents=page.getByRole('navigation',{name:'作業メニュー',exact:true})
+          .getByRole('link',{name:/^見積・請求(?: \(\d+\))?$/})
+        await expect(documents).toHaveAttribute('href',list)
+        await documents.click()
+      }
+      await expect(page).toHaveURL(origin+list)
+      await expect(page.getByText('回答待ちの見積が2件あります。金額と支払条件をご確認ください。',{exact:true})).toBeVisible()
+      const pending=page.getByRole('article').filter({has:page.getByText('要回答',{exact:true})})
+      await expect(pending).toHaveCount(2)
+      await expect(pending.filter({has:page.getByText('¥2,787',{exact:true})})).toHaveCount(2)
+      // The other quote must be first. Never select by position or amount.
+      const number=page.getByText('見積書 · '+quote.number,{exact:true})
+      await expect(pending.first().getByRole('heading',{name:'スタンド別館 紙カップ',exact:true})).toBeVisible()
+      await expect(pending.first().filter({has:number})).toHaveCount(0)
+      const row=pending.filter({has:number}).filter({has:page.getByRole('heading',{name:quote.deal_name,exact:true})})
+      await expect(row).toHaveCount(1)
+      link=row.getByRole('link',{name:'見積を確認して回答 →',exact:true})
+    }
     await expect(link).toHaveAttribute('href',path)
     await link.click()
     await expect(page).toHaveURL(origin+path)
     const summary=page.locator('section').filter({hasText:quote.number+' · '+quote.customer_name+' 御中'})
+    if(pair){
+      stage='対象の見積番号・案件名と承認内容の確認'
+      await expect(summary.getByText(quote.number+' · '+quote.customer_name+' 御中',{exact:true})).toBeVisible()
+      await expect(summary.getByRole('heading',{name:quote.deal_name,exact:true})).toBeVisible()
+    }
     await expect(summary).toContainText('¥2,787 税込')
     await expect(summary).toContainText('100個 × ¥25.33')
     await expect(summary).toContainText('半金前払い · 発注前 ¥1,394')
@@ -75,7 +105,8 @@ export async function approveQuote(page:Page,approval:Answer,scope:Scope,
     const invoice=after.find(p=>p.document_type==='invoice')
     if(!invoice||ids.includes(invoice.id)||invoice.approval_packet_id!==approval.packet_id)throw Error()
     const bill=verify(invoice,'invoice')
-    if(bill.document_id===quote.document_id||bill.number+'-Q'!==quote.number||bill.due_date!==quote.due_date||
+    if((pair&&bill.deal_name!==quote.deal_name)||bill.document_id===quote.document_id||
+      bill.number+'-Q'!==quote.number||bill.due_date!==quote.due_date||
       !same(quote.lines,bill.lines)||!same(quote.payment_conditions,bill.payment_conditions))throw Error()
     await finish()
     return invoice.id

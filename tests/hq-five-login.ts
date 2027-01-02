@@ -1,6 +1,6 @@
 // The isolated paper-cup journey signs in through the four existing forms.
 // Each browser page only remembers users created during its own run.
-import {test,type Page,type Route,type BrowserContext} from '@playwright/test'
+import {test,type Page,type Route,type BrowserContext,type Locator} from '@playwright/test'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {waitForOrderPanels} from './local/local-session'
 
@@ -40,6 +40,19 @@ function isolated(){
 
 type User={home:string;email:string;password:string}
 const users=new WeakMap<Page,Map<string,User>>()
+
+// Only the response to this page's own form submit identifies the user.
+// Never replay the response or include account details in a failure.
+async function submitLogin(page:Page,form:Locator,email:string,actorId?:string){
+  const [signed]=await Promise.all([
+    page.waitForResponse(r=>r.request().method()==='POST'&&
+      r.url()===auth+'/auth/v1/token?grant_type=password'&&r.request().frame()===page.mainFrame(),{timeout:20000}),
+    form.locator('button[type=submit]').click(),
+  ])
+  if(!signed.ok())throw Error()
+  const user=(await signed.json()).user
+  if(user?.email!==email||(actorId!==undefined&&user.id!==actorId))throw Error()
+}
 
 export function fiveLogin(defaultPage:Page){
   isolated()
@@ -82,14 +95,7 @@ export function fiveLogin(defaultPage:Page){
       await form.locator('#'+prefix+'-email').fill(email)
       await form.locator('#'+prefix+'-password').fill(password)
       stage='identity'
-      // Delivery-only pages omit the account label. Compare only the user
-      // from this form's own local sign-in. Never replay the response.
-      const [signed]=await Promise.all([
-        page.waitForResponse(r=>r.request().method()==='POST'&&
-          r.url()===auth+'/auth/v1/token?grant_type=password',{timeout:20000}),
-        form.locator('button[type=submit]').click(),
-      ])
-      if(!signed.ok()||(await signed.json()).user?.email!==email)throw Error()
+      await submitLogin(page,form,email)
       stage='landing'
       await page.waitForURL(app+home,{timeout:20000})
       await page.locator(home==='/'?'header.work-top':'main#portal-content').waitFor({state:'visible'})
@@ -102,5 +108,42 @@ export function fiveLogin(defaultPage:Page){
       throw Error('HQ form login failed / '+name+' / '+stage)
     }
   }
-  return {remember,role}
+
+  // Continue the contract recipient's existing tab. The synthetic contact
+  // address on the agreement is distinct from the buyer's login account.
+  async function continueBuyer(page:Page,actorId:string|undefined,company:string){
+    let stage='entry'
+    try{
+      isolated()
+      const account=accounts.get('client'),context=page.context()
+      const login=app+'/portal/login',home=app+'/portal',documents=home+'/documents'
+      if(!account||account.home!=='/portal'||!actorId||!generated.test(actorId)||!generated.test(company)||
+        actorId===company||context===defaultPage.context()||!limited.has(context)||page.url()!==login||
+        (await context.cookies([app,auth])).length!==0||await page.evaluate(()=>document.referrer!==''))throw Error()
+      stage='form'
+      await page.getByRole('heading',{name:'クライアント様ログイン',exact:true}).waitFor({state:'visible'})
+      const form=page.locator('form').filter({has:page.locator('#portal-email')})
+      const email=form.locator('input#portal-email[type=email]'),password=form.locator('input#portal-password[type=password]')
+      if(await email.inputValue()||await password.inputValue()||page.url()!==login)throw Error()
+      await email.fill(account.email)
+      await password.fill(account.password)
+      stage='identity'
+      if(page.url()!==login)throw Error()
+      await submitLogin(page,form,account.email,actorId)
+      stage='landing'
+      await page.waitForURL(url=>url.href===home||url.href===documents,{timeout:20000})
+      const destination=page.url(),main=page.locator('main#portal-content')
+      const title=destination===home?'合成カフェ '+company.slice(0,6)+' さま':'見積承認・請求'
+      await main.getByRole('heading',{name:title,exact:true}).waitFor({state:'visible'})
+      // Both matching offers must be visible to this signed-in buyer.
+      await main.getByRole('link',{name:/見積を確認して回答/}).nth(1).waitFor({state:'visible'})
+      if(await main.getByRole('link',{name:/見積を確認して回答/}).count()!==2)throw Error()
+      await page.waitForLoadState('networkidle',{timeout:15000})
+      if((destination!==home&&destination!==documents)||page.url()!==destination)throw Error()
+      console.log('PASS HQ contract recipient / same client login and two quotes',destination===home?'home':'documents')
+    }catch{
+      throw Error('HQ contract recipient login failed / '+stage)
+    }
+  }
+  return {remember,role,continueBuyer}
 }
