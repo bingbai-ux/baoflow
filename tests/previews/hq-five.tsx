@@ -2,7 +2,7 @@ import {useEffect, useRef, useState} from 'react'
 import {ArrowLeft,ArrowRight,ChevronRight,Clock3,FileText,History,Mail,
   ListOrdered,Layers,RotateCcw,Store,Factory,Ship,Warehouse,BriefcaseBusiness,Check,AlertCircle} from 'lucide-react'
 import {WorkDialog} from '../../src/components/ui/work-dialog'
-import {display,jumps,move,openScene,point,stageNames,stepAt,terminal,type Who,type Exercise} from './hq-five-example'
+import {display,finalReview,jumps,move,openScene,point,scopeOf,shipmentWork,stageNames,stepAt,terminal,type Who,type Exercise} from './hq-five-example'
 import './hq-five.css'
 
 type Cup={mark:Promise<HTMLImageElement|null>;paint:(canvas:HTMLCanvasElement,mark:HTMLImageElement)=>void}
@@ -74,7 +74,10 @@ function Detail({state,cup}:{state:Exercise;cup:Cup}){
   const showPacking=['spec','customerSpec','invite','rfq'].includes(id)
   const activeStock=stock&&!state.unknown
   const quoteRef=state.stale?alternate:step.ref
-  const order=state.index<point('invite')?'温かい飲み物用・単色印刷':state.stale?'100個入り × 1箱':'20個入り × 5箱'
+  const scope=scopeOf(id),partial=scope.amount!==100
+  const order=id==='case'?'温かい飲み物用・単色印刷':state.stale?'100個入り × 1箱':scope.packing
+  const subtitle=id==='case'||showPacking?'納品希望日　1月31日':
+    !partial&&showPo?'発注 PO-35　／　仕様 S-03':scope.about
   const ownFullOrder=customerOrOffice||state.viewer==='工場'
   return <section className="five-source" aria-label="対象の明細">
     <div className="five-doc">
@@ -82,10 +85,10 @@ function Detail({state,cup}:{state:Exercise;cup:Cup}){
       <div className="five-title">
         <span className="five-caption">{quoteRef}</span>
         <h2>紙カップ 350 mL</h2>
-        <p>{shipment?'第2便　20個入り × 1箱':warehouse?'倉庫分　20個入り × 2箱':showPacking?'温かい飲み物用':order}</p>
-        <small>{id==='case'?'納品希望日　1月31日':showPacking?'納品希望日　1月31日':showPo?'発注 PO-35　／　仕様 S-03':shipment?'集荷予定 1月18日　中国側':warehouse?'倉庫 W-01　／　W-02':'仕様 S-03　／　図面 D1'}</small>
+        <p>{showPacking?'温かい飲み物用':order}</p>
+        <small>{subtitle}</small>
       </div>
-      {ownFullOrder&&!shipment&&<div className="five-qty"><small>合計数量</small><strong>100<span> 個</span></strong></div>}
+      <div className="five-qty"><small>{scope.what}</small><strong>{scope.amount}<span> 個</span></strong></div>
     </div>
     {id==='case'&&<section className="five-message">
       <div><Mail size={16} aria-hidden/>青葉珈琲からの相談</div>
@@ -113,6 +116,11 @@ function Detail({state,cup}:{state:Exercise;cup:Cup}){
       <b>V2　今回の版</b><span>正面中央・単色</span>
       <small>参考図は正式な印刷原稿ではありません。見本内で回答の流れだけを試せます。</small>
     </div>}
+    {id==='sign'&&<div className="five-schedule">
+      <b>1月31日までに届く数量は未定です</b>
+      <p>直送60個は、製造に必要な20日の起算日と配送日の回答待ちです。</p>
+      <p>倉庫分40個は、入庫後に出荷を依頼できます。店舗へのお届け日は未定です。</p>
+    </div>}
     {shipment&&<div className="five-evidence">
       <b>第2便　D-02</b><span>20個・1箱</span>
       <b>記録の対象</b><span>{id==='export'?'中国側の輸出許可':id==='depart'?'工場から出荷':'輸出業者が受領'}</span>
@@ -130,7 +138,15 @@ function Detail({state,cup}:{state:Exercise;cup:Cup}){
     {id==='inbound'&&<Numbers data={[['入庫予定','40','個'],['入庫数','40','個'],['実箱数','2','箱']]}/>}
     {activeStock&&<><Numbers data={[['帳簿在庫',String(stock[0]),'個'],['確保済み',String(stock[1]),'個'],['追加依頼可',String(stock[2]),'個']]}/>
       {state.index===terminal&&<p className="five-note">出庫記録 1件　−10個　／　出庫後の実箱数は未確認</p>}</>}
-    {ownFullOrder&&!shipment&&!showPacking&&id!=='case'&&<details className="five-spec"><summary>寸法と印刷仕様</summary>
+    {partial&&customerOrOffice&&<details className="five-spec"><summary>注文全体の内訳</summary>
+      <p>合計100個　20個入り × 5箱</p>
+      <p>直送60個（3箱）と倉庫分40個（入庫時2箱）です。</p>
+      {scope.amount===10&&<p>今回の10個は倉庫分の一部です。注文数には加算しません。</p>}
+    </details>}
+    {warehouse&&id==='release'&&<details className="five-spec"><summary>入庫時の記録</summary>
+      <p>W-01・02の入庫時は計40個、20個入り × 2箱。出庫後の箱数は未確認です。</p>
+    </details>}
+    {ownFullOrder&&!partial&&!showPacking&&id!=='case'&&<details className="five-spec"><summary>寸法と印刷仕様</summary>
       <p>口径90 mm・底径55 mm・高さ110 mm。紙、片面PE、単色印刷。</p>
       <small>見本の寸法です。実際の製造には正式図面と用途の確認が必要です。</small>
     </details>}
@@ -152,9 +168,8 @@ function HistoryPane({state}:{state:Exercise}){
 function Confirm({state,submit,cancel}:{state:Exercise;submit:(id:string,checked:boolean)=>void;cancel:()=>void}){
   const {step,next,showPo}=display(state)
   const [checked,check]=useState(false)
-  const count=['export','depart','pickup'].includes(step.id)?'第2便 D-02　20個・1箱':step.id==='inbound'?'入庫 40個・2箱':
-    step.id==='direct'?'直送 60個・3便':state.index>=point('request')?'店舗向け　10個':
-    state.index<point('rfq')?'100個・入数は確認前':'20個入り × 5箱　合計100個'
+  const {amount,packing}=scopeOf(step.id)
+  const count=step.id==='release'?'店舗向け　今回'+amount+'個':packing+'　合計'+amount+'個'
   return <WorkDialog title={step.action} close={cancel}><div className="five-confirm">
     <span className="five-caption">操作見本　／　{roleName(step.owner)}</span>
     <div className="five-review">
@@ -162,7 +177,7 @@ function Confirm({state,submit,cancel}:{state:Exercise;submit:(id:string,checked
       <span>紙カップ 350 mL</span><b>{count}</b>
       {['quote','agree','invoice','contract','purchase'].includes(step.id)&&<span>税込2,787円　送料込み<br/>前受1,394円　／　納品後1,393円</span>}
       {isMoney(step.id)&&<b>今回 1,394円　／　請求額 2,787円</b>}
-      {next&&<p>次の担当　{roleName(next.owner)}</p>}
+      {next&&<p>次の画面　{roleName(next.owner)}</p>}
     </div>
     {step.check&&<label className="five-attest"><input type="checkbox" checked={checked} onChange={e=>check(e.target.checked)}/>{step.check}</label>}
     <p className="five-note">合成データで流れを試します。実際の送信・取引・在庫変更はありません。</p>
@@ -265,6 +280,7 @@ export default function Five({cup}:{cup:Cup}){
   const [state,set]=useState(()=>openScene('case'))
   const [overlay,open]=useState<WindowName|null>(null)
   const [lost,interrupt]=useState(false)
+  const [confirmed,acknowledge]=useState(false)
   const [help,explain]=useState(false)
   const [handed,setHanded]=useState(false)
   const [completed,record]=useState<string[]>([])
@@ -279,6 +295,9 @@ export default function Five({cup}:{cup:Cup}){
   const {step,next,canStart}=display(state)
   const current=stepAt(index)
   const end=index===terminal
+  const requiresDialog=finalReview(current.id)
+  const inlineCheck=requiresDialog?undefined:current.check
+  const work=shipmentWork(current.id)
   const issue=unknown||unselected||stale||editing||returning
   const already=completed.includes(current.id)&&!issue&&!end
   const close=()=>open(null)
@@ -287,6 +306,7 @@ export default function Five({cup}:{cup:Cup}){
     close()
     setHanded(byAction)
     interrupt(false)
+    acknowledge(false)
     explain(false)
     edit(false)
     requestAnimationFrame(()=>{
@@ -350,8 +370,8 @@ export default function Five({cup}:{cup:Cup}){
         </header>
         <div className="five-body" key={current.id+(issue?'hold':'active')}>
           <div className="five-stage">
-            <span><b>工程 {stage.n} / 9</b>{stage.label}</span>
-            <span><Clock3/>{current.due}{!end&&'まで'}</span>
+            <span><b>案件 {stage.n} / 9</b>{stage.label}</span>
+            <span><Clock3/>{current.due==='期限未設定'?'作業期限　未設定':'作業期限　'+current.due}</span>
           </div>
           {browsing&&!issue&&<div className="five-preview">
             <span>{index<resume?'完了した作業':'先の画面の見本'}</span>
@@ -361,6 +381,7 @@ export default function Five({cup}:{cup:Cup}){
             {issue?<AlertCircle/>:handed?<Check/>:<FileText/>}
             {returning?'顧客からの修正依頼　／　仕様 S-03':already?'この操作は完了しています':unknown?'出庫直後に通信が切れました':stale?'見積 Q-01 は更新されています':unselected?'再開した発注に便の指定がありません':incoming[current.id]}
           </div>
+          {work&&!issue&&<p className="five-operation">今回の作業　工程8 発送　／　{work}</p>}
           <h1 ref={title} tabIndex={-1}>{heading}</h1>
           {returning?<section className="five-problem">
             <b>紙カップ 350 mL　／　修正 {returned.length}件</b>
@@ -381,6 +402,9 @@ export default function Five({cup}:{cup:Cup}){
           </section>:<section className="five-work" aria-label={roleName(viewer)+'の作業'}>
             <p className="five-note">{already?'同じ内容をもう一度送る必要はありません。':stale?'旧版では回答できません。変更後の箱数を確認してください。':step.note}</p>
             <Detail state={state} cup={cup}/>
+            {inlineCheck&&!already&&<label className="five-attest">
+              <input type="checkbox" checked={confirmed} onChange={e=>acknowledge(e.target.checked)}/>{inlineCheck}
+            </label>}
             {step.id==='release'&&!already&&<label className="five-attest"><input type="checkbox" checked={lost}
               onChange={e=>interrupt(e.target.checked)}/>出庫直後の通信切れを試す</label>}
             {end&&<div role="status" className="five-stop">
@@ -398,13 +422,12 @@ export default function Five({cup}:{cup:Cup}){
               {stale?<button className="work-primary" onClick={()=>update({...state,stale:false})}>最新の見積 Q-02 に戻る</button>
                 :end?<button className="work-primary" onClick={restart}>相談の受付に戻る</button>
                 :already?<button className="work-primary" onClick={()=>jump(index+1)}>次の作業を見る<ArrowRight aria-hidden/></button>
-                :<button type="button" className="work-primary" disabled={!canStart}
-                  onClick={()=>step.check||['quote','request','hold'].includes(step.id)
-                    ?open('confirm'):submit(step.id,false)}>{step.action}<ArrowRight aria-hidden/></button>}
+                :<button type="button" className="work-primary" disabled={!canStart||!!inlineCheck&&!confirmed}
+                  onClick={()=>requiresDialog?open('confirm'):submit(step.id,confirmed)}>{step.action}<ArrowRight aria-hidden/></button>}
             </div>
           </section>}
           {!issue&&next&&<div className="five-handoff">
-            <span>次の画面</span><div><Badge actor={next.owner}/><ChevronRight aria-hidden/>{next.title}</div>
+            <span>{step.id==='direct'?'別便の作業例':'次の画面'}</span><div><Badge actor={next.owner}/><ChevronRight aria-hidden/>{next.title}</div>
           </div>}
           <p className="five-disclaimer">BA-0350 <span>・　操作見本　実際の送信・保存はありません</span><span>・　画面の移動はキーボードの ← → でもできます</span></p>
         </div>

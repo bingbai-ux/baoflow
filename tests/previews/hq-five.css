@@ -67,6 +67,10 @@ body .five-root button.work-primary {white-space:normal;font-size:14px;min-heigh
 .five-body h1{margin:6px 0;font-size:clamp(23px,2.1vw,29px);line-height:1.45;letter-spacing:-.025em;outline:0}
 .five-note,.five-disclaimer,.five-history p{color:var(--muted)}
 .five-note{line-height:1.75}
+.five-operation{margin:6px 0 0;font-size:13px;color:var(--muted)}
+.five-schedule{font-size:13px;padding:12px 0}
+.five-schedule b{font-size:14px}
+.five-schedule p{margin:4px 0}
 .five-source{display:grid;gap:0;border:var(--rule);border-radius:10px;margin:20px 0}
 .five-source>div,.five-message,.five-source>details,.five-source>.five-numbers,.five-source>.five-note{margin:0 20px}
 .five-source>div+*,.five-source>details{border-top:var(--rule)}
@@ -167,6 +171,12 @@ body .five-root button.work-primary {white-space:normal;font-size:14px;min-heigh
   .five-qty strong{font-size:18px}
   .five-message{padding:13px 0}
   .five-message p{font-size:14px}
+  .five-work>.five-actions{
+    position:sticky;bottom:0;z-index:2;padding:8px 0 calc(8px + env(safe-area-inset-bottom));
+    background:white;box-shadow:0 -8px 12px -5px #fff;
+  }
+  .five-work :is(summary,.five-attest,input){scroll-margin-bottom:calc(90px + env(safe-area-inset-bottom))}
+  .five-work>.five-attest{font-size:13px}
   .five-actions{flex-wrap:nowrap;gap:8px;margin-top:16px}
   .five-actions button.work-primary{flex:1;min-height:46px;padding:9px}
   .five-actions button.five-secondary{padding:8px 10px;max-width:43%}

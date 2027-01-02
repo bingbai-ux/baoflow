@@ -26,7 +26,7 @@ const series:Scene[]=[
   {id:'invoice',stage:5,owner:'運営',title:'請求書と支払条件を確認する',action:'請求書を顧客に渡す',done:'請求書と支払条件を提示',
     ref:'請求 I-07',due:'1月10日 15:00',note:'見積 Q-02 と同じ商品・梱包で、前受分は1,394円、納品後は1,393円です。',check:'請求先、金額、支払条件を確認しました'},
   {id:'contract',stage:5,owner:'顧客',title:'注文内容を確かめる',action:'この内容で発注する',done:'注文内容に同意',
-    ref:'合意 A-01',due:'1月11日 15:00',note:'送料は商品計に含まれています。納期は校正を確認した後に決まります。',check:'送料と支払条件も確認しました'},
+    ref:'合意 A-01',due:'1月11日 15:00',note:'送料は商品計に含まれます。1月31日はご希望日です。納期は校正後にご案内します。',check:'送料と支払条件も確認しました'},
   {id:'report',stage:5,owner:'顧客',title:'前受分の振込を申告',action:'振込済みと申告する',done:'前受金を申告',
     ref:'請求 I-07',due:'1月12日 15:00',note:'申告後に運営が着金を確認します。結果はこの請求書から確認できます。',check:'振込の控えで金額を確認しました'},
   {id:'bank',stage:5,owner:'運営',title:'申告と入金明細を照合',action:'着金の確認を記録する',done:'前受分の着金を確認',
@@ -44,27 +44,27 @@ const series:Scene[]=[
   {id:'start',stage:7,owner:'工場',title:'製造を始める',action:'製造開始を記録する',done:'製造を開始',
     ref:'製造ロット L-12',due:'1月15日 9:00',note:'発注 PO-35 と両者が承認した校正 V2 を照合します。この例では着手条件は確認済みです。',check:'製造する版とロットを照合しました'},
   {id:'make',stage:7,owner:'工場',title:'製造数と検品資料を確認',action:'検品資料を提出する',done:'検品資料を提出',
-    ref:'製造ロット L-12',due:'1月17日 12:00',note:'校正 V2 は両者が承認済み。製造開始の記録と、製品・梱包の写真と動画の見本を照合します。',check:'100個と3点の資料を照合しました'},
+    ref:'製造ロット L-12',due:'期限未設定',note:'校正 V2 は両者が承認済み。製造開始の記録と、製品・梱包の写真と動画の見本を照合します。',check:'100個と3点の資料を照合しました'},
   {id:'review',stage:7,owner:'運営',title:'工場からの検品資料を確認',action:'検品結果を承認する',done:'検品結果を承認',
-    ref:'検品 QC-01',due:'1月17日 17:00',note:'ロット L-12 の完工数量と証拠を確認します。輸出の許可は別途、担当者が記録します。',check:'数量と最新の検品資料を確認しました'},
+    ref:'検品 QC-01',due:'期限未設定',note:'ロット L-12 の完工数量と証拠を確認します。輸出の許可は別途、担当者が記録します。',check:'数量と最新の検品資料を確認しました'},
   {id:'depart',stage:8,owner:'工場',title:'工場から出荷する',action:'工場出荷を記録する',done:'工場出荷を記録',
-    ref:'出荷 D-02',due:'1月18日 9:00',note:'直送3便のうち、第2便の担当に20個入り1箱を引き渡します。ほかの便は別の記録です。'},
+    ref:'出荷 D-02',due:'期限未設定',note:'直送3便のうち、第2便の担当に20個入り1箱を引き渡します。ほかの便は別の記録です。'},
   {id:'pickup',stage:8,owner:'輸出業者',title:'工場からの荷物を受け取る',action:'現地での受領を記録する',done:'第2便を現地で受領',
-    ref:'第2便 D-02',due:'1月18日 10:00',note:'荷札の便番号 D-02 と、20個入り1箱が一致することを確認してください。'},
+    ref:'第2便 D-02',due:'期限未設定',note:'荷札の便番号 D-02 と、20個入り1箱が一致することを確認してください。'},
   {id:'export',stage:8,owner:'輸出業者',title:'第2便の輸出許可を記録',action:'輸出許可を記録する',done:'第2便の輸出許可を記録',
-    ref:'第2便 D-02',due:'1月18日 12:00',note:'中国側で受領した便です。数量が同じ第1便と取り違えないよう、許可書の便名を確認します。',check:'第2便の許可書を照合しました'},
+    ref:'第2便 D-02',due:'期限未設定',note:'中国側で受領した便です。数量が同じ第1便と取り違えないよう、許可書の便名を確認します。',check:'第2便の許可書を照合しました'},
   {id:'handover',stage:8,owner:'運営',title:'国内への引き継ぎを確認',action:'国内の担当に引き継ぐ',done:'国内の担当に引き継ぎ',
-    ref:'輸送記録 T-12',due:'1月23日 15:00',note:'国際輸送、食品届出、輸入許可の別々の記録例を確認します。輸出許可だけでは進めません。',check:'国内到着と輸入許可を別々に確認しました'},
+    ref:'輸送記録 T-12',due:'期限未設定',note:'引き継ぎ先は国内の配送担当です。国際輸送、食品届出、輸入許可の記録をそれぞれ照合します。',check:'国内到着と輸入許可を別々に確認しました'},
   {id:'direct',stage:9,owner:'顧客',title:'直送分の受領を確認',action:'直送60個の検収を記録する',done:'直送分60個を検収',
-    ref:'直送 D-01〜03',due:'1月24日 12:00',note:'20個ずつ3便、計60個を確認。倉庫へ向かう40個は含めません。',check:'3便それぞれの受取数量を確認しました'},
+    ref:'直送 D-01〜03',due:'期限未設定',note:'国内配送から届いた3便を検収します。倉庫に向かう別便は含めません。',check:'3便それぞれの受取数量を確認しました'},
   {id:'inbound',stage:9,owner:'日本ロジ',title:'予定と入庫数を照合',action:'入庫した数量を記録する',done:'倉庫に40個を入庫',
-    ref:'入庫 W-01・02',due:'1月24日 14:00',note:'入庫予定は2件、それぞれ20個入り1箱。予定と実際に届いた箱を照合します。',check:'2件それぞれ20個、合計2箱を確認しました'},
+    ref:'入庫 W-01・02',due:'期限未設定',note:'直送分とは別の2便です。入庫予定と実際に届いた箱を照合します。',check:'2件それぞれ20個、合計2箱を確認しました'},
   {id:'request',stage:9,owner:'顧客',title:'倉庫からの出荷を依頼',action:'10個の出荷を依頼する',done:'10個の出荷を依頼',
-    ref:'依頼 R-10',due:'1月25日 10:00',note:'店舗への出荷を10個まとめて依頼します。運営が確認すると在庫が確保されます。'},
+    ref:'依頼 R-10',due:'期限未設定',note:'店舗への出荷を10個まとめて依頼します。運営が確認すると在庫が確保されます。'},
   {id:'hold',stage:9,owner:'運営',title:'出荷の依頼を確認',action:'10個を確保する',done:'10個を確保',
-    ref:'依頼 R-10',due:'1月25日 12:00',note:'店舗から依頼された10個を確保し、倉庫担当に渡します。'},
+    ref:'依頼 R-10',due:'期限未設定',note:'店舗への出荷分を確保し、依頼を日本ロジセンターに渡します。まだ出庫はしません。'},
   {id:'release',stage:9,owner:'日本ロジ',title:'確保済みの10個を出庫',action:'出庫を記録する',done:'10個を出庫',
-    ref:'依頼 R-10',due:'1月25日 15:00',note:'出荷先は店舗です。依頼 R-10 の出庫を記録します。',check:'依頼番号と現物10個を確認しました'},
+    ref:'依頼 R-10',due:'期限未設定',note:'店舗向けの出庫を記録します。顧客による受け取りは別に確認します。',check:'依頼番号と現物10個を確認しました'},
   {id:'holdProof',stage:9,owner:'運営',title:'倉庫からの納品を照合',action:'確認方法を見る',done:'',
     ref:'依頼 R-10',due:'期限未設定',note:'出庫した10個と顧客が受け取った便を結ぶ記録がありません。倉庫の残り30個は未出庫です。'},
 ]
@@ -86,6 +86,26 @@ export function stepAt(index:number){
   if(!step)throw Error('見本の対象を確認できません')
   return step
 }
+// One object of work per screen. An operation on stock can take place while
+// the case is in inspection. Neither advances the other in this exercise.
+export const finalReview=(id:string)=>[
+  'quote','agree','invoice','contract','report','bank','purchase','proof','sign','release',
+].includes(id)
+export function scopeOf(id:string){
+  if(['depart','pickup','export'].includes(id))return {amount:20,what:'第2便',packing:'20個入り × 1箱',about:'第2便 D-02　／　中国側'}
+  if(id==='direct')return {amount:60,what:'今回の直送',packing:'直送3便　20個入り × 3箱',about:'第1便から第3便まで'}
+  if(id==='inbound')return {amount:40,what:'今回の入庫',packing:'入庫2便　20個入り × 2箱',about:'入庫予定 W-01・W-02'}
+  if(['request','hold','release','holdProof'].includes(id))return {
+    amount:10,what:'今回の対象',packing:'店舗向け　／　依頼 R-10',about:'箱数は未確認',
+  }
+  // Unrecognised scene names must never silently show the whole order.
+  if(point(id)>point('review')&&id!=='handover')throw Error('対象の便を確認してください')
+  return {amount:100,what:id==='handover'?'国内配送分':'合計数量',packing:'20個入り × 5箱',about:'仕様 S-03　／　図面 D1'}
+}
+export const shipmentWork=(id:string)=>({
+  inbound:'入庫',request:'出荷依頼',hold:'在庫確保',release:'出庫',
+} as Record<string,string>)[id]
+
 export function move(s:Exercise,seen:string,checked:boolean,lost:boolean):Exercise{
   const step=stepAt(s.index)
   if(step.owner!==s.viewer||seen!==step.id||s.index===terminal||s.unknown||s.stale||s.unselected||

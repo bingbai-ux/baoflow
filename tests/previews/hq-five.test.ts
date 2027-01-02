@@ -19,6 +19,7 @@ test('担当・版・便・出庫結果を越えて作業できない',()=>{
 
 for(const width of [1280,390,320])test('同じ見本で見積差分・担当の受渡し・便・失われた返事を照合 '+width,async()=>{
   await withPreview('hq-five',width,async(page,snap)=>{
+    if(width===320)await page.setViewportSize({width,height:640})
     const button=(name:string)=>page.getByRole('button',{name,exact:true})
     const click=async(name:string)=>button(name).click()
     const job=page.locator('.five-work')
@@ -41,6 +42,27 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
       assert.ok((await page.locator('.five-incoming').innerText()).length>4)
       if(['工場','輸出業者','日本ロジ'].includes(s.owner))assert.doesNotMatch(await job.innerText(),/青葉珈琲|2,787|1,394/)
       await assertFit()
+      const doc=job.locator('.five-doc')
+      const quantity=s.id==='direct'?60:['depart','pickup','export'].includes(s.id)?20:s.id==='inbound'?40:index>=point('request')?10:100
+      assert.equal((await doc.locator('strong').innerText()).replace(/\s+/g,''),quantity+'個')
+      if(quantity!==100)assert.doesNotMatch(await doc.innerText(),/100\s*個|5箱/)
+      if(quantity===10)assert.doesNotMatch(await doc.innerText(),/2箱|40\s*個/)
+      if(index>=point('inbound')&&index<terminal){
+        assert.match(await page.locator('.five-stage').innerText(),/案件 9 \/ 9/)
+        assert.match(await page.locator('.five-operation').innerText(),/工程8 発送/)
+      }
+      if(s.id==='direct'){
+        assert.match(await page.locator('.five-handoff').innerText(),/別便の作業例/)
+        assert.match(await job.innerText(),/良品19個・再検収で1個/)
+        assert.doesNotMatch(await job.innerText(),/合計100個/)
+      }
+      if(s.id==='sign')assert.match(await job.innerText(),/1月31日までに届く数量は未定/)
+      if(s.id==='handover')assert.match(await job.innerText(),/国内の配送担当/)
+      if(width<=390){
+        await page.waitForFunction(()=>window.scrollY===0)
+        const box=await job.locator('.work-primary').boundingBox()
+        assert.ok(box&&box.y>=0&&box.y+box.height<=(page.viewportSize()?.height??0)+1,'主操作 '+s.id)
+      }
       if(index!==terminal){
         const button=job.getByRole('button',{name:s.action,exact:true})
         const style=await button.evaluate(el=>{
@@ -138,9 +160,18 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
         await page.getByRole('checkbox',{name:/通信切れ/}).check()
         assert.deepEqual(await page.locator('.five-numbers dd').allTextContents(),['40個','10個','30個'])
       }
-      if(width!==320&&['spec','customerSpec','invite','quote','rfq','export','release'].includes(s.id)){
+      if(width!==320&&['spec','customerSpec','invite','quote','rfq','export','release','direct','sign','handover','inbound'].includes(s.id)||
+          width===320&&['report','make','direct','release'].includes(s.id)){
         await waitCup()
         await snap(s.id.toLowerCase())
+      }
+      const needsModal=['quote','agree','invoice','contract','report','bank','purchase','proof','sign','release'].includes(s.id)
+      if(s.check&&!needsModal){
+        assert.ok(await button(s.action).isDisabled())
+        const consent=job.getByLabel(s.check)
+        assert.equal(await consent.isChecked(),false)
+        await consent.check()
+        actions++
       }
       await click(s.action)
       const dialog=page.getByRole('dialog')
@@ -150,7 +181,7 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
         assert.equal(await dialog.count(),0)
         if(index===point('rfq'))assert.equal(actions,5)
       }
-      if(s.check||['quote','request','hold'].includes(s.id)){
+      if(needsModal){
         await dialog.waitFor()
         const save=dialog.getByRole('button',{name:'見本で確定する'})
         if(s.check){
@@ -172,16 +203,10 @@ for(const width of [1280,390,320])test('同じ見本で見積差分・担当の�
         await click('同じ依頼の記録を照会する')
       }
     }
-    if(width===1280||width===390){
-      for(let i=0;i<terminal;i++)await run(i)
-    }else{
-      for(const id of ['case','spec','customerSpec','invite','rfq','quote','export','release']){
-        if(id!=='case')await choose(id)
-        await run(point(id))
-      }
-    }
+    for(let i=0;i<terminal;i++)await run(i)
     await inspect(terminal)
-    if(width!==320)console.log('Five desks',width,'steps to factory 5, whole case primary + confirmations',actions)
+    assert.equal(actions,54)
+    console.log('Five desks',width,'steps to factory 5, whole case primary + confirmations',actions)
     await click('前の画面')
     assert.equal(await button('出庫を記録する').count(),0)
     await click('次の作業を見る')
