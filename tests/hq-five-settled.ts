@@ -16,6 +16,18 @@ export async function openSettledCase(page:Page,dealId:string,companyId:string,p
       typeof paid!=='boolean')throw Error()
     const account=page.locator('header.work-top summary[aria-label="アカウント"]')
     await expect(account).toHaveAttribute('title',staff)
+    // The isolated scenario contains one assigned case. An empty page or
+    // a missing queue is never evidence of zero outstanding work.
+    const filters=page.getByRole('navigation',{name:'案件の絞り込み',exact:true})
+    const row=page.getByRole('table',{name:'案件一覧',exact:true}).locator('a#case-'+dealId)
+    async function homeCounts(){
+      const amount=paid?0:1
+      await expect(filters.getByRole('button',{name:'進行中 '+amount+'件',exact:true})).toHaveAttribute('aria-pressed','true')
+      await expect(filters.getByRole('button',{name:'自分の要対応 '+amount+'件',exact:true})).toBeVisible()
+      await expect(row).toHaveCount(amount)
+    }
+    stage='残額がある間だけ自分の要対応と進行中に掲載'
+    await homeCounts()
     const finish=measureTask(page,paid?'staff-open-delivery-notes':'staff-open-balance')
     const from=paid?'/deals?scope=done':'/'
     if(paid){
@@ -25,8 +37,9 @@ export async function openSettledCase(page:Page,dealId:string,companyId:string,p
       await expect(cases).toHaveAttribute('href','/deals')
       await cases.click()
       await expect(page).toHaveURL(origin+'/deals')
-      const done=page.getByRole('navigation',{name:'案件の絞り込み',exact:true})
-        .getByRole('button',{name:/^完了 [1-9]\d*件$/})
+      await homeCounts()
+      await expect(filters.getByRole('button',{name:'すべて 1件',exact:true})).toBeVisible()
+      const done=filters.getByRole('button',{name:'完了 1件',exact:true})
       await done.click()
       await expect(page).toHaveURL(origin+from)
       await expect(done).toHaveAttribute('aria-pressed','true')
@@ -34,7 +47,6 @@ export async function openSettledCase(page:Page,dealId:string,companyId:string,p
     stage='会社名と案件番号の照合'
     const company='合成カフェ '+companyId.slice(0,6)
     const deal='/deals/'+dealId,entry=deal+'?step=13&from='+encodeURIComponent(from)
-    const row=page.getByRole('table',{name:'案件一覧',exact:true}).locator('a#case-'+dealId)
     await expect(row).toHaveAccessibleName(title)
     await expect(row).toHaveAttribute('href',entry)
     const [name,client,code]=(await row.getAttribute('title')||'').split(' ・ ')
@@ -75,5 +87,6 @@ export async function openSettledCase(page:Page,dealId:string,companyId:string,p
     }
     await expect(page).toHaveURL(origin+entry)
     await finish()
+    console.log('PASS HQ sales queue /',paid?'0 active, 0 assigned, 1 completed, 3 delivery notes':'1 active, 1 assigned, balance 1393')
   }catch{throw Error('合成の全量直送案件を照合できません。'+stage)}
 }
