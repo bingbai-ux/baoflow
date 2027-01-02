@@ -72,7 +72,8 @@ checkExercise('five',{'case-wide':[1280,900],'spec-wide':[1280,900],'customer-ph
   'quote-phone':[390,844],'export-phone':[390,844],'release-phone':[390,844],
   'recover-phone':[390,844],'direct-phone':[390,844],'sign-phone':[390,844],
   'handover-phone':[390,844],'inbound-phone':[390,844],'contract-phone':[390,844],'report-small':[320,640],
-  'lost-phone':[390,844],'reopened-phone':[390,844],'reopened-wide':[1280,900],'schedule-phone':[390,844]})
+  'lost-phone':[390,844],'reopened-phone':[390,844],'reopened-wide':[1280,900],'schedule-phone':[390,844],
+  'shortage-phone':[390,844],'returned-phone':[390,844]})
 checkExercise('history',{order:[1280,900],expiry:[390,844],'portal-wide':[1280,900],
   'repeat-wide':[1280,900],'review-mobile':[390,924],'quote-mobile':[390,844]})
 checkExercise('sales',{'review-wide':[1280,900],'plan-mobile':[390,844],'lookup-mobile':[390,844]})
