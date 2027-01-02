@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import {shipmentTimestamp} from './local/production-dates'
 import {measureTask} from './hq-five-counts'
-import { expect, type Page } from '@playwright/test'
+import { expect, type Locator, type Page } from '@playwright/test'
 
 const origin = 'http://127.0.0.1:3200'
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/
@@ -17,19 +17,55 @@ const steps = [
   ['domestic', 'carrier_delivered', '配送会社の配達完了'],
 ] as const
 
+// Use the same page and identity. A change of width must never replay a write.
+export async function withShipmentViewport(page: Page, phone: boolean, operation: () => Promise<void>) {
+  if (!phone) return operation()
+  const prior = page.viewportSize()
+  if (!prior) throw Error('元の画面サイズを確認できません')
+  const size = {width:390, height:844}
+  try {
+    await page.setViewportSize(size)
+    expect(page.viewportSize()).toEqual(size)
+    await operation()
+  } finally {
+    await page.setViewportSize(prior)
+  }
+}
+
+export async function checkShipmentWidth(surface: Locator) {
+  await expect(surface).toBeVisible()
+  const fits = await surface.evaluate(el => {
+    const visible = [el,...el.querySelectorAll('button,input,select,textarea,summary,a[href]')]
+    return document.documentElement.scrollWidth <= innerWidth + 1 && el.scrollWidth <= el.clientWidth + 1 &&
+      visible.every(node => {
+        const box = node.getBoundingClientRect()
+        return !box.width || (box.left >= -1 && box.right <= innerWidth + 1)
+      })
+  })
+  expect(fits, '一覧・操作欄が画面の横幅に収まること').toBe(true)
+}
+
+type Plan = { id: string, shipping_ref: string, quantity: number, cartons: number }
+
 // 第一便の成功操作だけを通常の担当画面で行う。権限・順序違反の確認は元の通し試験が担う。
 export async function recordShipment(
   page: Page, role: (name: string) => Promise<void>, orderId: string,
-  plan: { id: string, shipping_ref: string }, actor: string, kind: string, dispatchedAt: string,
+  plan: Plan, actor: string, kind: string, dispatchedAt: string,
 ): Promise<void> {
   const step = steps.find(([owner, event]) => actor === owner && kind === event)
   if (!step || process.env.BAO_TEST_STACK !== 'isolated' || process.env.NEXT_PUBLIC_APP_URL !== origin ||
       !/^bao-check-[a-f0-9]{12}$/.test(process.env.BAO_TEST_PROJECT || '') ||
       !process.env.NODE_OPTIONS?.includes('local-mailpit-fetch.cjs') || new URL(page.url()).origin !== origin ||
       !uuid.test(orderId) || !uuid.test(plan.id) || !plan.shipping_ref.startsWith('SYN-') ||
-      !uuid.test(plan.shipping_ref.slice(4))) throw Error('専用環境の合成便と担当区間を確認できません')
+      !uuid.test(plan.shipping_ref.slice(4)) || plan.quantity !== 20 || plan.cartons !== 1)
+    throw Error('専用環境の合成便と担当区間を確認できません')
 
-  const title = step[2]
+  return withShipmentViewport(page, actor === 'export', () =>
+    recordEvent(page, role, orderId, plan, step, dispatchedAt))
+}
+
+async function recordEvent(page: Page, role: (name: string) => Promise<void>, orderId: string,
+  plan: Plan, [actor, kind, title]: typeof steps[number], dispatchedAt: string) {
   let stage = '担当者のログイン'
   try {
     await role(actor)
@@ -40,12 +76,15 @@ export async function recordShipment(
     await expect(page).toHaveURL(origin + list)
     const finish=measureTask(page,actor+'-'+kind)
     const link = page.locator(`a.partner-order[href="${path}"]`).filter({ hasText: plan.shipping_ref })
+    await expect(link).toContainText('・ ' + plan.quantity + '個')
+    await checkShipmentWidth(link)
     await link.click()
     await expect(page).toHaveURL(origin + path)
     const view = page.getByRole('region', { name: '担当便の進み方', exact: true })
     const selected = view.getByLabel('便を選択')
     await expect(selected).toHaveValue(plan.id)
-    await expect(view.getByRole('heading').filter({ hasText: plan.shipping_ref })).toBeVisible()
+    await expect(view.getByRole('heading').filter({ hasText: plan.shipping_ref }))
+      .toContainText(plan.shipping_ref + '・' + plan.quantity + '個・' + plan.cartons + '箱')
 
     stage = '担当ごとの表示範囲'
     for (const [owner, marker] of [
@@ -68,6 +107,8 @@ export async function recordShipment(
     await form.getByLabel('情報源・書類名').fill('Synthetic logistics proof')
     await form.getByLabel('確認した内容・証拠の管理番号').fill('Synthetic verified custody record')
     await form.getByRole('checkbox', { name: '予定ではなく、担当する便の実績を証拠と照合しました。' }).check()
+    stage = '実績の入力欄の横幅'
+    await checkShipmentWidth(view)
     stage = '記録の保存'
     await form.getByRole('button', { name: title + 'を記録', exact: true }).click()
     await expect(view.getByRole('status').filter({hasText:'記録しました。'})).toBeVisible({timeout:15000})
@@ -84,6 +125,8 @@ export async function recordShipment(
     await expect(report).toBeVisible()
     stage = '同じ便の実績名'
     await expect(report).toContainText(' ／ ' + title)
+    stage = '履歴の横幅'
+    await checkShipmentWidth(view)
     stage = '画面操作数'
     await finish()
   } catch {

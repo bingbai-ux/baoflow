@@ -25,6 +25,48 @@ async function proofHistory(page:Page){
   await expect(page.getByRole('region',{name:/^(入稿・校正|印刷校样)$/})).toBeVisible()
 }
 
+// The signed-in order desk switches language in place. The invitation
+// shows two languages at once and cannot attest to this interaction.
+async function checkProofLanguages(page: Page, orderId: string, revisedSha: string) {
+  const desk = page.locator('.factory-order-work')
+  const original = await desk.getAttribute('lang')
+  if (original !== 'ja' && original !== 'zh-CN') throw Error()
+  const other = original === 'ja' ? 'zh-CN' : 'ja'
+  async function change(to: 'ja' | 'zh-CN') {
+    requireOrder(page, orderId)
+    const nav = desk.getByRole('navigation', { name: to === 'ja' ? '订单导航' : '発注の移動', exact: true })
+    await nav.getByRole('button', { name: to === 'ja' ? '日本語' : '简体中文', exact: true }).click()
+    await expect(desk).toHaveAttribute('lang', to)
+  }
+  async function read(language: 'ja' | 'zh-CN') {
+    requireOrder(page, orderId)
+    const ja = language === 'ja'
+    const turn = desk.getByRole('region', {name: ja ? '工場発注の次の対応' : '订单下一步', exact: true})
+    const summary = turn.locator(':scope > p').first()
+    await expect(summary).toBeVisible()
+    const [number, quantity, total] = (await summary.innerText()).split(' · ')
+    if (!number || quantity !== (ja ? '100個' : '100件') || !total?.startsWith('USD ')) throw Error()
+    const item = await turn.getByRole('heading', {level: 2}).innerText()
+    if (!item.trim()) throw Error()
+    const title = ja ? '入稿・校正' : '印刷校样'
+    const panel = desk.getByRole('region', {name: title, exact: true})
+    await expect(panel.getByRole('heading', {level: 3, name: title + ' · ' + item, exact: true})).toBeVisible()
+    const download = {name: (ja ? '校正をダウンロード' : '下载校样') + ' · V2', exact: true}
+    const latest = panel.locator(':scope > div').filter({has: page.getByRole('button', download)})
+    await expect(latest.getByRole('button', download)).toBeVisible()
+    await expect(latest).toContainText((ja ? '照合番号 ' : '核对编号 ') + revisedSha.slice(0, 12))
+    return {number, item, total}
+  }
+  const before = await read(original)
+  await change(other)
+  try {
+    expect(await read(other)).toEqual(before)
+  } finally {
+    await change(original)
+  }
+  expect(await read(original)).toEqual(before)
+}
+
 export async function approveFactoryProof(page: Page, orderId: string, proofId: string, revisedSha: string) {
   requireOrder(page, orderId)
   if (!uuid.test(proofId) || !/^[a-f0-9]{64}$/.test(revisedSha)) throw Error('合成校正の指定が不正です')
@@ -34,6 +76,8 @@ export async function approveFactoryProof(page: Page, orderId: string, proofId: 
     const approve = panel.getByRole('button', { name: /^(この版を承認|批准此版)$/ })
     await expect(panel.getByText(/^(顧客・工場の確認待ち|客户・工厂待确认)$/)).toBeVisible()
     await expect(approve).toHaveCount(0)
+    stage = '同一発注・数量単位・第2版の日本語と簡体字の切替'
+    await checkProofLanguages(page, orderId, revisedSha)
     stage = '工場が取得した第2版の照合'
     const finish = measureTask(page, 'factory-approve-v2')
     const [file] = await Promise.all([

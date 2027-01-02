@@ -3,6 +3,7 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { randomUUID as uuid } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { checkedTarget } from '../scripts/local-supabase-target.cjs'
+import { checkShipmentWidth, withShipmentViewport } from './hq-five-shipment'
 
 type Inputs = {
   admin: SupabaseClient; staff: SupabaseClient; page: Page
@@ -70,8 +71,15 @@ export async function fiveWarehouse({admin, staff, company, dealId, orderId, pag
     const directory = await read(worker.db.rpc('phase1_warehouse_directory'), 'warehouse scope')
     expect(directory).toMatchObject({kind:'warehouse', clients:[{id:company, company_name:customer.company_name}]})
     await access.role('warehouse')
-    await page.goto(app + '/logistics?tab=' + tab)
+    await expect(page).toHaveURL(app + '/logistics')
     await expect(page.getByRole('heading', {name:'倉庫の入出庫', exact:true})).toBeVisible()
+    const finish = measureTask(page, tab === 'inbound' ? 'warehouse-inbound' : 'warehouse-outbound')
+    const tabs = page.getByRole('navigation', {name:'倉庫の表示'})
+    const target = tabs.getByRole('button', {name:tab === 'inbound' ? '入庫予定 (1)' : '出荷依頼 (1)', exact:true})
+    await checkShipmentWidth(tabs)
+    if (await target.getAttribute('aria-pressed') !== 'true') await target.click()
+    await expect(target).toHaveAttribute('aria-pressed', 'true')
+    return finish
   }
   async function shared<T>(query: (db: SupabaseClient) => Promise<T>) {
     const [office, floor] = await Promise.all([query(staff), query(worker.db)])
@@ -91,15 +99,25 @@ export async function fiveWarehouse({admin, staff, company, dealId, orderId, pag
       {item_id: item, quantity_unit: '個', expected_quantity: 20, expected_cartons: 1, received_quantity: null},
     ]})
     const line = before.inbound_shipment_items[0]
-    await open('inbound')
-    const finish=measureTask(page,'warehouse-inbound')
+    const finish = await open('inbound')
     const card = page.locator('.inbound-card').filter({has:page.getByText(before.shipment_no, {exact:true})})
     await expect(card).toContainText(customer.company_name)
+    const detail = card.getByRole('list', {name:'入庫明細'}).getByRole('listitem')
+    await expect(detail).toContainText(line.item_name)
+    await expect(detail).toContainText(/予定\s*20個（1箱）/)
+    await checkShipmentWidth(card)
     await card.getByRole('button', {name:'届いた → 検収して入庫'}).click()
     await expect(card.getByRole('spinbutton', {name:line.item_name + ' の受入数'})).toHaveValue('20')
     await card.getByRole('spinbutton', {name:line.item_name + ' の実箱数'}).fill('1')
+    await checkShipmentWidth(card)
     await card.getByRole('button', {name:'この数で入庫を確定する'}).click()
     await expect(card).toContainText('入庫済み')
+    // The received consignment moves under the completed list after saving.
+    if (!await card.isVisible())
+      await page.locator('summary').filter({hasText:'処理済みの入庫予定'}).click()
+    await expect(detail).toContainText(/受入\s*20個/)
+    await expect(detail).toContainText('実箱数 1箱')
+    await checkShipmentWidth(card)
     await finish()
     const after = await shipment()
     expect(after).toMatchObject({status:'received', received_by:worker.id, inbound_shipment_items:[
@@ -201,15 +219,24 @@ export async function fiveWarehouse({admin, staff, company, dealId, orderId, pag
     expect(lines).toEqual(original.shipment_request_items)
     expect(lines.length && lines.every(line => line.item_id === item && line.quantity > 0)).toBe(true)
     expect(lines.reduce((n, line) => n + line.quantity, 0)).toBe(10)
-    await open('requests')
-    const finish=measureTask(page,'warehouse-outbound')
+    const finish = await open('requests')
     const card = page.getByText(before.request_no, {exact:true}).locator('../..')
     await expect(card).toContainText(customer.company_name)
-    await expect(card).toContainText(/出荷数\s*10\s*個/)
+    await expect(card).toContainText(original.destination_name)
+    const detail = card.getByRole('list', {name:'出荷明細'}).getByRole('listitem')
+    await expect(detail).toContainText('合成カップ')
+    await expect(detail).toContainText(/出荷数\s*10\s*個/)
+    await expect(detail).toContainText(/現在庫\s*40\s*個/)
+    await checkShipmentWidth(card)
     await card.getByRole('button', {name:'出荷した → 在庫から引き落とす'}).click()
     await expect(card.getByRole('button', {name:'届いた → 納品完了'})).toBeVisible()
+    await checkShipmentWidth(card)
     expect(await request()).toEqual({...before, status:'shipped', shipped_by:worker.id})
     await finish()
   }
-  return {receive, requestUnits, reserve, ship}
+  return {
+    receive: (id: string) => withShipmentViewport(page, receipts.size === 0, () => receive(id)),
+    requestUnits, reserve,
+    ship: (id: string) => withShipmentViewport(page, true, () => ship(id)),
+  }
 }
