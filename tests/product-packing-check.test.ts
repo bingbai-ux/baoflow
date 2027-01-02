@@ -660,6 +660,51 @@ test('管理者採用と包装印刷の利用記録を選択発注に限定。�
     assert.deepEqual(selected,key)
     return {adopted,current,key,invalidated:controller.signal}
   }}
+  await t.test('発注の採用と印刷用途を別々に再照合し、許可の撤回後も元の梱包・校正を保持',async t=>{
+    t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-31T14:59:59Z')})
+    const assigned=structuredClone(s)
+    Object.assign(assigned.item,{diagram:drawing})
+    const {db}=source(assigned)
+    const receipt=await readProductionCheck(db,page)
+    assert.equal(receipt.proof.state,'approved')
+    const withdrawn=new AbortController(),latest=structuredClone(current)
+    let reads=0
+    const issue={actorId:actor,orderId,agreementRevision:revision,catalog:records.catalog,link,product,
+      packing:carton.packing,invalidated:new AbortController().signal}
+    const materials:CupMaterialSource['read']=async selected=>{
+      reads++
+      assert.deepEqual(selected,key)
+      return {adopted,current:latest,key,invalidated:withdrawn.signal}
+    }
+    const open=async(read:CupMaterialSource['read']|null=materials)=>{
+      const {adoption,materials:status,...history}=await readPurchaseSpec(db,page,async()=>({...issue,materials:read}))
+      assert.deepEqual(history,receipt)
+      assert.equal(adoption(),'adopted')
+      assert.ok(status)
+      return status
+    }
+    const active=await open()
+    assert.equal(active(),'unchanged')
+    assert.equal(reads,2)
+    assert.equal((await open(null))(),'held')
+    latest.surface.version='F2'
+    assert.equal((await open())(),'required')
+    latest.surface.version=adopted.surface.version
+    latest.rights.recordId=id(48)
+    assert.equal((await open())(),'held')
+    latest.rights.recordId=adopted.rights.recordId
+    const valid=await open()
+    assert.equal(valid(),'unchanged')
+    withdrawn.abort()
+    assert.equal(valid(),'held')
+    assert.equal((await open())(),'held')
+    const before=reads
+    assigned.records.deals.sales_user_id=id(49)
+    const hidden=await readPurchaseSpec(db,page,async()=>({...issue,materials}))
+    assert.equal(hidden.packing.state,'held')
+    assert.equal(hidden.adoption(),'held')
+    assert.equal(reads,before)
+  })
   const {db}=source(s)
   const check=()=>readProofMaterialCheck(db,page,records)
   s.user=id(45)

@@ -7,7 +7,7 @@ import {productTimestamp} from './catalog'
 import {readPrintAdoption,type PrintCatalog} from './catalog-adoption'
 import type {CupLineKey} from './catalog-selection'
 import {finishes,type Finish} from './geometry'
-import {readCupMaterialCheck,type ProductionSelection,type ReadCupCatalog} from './packing-check'
+import {readCupMaterialCheck,type readProductionCheck,type ProductionSelection,type ReadCupCatalog} from './packing-check'
 import {inspectAdoptedRecords} from './revision'
 import type {ReadPrintOriginals} from './submission'
 
@@ -28,8 +28,17 @@ export type CupMaterialSource=Readonly<{
 // Resolve packaging rights only after the packing reader selects a unique
 // order. Keep catalogue adoption independent from this composition.
 export function readProofMaterialCheck(db:Parameters<typeof readCupMaterialCheck>[0],
-  selection:ProductionSelection,source:CupMaterialSource){
-  return readCupMaterialCheck(db,selection,{open:(key,proof)=>openProofMaterials(source,key,proof)})
+  selection:ProductionSelection,source:CupMaterialSource,
+  keep?:(receipt:Awaited<ReturnType<typeof readProductionCheck>>,valid:()=>boolean)=>void){
+  let valid=()=>false
+  return readCupMaterialCheck(db,selection,{
+    async open(key,proof){
+      const use=await openProofMaterials(source,key,proof)
+      if(use)valid=use.valid
+      return use
+    },
+    checked(receipt){keep?.(receipt,valid)},
+  })
 }
 
 export async function openProofMaterials(source:CupMaterialSource,key:Selection,proof:Proof){

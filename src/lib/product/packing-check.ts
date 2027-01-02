@@ -24,7 +24,10 @@ type CatalogKey=PackingKey & Readonly<{productId:string;variantId:string;factory
 export type ReadCupCatalog=(key:CatalogKey)=>Promise<readonly Readonly<{
   key:CatalogKey;adopted:CupRevision|null;current:CupRevision|null
 }>[]|null>
-type ProofReader={open:(key:Parameters<typeof openProofMaterials>[1],proof:Proof)=>ReturnType<typeof openProofMaterials>}
+type ProofReader={
+  open:(key:Parameters<typeof openProofMaterials>[1],proof:Proof)=>ReturnType<typeof openProofMaterials>
+  checked?:(receipt:ReturnType<typeof withProof>)=>void
+}
 type MaterialRequest={readCatalog?:ReadCupCatalog;finish:Finish|null;source?:ProofReader}
 
 const id=(value:unknown):value is string=>typeof value==='string' && artworkId.test(value)
@@ -365,7 +368,13 @@ async function inspect(db:SupabaseClient,key:PackingKey|ProductionSelection,incl
       return block(id(current) && id(pinned.specRevision) && current!==pinned.specRevision?'stale':'held')
     }
     if(materials && catalogKey && production){
-      if(materials.source)return {...production,material:proofMaterials(selectedLine,catalogKey,retained)}
+      if(materials.source){
+        const material=proofMaterials(selectedLine,catalogKey,retained)
+        // Keep the packing and proof projection from the very same verified
+        // order. Do not join a second proof version to a prior material check.
+        materials.source.checked?.(production)
+        return {...production,material}
+      }
       return {...production,material:materialCheck(selectedLine,catalogKey,original,materials.finish)}
     }
     return production??{packing,proof:block().proof}
