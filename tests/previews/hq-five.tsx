@@ -108,7 +108,7 @@ function InterruptedDelivery({close}:{close:()=>void}){
   const actor=receiving?'日本ロジ':'運営'
   const label=order===1?'第1便': '第2便'
   const text=order===1?'第1便の引き継ぎは記録済みです。':
-    outcome==='missing'?'担当を引き継いだ直後に通信が切れました。':
+    outcome==='missing'?'引き継ぎ中に通信が切れました。':
     outcome==='held'?'元の受付が見つかりません。':
     outcome==='stale'?'記録済みです。画面の更新に失敗しました。':
     outcome==='updated'?'最新の記録を表示しました。':'同じ受付で引き継ぎを確認しました。'
@@ -125,7 +125,7 @@ function InterruptedDelivery({close}:{close:()=>void}){
         <strong>{text}</strong>
         {order===1?<p>国内配送担当へ　受付 R-01</p>:
           outcome==='held'?<p>第2便の引き継ぎは保留中です。受付 R-02 を運営で照合してください。再送はしません。</p>:
-          outcome==='missing'?<p>受付 R-02 の記録だけを読みます。保存を繰り返す必要はありません。</p>:
+          outcome==='missing'?<p>受付 R-02 を照会します。再送はしません。</p>:
           outcome==='stale'?<p>受付 R-02 は保存されています。第2便の表示だけを更新します。</p>:
           <p>受付 R-02　国内配送担当へ<br/>追加の保存はありません。</p>}
       </div>
@@ -407,8 +407,9 @@ function Guide({state,jump,open}:{state:Exercise;jump:(n:number)=>void;open:()=>
 type WindowName='history'|'menu'|'confirm'|'recovery'
 const linkStage=(s:Exercise)=>s.unknown?point('release'):s.index
 export default function Five({cup}:{cup:Cup}){
-  const [state,set]=useState(()=>openScene('case'))
-  const [overlay,open]=useState<WindowName|null>(()=>typeof window!=='undefined'&&window.location.hash==='#recovery'?'recovery':null)
+  const resumeExample=typeof window!=='undefined'&&window.location.hash==='#recovery'
+  const [state,set]=useState(()=>openScene(resumeExample?'handover':'case'))
+  const [overlay,open]=useState<WindowName|null>(resumeExample?'recovery':null)
   const [lost,interrupt]=useState(false)
   const [confirmed,acknowledge]=useState(false)
   const [help,explain]=useState(false)
@@ -561,6 +562,9 @@ export default function Five({cup}:{cup:Cup}){
           {!issue&&next&&<div className="five-handoff">
             <span>{step.id==='direct'?'別便の作業例':step.id==='contract'?'ログインと見積承認後の例':'次の画面'}</span><div><Badge actor={next.owner}/><ChevronRight aria-hidden/>{next.title}</div>
           </div>}
+          {step.id==='handover'&&!issue&&<button type="button" className="five-try-delivery" onClick={()=>open('recovery')}>
+            配送の通信切れと倉庫の分納を試す<ChevronRight aria-hidden/>
+          </button>}
           <p className="five-disclaimer">BA-0350 <span>・　操作見本　実際の送信・保存はありません</span><span>・　画面の移動はキーボードの ← → でもできます</span></p>
         </div>
       </main>

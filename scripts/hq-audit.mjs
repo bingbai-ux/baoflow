@@ -97,7 +97,12 @@ const perf='e101c8297b90c0f60157662c3f9fb981ac2296c7'
 assert.equal(git('diff','--name-only',phase1,'HEAD','--','supabase','tests/local','tests/e2e'),'')
 const baseline=git('merge-tree','--write-tree',phase1,perf)
 assert.match(baseline,/^[a-f0-9]{40}$/)
-assert.equal(git('diff','--name-only',baseline,'HEAD','--','src/app','src/lib/actions','src/lib/supabase','.github'),'')
+// Only the exact #9 recovery action has been reviewed. Routes, database
+// clients and job configuration still have no integration changes.
+const action='src/lib/actions/fulfillment.ts'
+assert.equal(git('diff','--name-only',baseline,'HEAD','--','src/app','src/lib/actions','src/lib/supabase','.github'),action)
+assert.equal(git('rev-parse',baseline+':'+action),'f44830a6bd0d4ce15eeca8cbafa768501e553e7e')
+assert.equal(git('rev-parse','HEAD:'+action),'21b22277d0280e0e9482c530c9fa97b65bc7053d')
 const area=/^src\/(?:lib|components)\/(contracts|product|commerce|finance|growth)\//
 const input=[...files].filter(f=>area.test(f)&&/\.tsx?$/.test(f))
 // Check owner boundaries even for erased imports. Only executable edges can loop at runtime.
