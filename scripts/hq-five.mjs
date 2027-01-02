@@ -9,13 +9,15 @@ function instrument(input){
   let source=replace(input,'  const role=localRole(page,sessions)',`  const access=fiveLogin(page)
   const {role}=access
   await observeDesk(page)`)
+  source=replace(source,"  await context.route('**/*',r=>['127.0.0.1','localhost'].includes(new URL(r.request().url()).hostname)?r.continue():r.abort())",
+    "  await limitDesk(context)")
   source=replace(source,'    sessions.set(name,login.data.session)',`    sessions.set(name,login.data.session)
     if(name!=='colleague')access.remember(name,email,password)`)
   source=replace(source,'  test.setTimeout(300000)','  test.setTimeout(480000)')
   source=replace(source,"  await btn('この版を承認').click()",`  const signProof=measureTask(page,'client-approve-v2')
   await btn('この版を承認').click()`)
   source=replace(source,"  await image('cup-signed-mobile')","  await signProof()\n  await image('cup-signed-mobile')")
-  return "import {fiveLogin} from '../hq-five-login'\nimport {observeDesk,measureTask} from '../hq-five-counts'\n"+source
+  return "import {fiveLogin,limitDesk} from '../hq-five-login'\nimport {observeDesk,measureTask} from '../hq-five-counts'\n"+source
 }
 
 export function cupForms(input,stock){
@@ -30,8 +32,10 @@ export function cupForms(input,stock){
     source=replace(source,"      await localRole(review,new Map([['client',data.session]]))('client')",
       "      await access.role('client',review)")
     source=replace(source,"      await localRole(review,sessions)('staff')","      await access.role('staff',review)")
-    source=replace(source,"new URL(r.request().url()).hostname==='127.0.0.1'?r.continue():r.abort()",
-      "['http://127.0.0.1:3200','http://127.0.0.1:56081'].includes(new URL(r.request().url()).origin)?r.continue():r.abort()")
+    for(const guard of ["new URL(r.request().url()).hostname==='127.0.0.1'",
+      "['http://127.0.0.1:3200','http://127.0.0.1:56081'].includes(new URL(r.request().url()).origin)"])
+      source=replace(source,"await authContext.route('**/*',r=>"+guard+"?r.continue():r.abort())",
+        "await limitDesk(authContext)")
   }
   if(/localRole\s*\(|addCookies\(/.test(source))throw Error('Expected the existing login form for every page')
   return source

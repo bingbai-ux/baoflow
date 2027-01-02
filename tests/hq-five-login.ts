@@ -1,6 +1,6 @@
 // The isolated paper-cup journey signs in through the four existing forms.
 // Each browser page only remembers users created during its own run.
-import {test,type Page,type Route} from '@playwright/test'
+import {test,type Page,type Route,type BrowserContext} from '@playwright/test'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {waitForOrderPanels} from './local/local-session'
 
@@ -14,7 +14,19 @@ const homes=new Map([
 
 function localForm(route:Route){
   const origin=new URL(route.request().url()).origin
-  return origin===app||origin===auth?route.fallback():route.abort()
+  return origin===app||origin===auth?route.continue():route.abort()
+}
+
+// Keep a single context route active across Next's landing-page prefetch
+// and the next navigation. Removing a page handler mid-flight can release
+// the same request to a second handler.
+const limited=new WeakSet<BrowserContext>()
+export async function limitDesk(context:BrowserContext){
+  isolated()
+  if(!limited.has(context)){
+    await context.route('**/*',localForm)
+    limited.add(context)
+  }
 }
 
 function isolated(){
@@ -54,7 +66,7 @@ export function fiveLogin(defaultPage:Page){
     const entry=app+(shipping?'/logistics':home==='/'?'':home)+'/login'
     const prefix=home==='/'?'staff':'portal'
     let stage='switch'
-    await page.route('**/*',localForm)
+    if(!limited.has(page.context()))throw Error('Missing isolated browser boundary')
     try{
       if(page.url()!=='about:blank'){
         if(new URL(page.url()).origin!==app)throw Error()
@@ -82,12 +94,12 @@ export function fiveLogin(defaultPage:Page){
       await page.waitForURL(app+home,{timeout:20000})
       await page.locator(home==='/'?'header.work-top':'main#portal-content').waitFor({state:'visible'})
       if(page.url()!==app+home)throw Error()
+      await page.waitForLoadState('networkidle',{timeout:15000})
+      if(page.url()!==app+home)throw Error()
       console.log('PASS HQ form login / '+name)
     }catch{
       // Playwright's default form error can contain the attempted input.
       throw Error('HQ form login failed / '+name+' / '+stage)
-    }finally{
-      await page.unroute('**/*',localForm)
     }
   }
   return {remember,role}
