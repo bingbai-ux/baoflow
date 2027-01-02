@@ -78,17 +78,23 @@ export async function prepareCupMaterials(product,active,originals,assets){
       }},files)
       /** @type {AbortSignal[]} */
       const checks=[]
+      const reads=new Map()
       /** @type {NonNullable<Reader['reviewUse']>} */
       const reviewUse=async(actor,deal,id,grant)=>{
         const verified=await read(actor,deal,id,grant)
-        if(verified)checks.push(verified.invalidated)
+        if(verified){
+          reads.set(grant,(reads.get(grant)??0)+1)
+          checks.push(verified.invalidated)
+        }
         return verified
       }
       return {reviewUse,complete(){
-        assert.ok(checks.length>0)
+        // At least one full registered read must include the entry and
+        // both sides of the private file lookup.
+        assert.ok([...reads.values()].some(count=>count>=3))
         lifetime.abort()
         assert.ok(checks.every(signal=>signal.aborted))
-        console.log('PASS HQ adopted material / registered private photo, director login, same cup drawing and paper. Internal review only.')
+        console.log('PASS HQ adopted material / registered private photo, director login, fresh checks of the cup drawing and paper. Internal review only.')
       }}
     },
     /** @param {(reader:Reader)=>Promise<unknown>} inspect @param {unknown} held */

@@ -758,16 +758,6 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
       'unapproved initial quantity is quote-only')
     requireFact(!('statement' in port)&&!('statement' in withIssuer(session)),
       'no declaration command without the separate publication owner')
-    await trialComparison(buyer,{product,packing},issued,demand=>bind(session,true,undefined,demand),
-      async(demand,exercise)=>{
-        const otherLogin=await loginAgain()
-        try{
-          await exercise(bind(otherLogin,true,undefined,demand))
-        }finally{
-          requireFact(!(await otherLogin.auth.signOut({scope:'local'})).error,'close new comparison session')
-        }
-      })
-    requireFact((await countStored()).count===0,'comparisons never generate a purchase receipt')
     // Isolated replacements after inspection. Keep the issuer's decision
     // unchanged even when a new answer quotes exactly the same amount.
     const newAnswer=publication('exercise-answer-F2',until(1),answer,answerOrigin)
@@ -801,17 +791,18 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
       'a different factory review cannot authorize the selected quotation')
     requireFact(await readInitialCupProof(session,dealId,productSource,{...reviewedLine,quoteId:randomUUID()})===null&&
       !confirmed.length,'another quote at the same price cannot reuse the inspection')
-    async function prepareInitial(){
-      const initial=withIssuer(session)
-      const reviewed=await initial.inspect()
-      requireFact(reviewed.state==='approved'&&reviewed.canAccept,'verified print and purchase targets')
+    async function prepareInitial(initial){
       const terms=await initial.prepare(picks,'transfer')
-      assertInitial(terms.state==='prepared'&&terms.canAccept&&terms.totalJpy===2787,'one initial quantity')
-      return {initial,terms}
+      assertInitial(terms.state==='prepared'&&terms.canAccept&&terms.goods===tier.grossJpy&&
+        terms.services===0&&terms.totalJpy===2787,'one initial quantity, bulk delivery without storage')
+      return terms
     }
-    const staged=await prepareInitial()
+    const staged=withIssuer(session)
+    const reviewed=await staged.inspect()
+    requireFact(reviewed.state==='approved'&&reviewed.canAccept,'verified print and purchase targets')
+    const stagedTerms=await prepareInitial(staged)
     replaceAtCommit=true
-    const stopped=await staged.initial.accept(staged.terms.fingerprint)
+    const stopped=await staged.accept(stagedTerms.fingerprint)
     requireFact(!replaceAtCommit&&stopped.state==='lookup'&&approvedCup.proof.invalidated.aborted&&!confirmed.length&&
       !original&&(await countStored()).count===0,'equipment replacement at commit left no initial receipt')
     const stale=await withIssuer(session).inspect()
@@ -820,12 +811,37 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     // new checkout and a fresh window, never replay the previous request.
     replaceEquipment(equipment)
     requireFact(approvedCup.proof.invalidated.aborted,'restoring equipment never restores an old purchase')
-    const {initial,terms}=await prepareInitial()
-    const beforeSave=priceReads
-    const saved=await initial.accept(terms.fingerprint)
-    requireFact(priceReads>=beforeSave+2,'published selling tier read before and after saving')
-    assertInitial(saved.state==='review'&&same(confirmed,['save'])&&same(await countStored(),
-      {count:1,quantity:100,request:saved.requestId,status:'accepted'}),'unique committed initial pair')
+    const master={product,packing}
+    const saved=await trialComparison(buyer,master,issued,demand=>bind(session,true,undefined,demand),
+      async(demand,exercise)=>{
+        const otherLogin=await loginAgain()
+        try{
+          const {initial,terms,usage}=await exercise(bind(otherLogin,true,undefined,demand),prepareInitial)
+          requireFact((await countStored()).count===0,'comparisons never generate a purchase receipt')
+          // Explicitly accept the original 100-unit selection exactly once.
+          const beforeSave=priceReads
+          const receipt=await initial.accept(terms.fingerprint)
+          requireFact(priceReads>=beforeSave+2,'published selling tier read before and after saving')
+          const stored=await countStored()
+          assertInitial(receipt.state==='review'&&same(confirmed,['save'])&&same(stored,
+            {count:1,quantity:100,request:receipt.requestId,status:'accepted'}),'unique committed initial pair')
+
+          // The accepted checkout is now lookup-only. Withdraw through the
+          // same declaration owner under the second authenticated login.
+          const {bindBuyerUsage}=await import('../src/lib/commerce/usage-owner.ts')
+          const declarations=bindBuyerUsage(otherLogin,master,demand.declarations)
+          const current=await declarations.read()
+          requireFact(current.state==='read'&&same(current.current,usage.statement)&&!usage.invalidated.aborted,
+            'same declaration before withdrawal')
+          const withdrawn=await declarations.change(current.expected,{kind:'withdraw'})
+          requireFact(withdrawn.state==='read'&&withdrawn.current===null&&usage.invalidated.aborted&&
+            same(await initial.receipt(),receipt)&&same(await countStored(),stored)&&same(confirmed,['save']),
+            'withdrawal keeps the exact original purchase proof and one 100-unit receipt')
+          return receipt
+        }finally{
+          requireFact(!(await otherLogin.auth.signOut({scope:'local'})).error,'close new comparison session')
+        }
+      })
     requireFact((await withIssuer(foreign).receipt()).state==='lookup','foreign initial receipt withheld')
     const fresh=await loginAgain()
     try{

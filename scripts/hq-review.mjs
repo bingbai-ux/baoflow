@@ -211,27 +211,31 @@ try{
       checks.push(['usage-entry','src/components/portal/client-portal.tsx','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8','4e9228989c1db40e5e2ebbd5847903adbc5fda63'])
       assert.equal(git(['rev-parse',tree+':src/lib/commerce/stock-action.ts']),'22fc7376f1dfa4ca92fb6b01528274e0bc1a626c')
       checks.push(['case-intake','src/app/(main)/deals/[id]/page.tsx','376cc22128573a21a4f03fe076ba1491f990e1b1','239211d86c88036ef43351a4efc5034706a2d895'])
+      // Approved R100 and R105 entries are independent. No fixture or
+      // private source can be selected by a query or a browser action.
+      assert.equal(git(['rev-parse',tree+':src/lib/growth/case-publications.ts']),'e3ec61ce240510c4b99d282a51b6e00a1ee2dd85')
+      checks.push(['creative-entry','src/app/(main)/deals/[id]/page.tsx',
+        '239211d86c88036ef43351a4efc5034706a2d895','9c333078a2421d47bdce1497f933b69063867a38'])
       checks.push(['purchase-check','src/app/(main)/deals/[id]/production/page.tsx','1d01cb6bb8032601ace613bf54619153a5626d8e','38672732de30e48d1db9ebdbed85a3189eb60a93'])
       checks.push(['payment-status','src/app/(main)/deals/[id]/settlement/page.tsx','aa9581dd55f1f3adce8cabfda266bac9a9cd0006','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'])
     }
     if(operations)checks.push(['operations-entry','src/app/(main)/deals/[id]/page.tsx',
-      '239211d86c88036ef43351a4efc5034706a2d895','8d75aafa61b7ff5cf1e6ec9149703eec8a8e9613'])
+      '9c333078a2421d47bdce1497f933b69063867a38','3a7b06c472c63f9f359c7ee6fb4ebbc424755ec7'])
     if(factory)checks.push(['factory-screen','src/app/(main)/deals/[id]/production/page.tsx',
       '38672732de30e48d1db9ebdbed85a3189eb60a93','538f84a1f49e1121b366cc1bc79786fe09c6d11e'])
     if(supplier)checks.push(['supplier-screen','src/app/(main)/deals/[id]/settlement/page.tsx',
       '057c5bef236fa6dd9b0dcc9ecc0e3a108e274988','378759287f563847d1a7de7798b02dc1f33b4549'])
     if(recheck){
-      // Only the disposable case page uses a fixture. Never mount this
-      // transport on the ordinary business or purchase inspection.
-      checks.push(['creative-entry','src/app/(main)/deals/[id]/page.tsx',
-        '239211d86c88036ef43351a4efc5034706a2d895','722330d2d284cd1c33da2666f168758e8b0d9d13'])
+      // Only this disposable server has the synthetic appointments.
+      checks.push(['creative-issuer','src/lib/growth/case-publications.ts',
+        'e3ec61ce240510c4b99d282a51b6e00a1ee2dd85','fd32558e224088e2ad4133a81ccbdbb72c63ed2f'])
       checks.push(['creative-material','tests/fixtures/growth-creative-pg.ts',
         '764ddecfa84e6975cc7f9f7c4917e75f224cc9af','f384b9db422211dfe2f2c33b80abe11edf0feb21'])
       checks.push(['creative-auth','tests/growth-postgres.integration.mjs',
         '5e1ae6ed56a2fbed51302c320ecefe2721e6d401','2ded1decc2ddb9b76b0a1965d8772e2b2ef2328d'])
       const verifier=git(['show',tree+':tests/hq-creative-screen.mjs'])
       for(const [name,path,,hash] of checks){
-        if(name==='creative-auth'||name==='creative-entry')
+        if(name==='creative-auth'||name==='creative-entry'||name==='creative-issuer')
           assert.ok(verifier.includes("git('hash-object','"+path+"')==='"+hash+"'"),'Mismatched case reader pin')
       }
     }

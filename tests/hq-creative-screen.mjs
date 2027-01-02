@@ -81,7 +81,8 @@ async function screenCase(config,dealId,reviewer,manager,sales,desk,campaign){
   assert.ok(campaign?tested.has(config)&&adopt:!existsSync('.next'))
   const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
   assert.ok(root===git('rev-parse','--show-toplevel')&&git('log','-1','--format=%s')==='Ephemeral offline BAO review only'&&
-    !git('diff','--name-only','HEAD')&&git('hash-object','src/app/(main)/deals/[id]/page.tsx')==='722330d2d284cd1c33da2666f168758e8b0d9d13'&&
+    !git('diff','--name-only','HEAD')&&git('hash-object','src/app/(main)/deals/[id]/page.tsx')==='9c333078a2421d47bdce1497f933b69063867a38'&&
+    git('hash-object','src/lib/growth/case-publications.ts')==='fd32558e224088e2ad4133a81ccbdbb72c63ed2f'&&
     git('hash-object','tests/growth-postgres.integration.mjs')==='2ded1decc2ddb9b76b0a1965d8772e2b2ef2328d')
   const runtime={
     BAO_TEST_PROJECT:project,BAO_TEST_REVIEW:'fixture',BAO_TEST_BUILT:'1',LOCAL_SUPABASE_URL:gate,

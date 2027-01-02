@@ -18,7 +18,8 @@ const screens=[
   ['src/components/portal/client-portal.tsx',usage?'381e439fc67eb5dcf1e34218f9f53a6df6475ab1':'4e9228989c1db40e5e2ebbd5847903adbc5fda63'],
   ['src/lib/commerce/stock-action.ts',usage?'4f17dd445c2518b90f2f9323885c676f51bb2c54':
     trial?'78c9184736a08f84be8f04614f67ee1461c71918':'22fc7376f1dfa4ca92fb6b01528274e0bc1a626c'],
-  ['src/app/(main)/deals/[id]/page.tsx','239211d86c88036ef43351a4efc5034706a2d895'],
+  ['src/lib/growth/case-publications.ts','e3ec61ce240510c4b99d282a51b6e00a1ee2dd85'],
+  ['src/app/(main)/deals/[id]/page.tsx','9c333078a2421d47bdce1497f933b69063867a38'],
   ['src/app/(main)/deals/[id]/production/page.tsx','38672732de30e48d1db9ebdbed85a3189eb60a93'],
   ['src/app/(main)/deals/[id]/settlement/page.tsx','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
 ]

@@ -190,7 +190,7 @@ export async function trialComparison(scope,master,issued,open,reenter){
     issuedUsage.statement.period==='month','only the entered quantity is declared')
   // After a new login, the buyer deliberately selects the saved input.
   // Consent for replenishment does not itself allow an automatic comparison.
-  await reenter(demand,async next=>{
+  return reenter(demand,async(next,prepare)=>{
     check(next!==checkout&&(await next.inspect()).state==='approved','approved edition after a fresh login')
     const noInput=await next.compare({...selection,usage:null})
     check(same(noInput,first),'replenishment consent does not select purchase usage')
@@ -214,11 +214,30 @@ export async function trialComparison(scope,master,issued,open,reenter){
     check(end.state==='read'&&end.usage===null&&current.invalidated.aborted&&
       await publication()===null&&held(await compare(active))&&trial.writes===3,
       'withdrawal also stops comparison by reference in the other login')
+    const stale=await checkout.statement(0,{kind:'share',version:confirmation.version,usage:original,agreed:true})
+    check(stale.state==='held'&&trial.writes===3&&same(first,await compare(null))&&same(monthly,await compare(original)),
+      'the earlier login cannot restore a withdrawn declaration or change price')
+    console.log('PASS HQ usage at checkout / One approved carton, same issuer on fresh login. Price without input and manual entry preserved. Explicit saved revision, changed day rate and withdrawal across logins.')
+
+    // Only the buyer's explicit bulk selection is prepared. The storage
+    // comparison below never selects a plan or accepts a purchase.
+    const ten=await checkout.statement(0,{kind:'share',version:end.version,usage:{period:'day',text:'10'},agreed:true})
+    const unchanged=(view,required,days)=>view.state==='comparison'&&view.demand.required===required&&
+      view.rows.length===1&&view.rows[0].coverage?.days===days&&same({...view.rows[0],coverage:null},estimate)
+    check(ten.state==='read'&&unchanged(await compare({savedVersion:ten.version}),600,10),'ten per day at the original rate')
+    const terms=await prepare(checkout)
+    const seen=await next.statement(0,{kind:'read'})
+    check(same(seen,ten),'the other login reads the same declaration before correcting it')
+    const twenty=await next.statement(0,{kind:'share',version:seen.version,usage:{period:'day',text:'20'},agreed:true})
+    check(twenty.state==='read'&&twenty.version!==ten.version&&held(await compare({savedVersion:ten.version})),
+      'a separate login invalidates the selected rate only')
+    const latest=await checkout.statement(0,{kind:'read'})
+    const usage=await publication()
+    check(same(latest,twenty)&&unchanged(await compare({savedVersion:latest.version}),1200,5)&&trial.writes===5&&
+      usage?.statement.period==='day'&&usage.statement.quantity===20*usage.statement.scale,
+      'same approved quantity, packing, storage and price after the correction')
+    return {initial:checkout,terms,usage}
   })
-  const stale=await checkout.statement(0,{kind:'share',version:confirmation.version,usage:original,agreed:true})
-  check(stale.state==='held'&&trial.writes===3&&same(first,await compare(null))&&same(monthly,await compare(original)),
-    'the earlier login cannot restore a withdrawn declaration or change price')
-  console.log('PASS HQ usage at checkout / One approved carton, same issuer on fresh login. Price without input and manual entry preserved. Explicit saved revision, changed day rate and withdrawal across logins.')
 }
 
 export function trialStorage(issued,priceRevision,clientId,packing,payloadGrams){

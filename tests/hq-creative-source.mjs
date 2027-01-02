@@ -1,4 +1,4 @@
-// Imported only by the authenticated, temporary case-page overlay.
+// Only the disposable server issuer connects to the authenticated exercise.
 // No client-supplied reviewer, host, DB session or decision status.
 import {createConnection} from 'node:net'
 import {lstatSync} from 'node:fs'

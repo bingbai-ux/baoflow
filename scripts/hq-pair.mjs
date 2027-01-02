@@ -23,7 +23,8 @@ const clock='tests/local/hq-pair-close.mjs'
 const integrated=business||supply
 const screens=[
   ['src/components/portal/client-portal.tsx','4e9228989c1db40e5e2ebbd5847903adbc5fda63'],
-  ['src/app/(main)/deals/[id]/page.tsx',operationsScreen?'8d75aafa61b7ff5cf1e6ec9149703eec8a8e9613':'239211d86c88036ef43351a4efc5034706a2d895'],
+  ['src/lib/growth/case-publications.ts','e3ec61ce240510c4b99d282a51b6e00a1ee2dd85'],
+  ['src/app/(main)/deals/[id]/page.tsx',operationsScreen?'3a7b06c472c63f9f359c7ee6fb4ebbc424755ec7':'9c333078a2421d47bdce1497f933b69063867a38'],
   ['src/app/(main)/deals/[id]/production/page.tsx',supplyScreen?'9c1afa957f3161852c854c08a624e0b8a3648fc4':'38672732de30e48d1db9ebdbed85a3189eb60a93'],
   ['src/app/(main)/deals/[id]/settlement/page.tsx',supplierScreen?'378759287f563847d1a7de7798b02dc1f33b4549':collectionsScreen?'e84b66af5889e723dc165d348222062a5315e816':'057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
 ]
@@ -88,9 +89,16 @@ const example=media+'\n'+original+'\n'+`
         contact_id:contactId,contact_tag:record.tag,brand_id:null,address_id:null,acquired_on:date(),
         provider:'合成相談フォーム',basis:'合成の社内案内確認',confidence:'verified',
         consent:'granted',purpose:'growth',restriction:null,stopped:false,resume_reason:null}}))
-    await view(detail)
+    // Without an appointed desk a review URL must still open this case.
+    await view(detail+${process.argv[2]==='--business'?"'?check=creative'":"''"})
     const facts=page.locator('#case-info')
     if(!await facts.isVisible())await page.locator('[aria-controls="case-info"]').click()
+    if(${process.argv[2]==='--business'}){
+      await expect(page.getByRole('heading',{name:'原稿の再審査'})).toHaveCount(0)
+      await expect(page.locator('details.deal-ledger > span[hidden],.impact-case')).toHaveCount(0)
+      await expect(facts.locator('nav[aria-label="案件の業務台帳"]')).toHaveCount(1)
+      console.log('PASS HQ ordinary case / No appointment, existing ledger only. Review URL stays on the case.')
+    }
     await facts.getByText('営業の確認事項',{exact:true}).click()
     await expect(facts.getByRole('link',{name:'相談記録を確認'})).toHaveAttribute('href','/leads/'+leadId)
     await expect(facts).toContainText('法人番号を確認する')

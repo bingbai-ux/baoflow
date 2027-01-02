@@ -9,7 +9,7 @@ diff --git a/src/app/(main)/deals/[id]/page.tsx b/src/app/(main)/deals/[id]/page
 +import { caseRecheck } from '@/lib/growth/creative-recheck'
 +import type { Review } from '@/lib/growth/review'
 +import { CampaignLedger } from '@/components/growth/campaign-summary'
-+import { campaignExercise, reviewExercise } from '../../../../../tests/hq-creative-source.mjs'
++import { casePublications } from '@/lib/growth/case-publications'
  import { CaseIntake } from '@/lib/growth/case-intake'
  import { approvedAmount, waitingLabel } from '@/lib/deals/case-workspace'
 @@ -37,4 +43,5 @@
@@ -25,33 +25,34 @@ diff --git a/src/app/(main)/deals/[id]/page.tsx b/src/app/(main)/deals/[id]/page
 +async function content({ params, searchParams }: Props) {
    const { id } = await params
    const supabase = await createClient()
-@@ -79,4 +86,21 @@
+@@ -79,4 +86,23 @@
    if (dealError && dealError.code !== 'PGRST116') throw new Error('Deal could not be loaded')
    if (!deal) notFound()
-+  if ((await searchParams).check==='creative') {
-+    const actor=user.id
++  const actor=user.id
++  if (!deal.archived_at&&casePublications.review&&(await searchParams).check==='creative') {
 +    async function lookupAction(){
 +      'use server'
-+      return caseRecheck(id,actor,reviewExercise).lookup()
++      if (!casePublications.review) return {state:'blocked'} as const
++      return caseRecheck(id,actor,casePublications.review).lookup()
 +    }
 +    async function submitAction(stamp:string,version:string,review:Review){
 +      'use server'
-+      return caseRecheck(id,actor,reviewExercise).submit(stamp,version,review)
++      if (!casePublications.review) return {state:'blocked'} as const
++      return caseRecheck(id,actor,casePublications.review).submit(stamp,version,review)
 +    }
 +    return <CreativeRecheck key={id} lookupAction={lookupAction} submitAction={submitAction}/>
 +  }
-+  const actor=user.id
 +  async function campaignAction(){
 +    'use server'
-+    return caseCampaign(id,actor,campaignExercise)
++    if (!casePublications.campaign) return {state:'hidden'} as const
++    return caseCampaign(id,actor,casePublications.campaign)
 +  }
 
    // 認証と案件へのアクセスを確認してから、互いに依存しない読み込みを同時に開始する。
-@@ -226,5 +250,6 @@
+@@ -226,5 +252,6 @@
                <Link href={`/deals/${id}/production`}>工場条件・支払・製造開始を確認</Link>
                <Link href={`/deals/${id}/documents`}>帳票履歴を開く</Link>
--            </nav>
-+            </nav>
-+            {!deal.archived_at&&<CampaignLedger key={id} lookupAction={campaignAction}/>}
+             </nav>
++            {!deal.archived_at&&casePublications.campaign&&<CampaignLedger key={id} lookupAction={campaignAction}/>}
            </details>
          </div>

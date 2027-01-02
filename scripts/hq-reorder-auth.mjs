@@ -17,7 +17,8 @@ const printing=cupStudio||factoryScreen||process.argv.length===3 && process.argv
 const approved=printing||purchaseRecovery||process.argv.length===3 && process.argv[2]==='--purchase'
 const screens=[
   ['src/components/portal/client-portal.tsx',approved?'094cd45d5bf0b79e8d87a5fab59bdbc15c361cde':'4e9228989c1db40e5e2ebbd5847903adbc5fda63'],
-  ['src/app/(main)/deals/[id]/page.tsx','239211d86c88036ef43351a4efc5034706a2d895'],
+  ['src/lib/growth/case-publications.ts','e3ec61ce240510c4b99d282a51b6e00a1ee2dd85'],
+  ['src/app/(main)/deals/[id]/page.tsx','9c333078a2421d47bdce1497f933b69063867a38'],
   ['src/app/(main)/deals/[id]/production/page.tsx',factoryScreen?'538f84a1f49e1121b366cc1bc79786fe09c6d11e':'38672732de30e48d1db9ebdbed85a3189eb60a93'],
   ['src/app/(main)/deals/[id]/settlement/page.tsx','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
 ]
