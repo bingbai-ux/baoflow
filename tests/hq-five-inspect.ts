@@ -2,6 +2,7 @@ import {expect,type Page} from '@playwright/test'
 import type {DeliveryPlan,Order} from '../src/lib/fulfillment/model'
 import {measureTask} from './hq-five-counts'
 import {limitDesk} from './hq-five-login'
+import {matchesShipment,matchesShipmentSet,type ShipmentMode} from './hq-five-shipment'
 
 const origin='http://127.0.0.1:3200'
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/
@@ -14,26 +15,28 @@ type Inspection={id:string;plan_id:string;created_by:string;received_on:string;a
 // Both writes are on the signed-in customer's ordinary inspection form.
 export async function inspectShipment(page:Page,role:(name:string)=>Promise<void>,orderId:string,
   plan:DeliveryPlan,index:number,day:string,buyer:string|undefined,
-  read:()=>Promise<Order>,records:()=>Promise<Inspection[]|null>){
+  read:()=>Promise<Order>,records:()=>Promise<Inspection[]|null>,mode:ShipmentMode='split'){
   let stage='専用の合成便と顧客'
   try{
     await limitDesk(page.context())
-    if(new URL(page.url()).origin!==origin||!buyer||![buyer,orderId,plan.id].every(id=>uuid.test(id))||
-      !plan.shipping_ref.startsWith('SYN-')||!uuid.test(plan.shipping_ref.slice(4))||plan.quantity!==20||
-      plan.cartons!==1||![0,1,2].includes(index)||!/^\d{4}-\d\d-\d\d$/.test(day))throw Error()
+    if(new URL(page.url()).origin!==origin||!buyer||![buyer,orderId].every(id=>uuid.test(id))||
+      !matchesShipment(plan,index,mode)||plan.method!=='sea'||plan.revision!==1||
+      !plan.clearance_id||!uuid.test(plan.clearance_id)||!/^\d{4}-\d\d-\d\d$/.test(day))throw Error()
+    const {quantity,cartons}=plan
     const first=index===0,detail='/portal/shipments/'+orderId+'?plan='+plan.id
     const view=page.getByRole('region',{name:'お届けと検収',exact:true})
     const selection=view.getByLabel('便を選択')
     async function selected(){
       if(page.url()!==origin+detail)throw Error()
       await expect(selection).toHaveValue(plan.id)
-      await expect(view.getByRole('heading',{name:plan.shipping_ref+'・20個・1箱 ／ 船便',exact:true})).toBeVisible()
+      const label=plan.shipping_ref+'・'+quantity+'個・'+cartons+'箱 ／ 船便'
+      await expect(view.getByRole('heading',{name:label,exact:true})).toBeVisible()
     }
     async function current(){
       const order=await read()
-      const p=order.plans.find(item=>item.id===plan.id)
-      if(order.id!==orderId||order.unit!=='個'||order.plans.length!==3||
-        order.plans.some(item=>item.quantity!==20||item.cartons!==1)||!p||p.shipping_ref!==plan.shipping_ref||
+      const p=order.plans[index]
+      if(order.id!==orderId||order.unit!=='個'||!matchesShipmentSet(order.plans,mode)||
+        !p||p.id!==plan.id||p.shipping_ref!==plan.shipping_ref||p.quantity!==quantity||p.cartons!==cartons||
         p.recipient!=='Synthetic domestic recipient'||!p.reports.some(item=>item.kind==='carrier_delivered')||
         !p.open||!p.inspections||p.document)throw Error()
       return {...p,open:p.open,inspections:p.inspections}
@@ -45,21 +48,21 @@ export async function inspectShipment(page:Page,role:(name:string)=>Promise<void
     await page.getByRole('navigation',{name:'作業メニュー'}).locator('a[href="/portal/shipments"]').click()
     await expect(page).toHaveURL(origin+'/portal/shipments')
     const link=page.locator(`a.partner-order[href="${detail}"]`).filter({hasText:plan.shipping_ref})
-    await expect(link).toContainText('20個')
+    await expect(link).toContainText('・ '+quantity+'個')
     await link.click()
     await expect(page).toHaveURL(origin+detail)
     await selected()
-    stage='配達済み・未検収の20個'
+    stage='配達済み・未検収の'+quantity+'個'
     const before=await current()
     if(before.accepted!==0||before.open.length||before.inspections.length||(await records())?.length!==0)throw Error()
-    await expect(view).toContainText('未確認 20個')
+    await expect(view).toContainText('未確認 '+quantity+'個')
     const expected:Inspection[]=[]
     async function save(recheck:boolean){
       const attempt='第'+(index+1)+'便 '+(recheck?'再検収':'検収')
       stage=attempt+' 対象の入力欄'
-      const accepted=recheck?1:first?19:20,defective=first&&!recheck?1:0
+      const accepted=recheck?1:first?19:quantity,defective=first&&!recheck?1:0
       const evidence=recheck?rechecked:first?damaged:normal
-      const total=20-defective
+      const total=quantity-defective
       const action=recheck?'再検収を記録':'確認した数量を記録'
       if(recheck)await view.getByText('交換・修正分の再検収',{exact:true}).click()
       // has is relative to each candidate form. Including the whole region
@@ -79,7 +82,7 @@ export async function inspectShipment(page:Page,role:(name:string)=>Promise<void
       stage=attempt+' 確定'
       await submit.click()
       stage=attempt+' 保存直後の検収済み数量'
-      await expect(view.getByRole('heading',{name:`検収済み ${total} / 20個`,exact:true})).toBeVisible({timeout:20000})
+      await expect(view.getByRole('heading',{name:`検収済み ${total} / ${quantity}個`,exact:true})).toBeVisible({timeout:20000})
       stage=attempt+' 記録の受付表示'
       await expect(view.getByRole('status').filter({hasText:'記録しました。'})).toBeVisible()
       stage=attempt+' 記録済みの便と操作欄'
@@ -116,7 +119,7 @@ export async function inspectShipment(page:Page,role:(name:string)=>Promise<void
     stage='再読込後の数量と検収履歴'
     await page.reload()
     await selected()
-    await expect(view).toContainText('検収済み 20 / 20個')
+    await expect(view).toContainText(`検収済み ${quantity} / ${quantity}個`)
     await expect(view).not.toContainText('不良保留中')
     await view.getByText('検収履歴',{exact:true}).click()
     for(const item of expected){
@@ -128,7 +131,7 @@ export async function inspectShipment(page:Page,role:(name:string)=>Promise<void
   }catch{
     // No customer names, links or original records in test failure logs.
     const content=await page.getByRole('region',{name:'お届けと検収',exact:true}).innerText().catch(()=>'')
-    const flags=['記録しました。','不良保留中','全数検収済み','確認した数量を記録','検収済み 19','検収済み 20']
+    const flags=['記録しました。','不良保留中','全数検収済み','確認した数量を記録','検収済み 19','検収済み 20','検収済み 60']
     throw Error('合成直送便の検収を確認できません。'+stage+' '+flags.filter(flag=>content.includes(flag)).join(' / '))
   }
 }

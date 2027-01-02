@@ -4,6 +4,7 @@ import {factoryTask} from '../src/lib/factory-workflow/work'
 import type {DeliveryPlan,StaffOrder} from '../src/lib/fulfillment/model'
 import {measureTask} from './hq-five-counts'
 import {limitDesk} from './hq-five-login'
+import {directLoads} from './hq-five-allocation'
 
 const origin='http://127.0.0.1:3200'
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
@@ -12,32 +13,42 @@ const source='Synthetic dispatch',evidence='Synthetic verified custody record'
 // The signed-in factory records only the three direct consignments.
 // Read back all plans after each save, including the ones not yet dispatched.
 export async function dispatchPlans(page:Page,orderId:string,planned:readonly DeliveryPlan[],
-  stamp:string,current:()=>Promise<StaffOrder>){
+  stamp:string,current:()=>Promise<StaffOrder>,mode:'split'|'direct'='split'){
   let stage='合成発注と出荷承認',index=0
   try{
     await limitDesk(page.context())
+    const loads=directLoads(mode),reserved=mode==='direct'?100:60
     if(page.url()!==origin+'/factory'||!uuid.test(orderId)||planned.length!==3||
       !/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?$/.test(stamp)||
       new Set(planned.map(p=>p.id)).size!==3||new Set(planned.map(p=>p.shipping_ref)).size!==3||
       new Set(planned.map(p=>p.clearance_id)).size!==3)throw Error()
-    for(const p of planned){
+    for(const [i,p] of planned.entries()){
       if(!uuid.test(p.id)||!p.shipping_ref.startsWith('SYN-')||!uuid.test(p.shipping_ref.slice(4))||
         !p.clearance_id||!uuid.test(p.clearance_id)||p.revision!==1||!p.dispatch_ready||
-        p.quantity!==20||p.cartons!==1||p.method!=='sea'||p.reports.length||
+        !p.lot_id||!uuid.test(p.lot_id)||!p.lot_code?.startsWith('SYNTH-')||!uuid.test(p.lot_code.slice(6))||
+        !p.label_id||!uuid.test(p.label_id)||p.quantity!==loads[i]||p.cartons!==loads[i]/20||p.method!=='sea'||p.reports.length||
         p.china_address!=='Synthetic export depot'||p.recipient!=='Synthetic domestic recipient')throw Error()
     }
     const instant=await page.evaluate(local=>new Date(local).getTime(),stamp)
     if(!Number.isFinite(instant))throw Error()
     const recorded=new Map<string,string>()
+    let edition:string[]|undefined
     async function verify(){
       const order=await current()
       if(order.id!==orderId||order.quantity!==100||order.unit!=='個'||order.deal_status!=='in_production'||
-        order.plans.length!==3||!order.qc_current||!order.ship_ready||order.approved!==100||order.reserved!==60||
-        order.lots.length!==1||order.lots[0].quantity!==100||order.lots[0].remaining!==40)throw Error()
+        order.production!==true||order.qc_version!==1||!order.submission_id||!order.food?.approved||order.food.revision!==1||
+        order.plans.length!==3||!order.qc_current||!order.ship_ready||order.approved!==100||order.reserved!==reserved||
+        order.valid_labels.length!==1||order.lots.length!==1||order.lots[0].quantity!==100||
+        order.lots[0].remaining!==100-reserved)throw Error()
+      const now=[order.deal_id,order.spec_revision,order.submission_id,order.food.id]
+      if(!now.every(value=>uuid.test(value)))throw Error()
+      edition??=now
+      expect(now).toEqual(edition)
       for(const plan of planned){
         const p=order.plans.find(row=>row.id===plan.id)
         if(!p||p.clearance_id!==plan.clearance_id||p.revision!==plan.revision||p.shipping_ref!==plan.shipping_ref||
-          p.lot_id!==order.lots[0].id||p.lot_code!==order.lots[0].code||p.quantity!==20||p.cartons!==1||
+          p.lot_id!==order.lots[0].id||p.lot_code!==order.lots[0].code||p.lot_id!==plan.lot_id||p.lot_code!==plan.lot_code||
+          p.label_id!==plan.label_id||p.label_id!==order.valid_labels[0]||p.quantity!==plan.quantity||p.cartons!==plan.cartons||
           p.method!=='sea'||p.accepted!==0||p.document)throw Error()
         const reference=recorded.get(p.id)
         if(!reference){
@@ -65,8 +76,8 @@ export async function dispatchPlans(page:Page,orderId:string,planned:readonly De
     for(const p of planned){
       index++
       stage='便番号・箱数・工場の表示範囲'
-      const heading=p.shipping_ref+'・20件・1箱 ／ 海运'
-      await expect(select.locator(`option[value="${p.id}"]`)).toHaveText(p.shipping_ref+' ／ 20件 ／ 请记录实际发货')
+      const heading=p.shipping_ref+'・'+p.quantity+'件・'+p.cartons+'箱 ／ 海运'
+      await expect(select.locator(`option[value="${p.id}"]`)).toHaveText(p.shipping_ref+' ／ '+p.quantity+'件 ／ 请记录实际发货')
       if(await select.inputValue()!==p.id)await select.selectOption(p.id)
       async function selected(){
         await expect(page).toHaveURL(origin+path)

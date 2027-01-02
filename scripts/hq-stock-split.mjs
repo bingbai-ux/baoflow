@@ -1,4 +1,4 @@
-// Run one split-allocation branch of #9's synthetic example. Never edit the
+// Run one branch of #9's isolated synthetic example. Never edit the
 // original tests or include these additions in a normal customer build.
 import {execFileSync,spawnSync} from 'node:child_process'
 import {existsSync,readFileSync,realpathSync,unlinkSync,writeFileSync} from 'node:fs'
@@ -14,7 +14,8 @@ const file='tests/local/hq-stock-split.spec.ts',delivery='tests/local/hq-stock-d
 const clock='tests/local/hq-stock-close.mjs'
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
 const resume=process.argv.length===3 && process.argv[2]==='--resume'
-const five=resume||process.argv.length===3 && process.argv[2]==='--five'
+const direct=process.argv.length===3 && process.argv[2]==='--direct'
+const five=direct||resume||process.argv.length===3 && process.argv[2]==='--five'
 const usage=five||process.argv.length===3 && process.argv[2]==='--usage'
 const trial=process.argv.length===3 && process.argv[2]==='--trial'
 const business=usage||trial||process.argv.length===3 && process.argv[2]==='--business'
@@ -57,7 +58,7 @@ function before(input,anchor){
 }
 
 // Keep the original synthetic accounts, commercial terms, two-sided proof
-// and production checks. This branch ends at partial deliveries, never at a
+// and production checks. The split branch ends at partial deliveries, never at a
 // "delivered" transition or the collection of a final payment.
 let example=before(readFileSync(base,'utf8'),'  const shippedDocs=await runFulfillmentFlow(')
 example=change(example,"from './phase1-fulfillment-flow'","from './hq-stock-delivery'")
@@ -403,6 +404,75 @@ ${answer}
   await guest.close()
   verifyRender()
   console.log('PASS HQ matched original contract / second of two equal quotes, answered edition reopened, one pending 1394, other unchanged')
+})
+
+`+example.slice(footer)
+}
+// A separate complete direct order. No warehouse fixture, earlier receipt or
+// historical purchase can satisfy this branch. Use the three actual plan IDs,
+// the signed-in work queues and the existing local-only note/PDF checks.
+if(direct){
+  partial=change(partial,'cartons:1,shipping_ref','cartons:quantity/20,shipping_ref')
+  partial=change(partial,"await approveCartons(page,initial,release,current)","await approveCartons(page,initial,release,current,'direct')")
+  partial=change(partial,'[20,20,20]','[20,20,60]')
+  partial=change(partial,"await dispatchPlans(page,orderId,planned,stamp,current)","await dispatchPlans(page,orderId,planned,stamp,current,'direct')")
+  partial=change(partial,"index,planned,actorId:sessions.get(part)?.user.id,","index,planned,actorId:sessions.get(part)?.user.id,mode:'direct',")
+  partial=change(partial,".eq('plan_id',pid)))",".eq('plan_id',pid)),'direct')")
+  partial=change(partial,start,`  expect(await task()).toBe('tracking')
+  const {directDelivery}=await import('../hq-five-delivery')
+  const delivery=directDelivery(page,initial,company.client_id,planned,current)
+  await role('staff')
+  await delivery.ship()
+  expect((await current()).deal_status).toBe('shipped')
+  const documents:string[]=[]
+${start}`)
+  const send="    await panel.getByRole('checkbox',{name:/顧客が全数を検収/}).check()"
+  const end="  }\n  expect((await current()).deal_status).toBe('in_production')\n}\n"
+  partial=change(partial,end,`    expect((await execute(client,'inspect',receipt)).error).not.toBeNull()
+    await role('staff')
+    await delivery.note(pid)
+`+source.slice(before(source,send).length))
+  const original=readFileSync(base,'utf8')
+  const section=(first,last)=>{
+    const a=before(original,first).length,b=before(original,last).length
+    if(a>=b)throw Error('Review the signed-in settlement steps')
+    return original.slice(a,b)
+  }
+  const prefix=before(example,'  await runFulfillmentFlow({orderId,admin,staff,client,factory,page})')
+  const footer=before(example,'async function leadToProject(').length
+  if(footer<=prefix.length)throw Error('Missing direct order prefix')
+  example=change(prefix,'紙カップ100個の直送と保管を分け、再検収、確保、出庫と残数を照合する',
+    '紙カップ100個の3便を全量直送し、検収、納品書、残額と前回の金額を照合する')+
+    section('  const shippedDocs=await runFulfillmentFlow(', '  expect(evidence.current.all.decision)')+`
+  const {openSettledCase}=await import('../hq-five-settled')
+  await role('staff')
+  await openSettledCase(page,dealId,company,false)
+`+section("  const agenda=page.getByRole('region',{name:'次の対応'})",'  await reconcileFreight(page,dealId)')+`
+  const last=await pay.report(1393)
+  await blocked(close(),/残額/)
+  const final=await pay.confirm(last.report_id)
+  expect(final.paid_in_full).toBe(true)
+  await role('staff')
+  await openSettledCase(page,dealId,company,true)
+`+section("  await expect(agenda).toContainText('納品書・再注文を確認')\n  const completed=",'  await ok(close())')+`
+  await role('client')
+  await page.setViewportSize({width:390,height:820})
+  const past=measureTask(page,'client-previous-order')
+  const historyTab=page.getByRole('navigation',{name:'お客様の表示'}).getByRole('button',{name:/^案件の進捗/})
+  await expect(historyTab).toBeVisible()
+  if(await historyTab.getAttribute('aria-pressed')!=='true')await historyTab.click()
+  await expect(historyTab).toHaveAttribute('aria-pressed','true')
+  const list=page.getByRole('list',{name:'案件の進捗',exact:true})
+  await expect(list).toContainText('コーヒースタンド 紙カップ')
+  const one=list.locator('details').filter({has:page.getByText('前回の注文内容を確認',{exact:true})})
+  await one.locator('summary').click()
+  await expect(one).toContainText('100個　商品計（税込） 2,787円')
+  await expect(one).toContainText('前回の金額です')
+  await expect(one).toContainText('現在の価格と受付を確認するまで再注文は保留です。')
+  await expect(page.getByRole('button',{name:'もう一度注文する'})).toHaveCount(0)
+  await past()
+  verifyRender()
+  console.log('PASS HQ direct / 20 + 20 + 60 accepted, 3 matching local PDFs, 1394 + 1393 matched. Prior total only, no reorder or warehouse.')
 })
 
 `+example.slice(footer)

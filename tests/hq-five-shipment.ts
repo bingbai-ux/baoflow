@@ -46,21 +46,37 @@ export async function checkShipmentWidth(surface: Locator) {
   expect(fits, '一覧・操作欄が画面の横幅に収まること').toBe(true)
 }
 
-type Plan = { id: string, shipping_ref: string, quantity: number, cartons: number }
+type Plan = Pick<DeliveryPlan, 'id' | 'shipping_ref' | 'quantity' | 'cartons' | 'revision' | 'clearance_id'>
+export type ShipmentMode = 'split' | 'direct'
+
+// The staff and customer lists use the same creation order. Quantities
+// distinguish the two journeys but never identify the selected consignment.
+export function matchesShipment(plan: Plan, index: number, mode: ShipmentMode) {
+  const larger = mode === 'direct' && index === 2
+  return (mode === 'split' || mode === 'direct') && [0,1,2].includes(index) &&
+    uuid.test(plan.id) && plan.shipping_ref.startsWith('SYN-') && uuid.test(plan.shipping_ref.slice(4)) &&
+    plan.quantity === (larger ? 60 : 20) && plan.cartons === (larger ? 3 : 1)
+}
+
+export function matchesShipmentSet(plans: readonly DeliveryPlan[], mode: ShipmentMode) {
+  return plans.length === 3 && new Set(plans.map(p => p.id)).size === 3 &&
+    new Set(plans.map(p => p.shipping_ref)).size === 3 &&
+    plans.every((p,i) => matchesShipment(p,i,mode) && p.method === 'sea')
+}
 type Report = {
   id: string, plan_id: string, leg_id: string, created_by: string, kind: string,
   occurred_at: string, reference: string, source: string, evidence: string
 }
-type Split = {
+type Assigned = {
+  mode?: ShipmentMode,
   index: number, planned: readonly DeliveryPlan[], actorId: string | undefined,
   records: () => Promise<Report[] | null>
 }
 
-// Every split carton has the same quantity. Resolve by the original plan
-// and leg IDs, never by quantity, display order or a shared destination.
-async function reports(split: Split, actor: string, kind: string, count: number) {
-  const {planned,actorId} = split
-  const rows = await split.records()
+// Resolve each original plan and leg even when two loads look identical.
+async function reports(assigned: Assigned, actor: string, kind: string, count: number) {
+  const {planned,actorId} = assigned
+  const rows = await assigned.records()
   if (!rows || rows.length !== count || new Set(rows.map(r => r.id)).size !== count) throw Error()
   return planned.slice(0,count).map(p => {
     const leg = p.legs.filter(l => l.segment === actor)
@@ -72,35 +88,35 @@ async function reports(split: Split, actor: string, kind: string, count: number)
   })
 }
 
-// 全量直送は代表の1便、分納は全3便を各担当の通常画面で記録する。
+// 従来の代表1便に加え、指定時は分納・全量直送とも3便を照合する。
 export async function recordShipment(
   page: Page, role: (name: string) => Promise<void>, orderId: string,
-  plan: Plan, actor: string, kind: string, dispatchedAt: string, split?: Split,
+  plan: Plan, actor: string, kind: string, dispatchedAt: string, assigned?: Assigned,
 ): Promise<void> {
   const step = steps.find(([owner, event]) => actor === owner && kind === event)
   if (!step || process.env.BAO_TEST_STACK !== 'isolated' || process.env.NEXT_PUBLIC_APP_URL !== origin ||
       !/^bao-check-[a-f0-9]{12}$/.test(process.env.BAO_TEST_PROJECT || '') ||
       !process.env.NODE_OPTIONS?.includes('local-mailpit-fetch.cjs') || new URL(page.url()).origin !== origin ||
-      !uuid.test(orderId) || !uuid.test(plan.id) || !plan.shipping_ref.startsWith('SYN-') ||
-      !uuid.test(plan.shipping_ref.slice(4)) || plan.quantity !== 20 || plan.cartons !== 1)
+      !uuid.test(orderId) || (!assigned && !matchesShipment(plan,0,'split')))
     throw Error('専用環境の合成便と担当区間を確認できません')
-  if (split) {
-    const {planned,index,actorId} = split
-    if (!actorId || !uuid.test(actorId) || ![0,1,2].includes(index) || planned.length !== 3 ||
+  if (assigned) {
+    const {planned,index,actorId,mode='split'} = assigned
+    if (!actorId || !uuid.test(actorId) || !matchesShipment(plan,index,mode) || !matchesShipmentSet(planned,mode) ||
         planned[index].id !== plan.id || planned[index].shipping_ref !== plan.shipping_ref ||
-        new Set(planned.map(p => p.id)).size !== 3 || new Set(planned.map(p => p.shipping_ref)).size !== 3 ||
-        planned.some(p => !uuid.test(p.id) || p.quantity !== 20 || p.cartons !== 1 ||
-          !p.shipping_ref.startsWith('SYN-') || !uuid.test(p.shipping_ref.slice(4)) ||
-          p.legs.filter(l => l.segment === actor && l.live && !l.revoked).length !== 1))
-      throw Error('分納の3便と担当者を確認できません')
+        planned[index].clearance_id !== plan.clearance_id || plan.revision !== 1 ||
+        new Set(planned.map(p => p.clearance_id)).size !== 3 ||
+        planned.some(p => p.revision !== 1 || !p.clearance_id || !uuid.test(p.clearance_id) ||
+          p.legs.filter(l => l.segment === actor).length !== 1 ||
+          !p.legs.some(l => l.segment === actor && uuid.test(l.id) && l.live && !l.revoked)))
+      throw Error('3便の出荷承認と担当者を確認できません')
   }
 
   return withShipmentViewport(page, actor === 'export', () =>
-    recordEvent(page, role, orderId, plan, step, dispatchedAt, split))
+    recordEvent(page, role, orderId, plan, step, dispatchedAt, assigned))
 }
 
 async function recordEvent(page: Page, role: (name: string) => Promise<void>, orderId: string,
-  plan: Plan, [actor, kind, title]: typeof steps[number], dispatchedAt: string, split?: Split) {
+  plan: Plan, [actor, kind, title]: typeof steps[number], dispatchedAt: string, assigned?: Assigned) {
   let stage = '担当者のログイン'
   try {
     await role(actor)
@@ -109,7 +125,7 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
     const list = '/logistics/shipments'
     const path = `${list}/${orderId}?plan=${plan.id}`
     await expect(page).toHaveURL(origin + list)
-    const finish=measureTask(page,actor+'-'+kind+(split?'-'+(split.index+1):''))
+    const finish=measureTask(page,actor+'-'+kind+(assigned?'-'+(assigned.index+1):''))
     const link = page.locator(`a.partner-order[href="${path}"]`).filter({ hasText: plan.shipping_ref })
     await expect(link).toContainText('・ ' + plan.quantity + '個')
     await checkShipmentWidth(link)
@@ -119,7 +135,7 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
     const selected = view.getByLabel('便を選択')
     await expect(selected).toHaveValue(plan.id)
     await expect(view.getByRole('heading').filter({ hasText: plan.shipping_ref }))
-      .toContainText(plan.shipping_ref + '・' + plan.quantity + '個・' + plan.cartons + '箱')
+      .toContainText(plan.shipping_ref + '・' + plan.quantity + '個・' + plan.cartons + '箱 ／ 船便')
 
     stage = '担当ごとの表示範囲'
     for (const [owner, marker] of [
@@ -135,7 +151,7 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
     const form = view.locator('form').filter({ has: button })
     await expect(form).toBeVisible()
     stage = '同じ実績の未登録と他便の原本'
-    const prior = split ? await reports(split, actor, kind, split.index) : []
+    const prior = assigned ? await reports(assigned, actor, kind, assigned.index) : []
     // Use the same isolated clock and browser timezone as the factory.
     const stamp = await shipmentTimestamp(page, dispatchedAt)
     const reference = 'REF-' + randomUUID()
@@ -164,11 +180,11 @@ async function recordEvent(page: Page, role: (name: string) => Promise<void>, or
     await expect(report).toBeVisible()
     stage = '同じ便の実績名'
     await expect(report).toContainText(' ／ ' + title)
-    if (split) {
+    if (assigned) {
       stage = '原本の便・担当区間・記録者・実績日時と他便の不変'
-      const saved = await reports(split, actor, kind, split.index + 1)
-      expect(saved.slice(0,split.index)).toEqual(prior)
-      const actual = saved[split.index]
+      const saved = await reports(assigned, actor, kind, assigned.index + 1)
+      expect(saved.slice(0,assigned.index)).toEqual(prior)
+      const actual = saved[assigned.index]
       const when = await page.evaluate(local => new Date(local).getTime(), stamp)
       if (actual.plan_id !== plan.id || actual.reference !== reference || Date.parse(actual.occurred_at) !== when)
         throw Error()

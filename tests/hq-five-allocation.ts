@@ -12,16 +12,21 @@ type Approval={
   instruction_ref:string;legs:Record<Segment,Record<string,unknown>>
 }
 
-// Only the three direct cartons. The two warehouse cartons still need their
-// own bookings. An approval does not report a dispatch, arrival or acceptance.
+// The split leaves two cartons for separate warehouse bookings.
+export function directLoads(mode:'split'|'direct'){
+  if(mode!=='split'&&mode!=='direct')throw Error('合成直送の区分を確認できません')
+  return mode==='direct'?[20,20,60]:[20,20,20]
+}
+
+// An approval does not report a dispatch, arrival or acceptance.
 export async function approveCartons(page:Page,first:StaffOrder,release:(n:number,left:number)=>Approval,
-  current:()=>Promise<StaffOrder>){
+  current:()=>Promise<StaffOrder>,mode:'split'|'direct'='split'){
   let stage='営業担当と発注'
   try{
     await limitDesk(page.context())
-    const path='/deals/'+first.deal_id+'/shipping?order='+first.id
+    const path='/deals/'+first.deal_id+'/shipping?order='+first.id,loads=directLoads(mode)
     if(![first.deal_id,first.id,first.spec_revision].every(value=>id.test(value))||
-      first.plans.length||first.quantity!==100||first.unit!=='個'||page.url()!==app+path)throw Error()
+      first.plans.length||first.quantity!==100||first.unit!=='個'||first.production!==true||page.url()!==app+path)throw Error()
     const order=page.getByRole('navigation',{name:'発注を選択'}).locator('a[aria-current="page"]')
     const panel=page.getByRole('region',{name:'製造ロット・出荷・検収',exact:true})
     const button=(name:string)=>panel.getByRole('button',{name,exact:true})
@@ -29,18 +34,21 @@ export async function approveCartons(page:Page,first:StaffOrder,release:(n:numbe
     const field=(name:string)=>form.locator('[name="'+name+'"]')
     const refs:string[]=[]
     const evidence='Synthetic verified custody record'
-    for(let index=0;index<3;index++){
-      const count=index+1,left=100-index*20,input=release(20,left)
+    let assigned=0
+    for(const [index,quantity] of loads.entries()){
+      const count=index+1,left=100-assigned,cartons=quantity/20,input=release(quantity,left)
       stage='第'+count+'便の数量と現在版'
       if(![input.lot_id,input.food_id,input.submission_id,input.label_id].every(value=>id.test(value))||
-        input.expected_revision!==0||input.expected_remaining!==left||input.cartons!==1||input.quantity!==20||
+        input.expected_revision!==0||input.expected_remaining!==left||input.cartons!==cartons||input.quantity!==quantity||
         input.method!=='sea'||!input.shipping_ref.startsWith('SYN-')||!id.test(input.shipping_ref.slice(4))||
         refs.includes(input.shipping_ref))throw Error()
-      const scope={id:first.id,deal_id:first.deal_id,deal_status:'in_production',spec_revision:first.spec_revision,
+      const scope={id:first.id,deal_id:first.deal_id,deal_status:'in_production',production:true,spec_revision:first.spec_revision,
         submission_id:input.submission_id,qc_current:true,ship_ready:true,qc_version:1,quantity:100,unit:'個',approved:100,
         valid_labels:[input.label_id],food:{id:input.food_id,revision:1,approved:true}}
       const before=await current()
-      expect(before).toMatchObject({...scope,reserved:index*20,lots:[{id:input.lot_id,quantity:100,remaining:left}]})
+      expect(before).toMatchObject({...scope,reserved:assigned,lots:[{id:input.lot_id,quantity:100,remaining:left}]})
+      const code=before.lots[0].code
+      if(!code.startsWith('SYNTH-')||!id.test(code.slice(6)))throw Error()
       expect(before.plans.map(p=>p.shipping_ref)).toEqual(refs)
       await expect(page).toHaveURL(app+path)
       await expect(order).toHaveAttribute('href',path)
@@ -51,6 +59,7 @@ export async function approveCartons(page:Page,first:StaffOrder,release:(n:numbe
       await expect(panel).toContainText('検品 第1版・食品確認 第1版。倉庫分を除いた出荷可能数 '+left+'個。')
       stage='第'+count+'便のロットと配送先'
       await field('lot_id').selectOption(input.lot_id)
+      await expect(field('lot_id').locator('option:checked')).toHaveText(code+'・残り '+left+'個')
       await expect(field('quantity')).toHaveAttribute('max',String(left))
       await field('method').selectOption(input.method)
       for(const name of ['quantity','shipping_ref','cartons','instruction_ref','pickup_on','china_address',
@@ -72,15 +81,16 @@ export async function approveCartons(page:Page,first:StaffOrder,release:(n:numbe
       stage='第'+count+'便の承認と割当残'
       await button('この便の出荷を承認').click()
       await expect(button('配送・検収 '+count+'便')).toBeVisible({timeout:20000})
-      await expect(panel).toContainText('発注 100個 ／ 検品承認 100個 ／ 配送・倉庫への割当 '+count*20+'個')
+      assigned+=quantity
+      await expect(panel).toContainText('発注 100個 ／ 検品承認 100個 ／ 配送・倉庫への割当 '+assigned+'個')
       const after=await current()
-      expect(after).toMatchObject({...scope,reserved:count*20,lots:[{id:input.lot_id,quantity:100,remaining:left-20}]})
+      expect(after).toMatchObject({...scope,reserved:assigned,lots:[{id:input.lot_id,code,quantity:100,remaining:left-quantity}]})
       refs.push(input.shipping_ref)
       expect(after.plans.map(p=>p.shipping_ref)).toEqual(refs)
       expect(after.plans.slice(0,index)).toEqual(before.plans)
       stage='第'+count+'便の便番号・担当・期限'
       const plan=after.plans[index]
-      expect(plan).toMatchObject({quantity:20,cartons:1,method:'sea',revision:1,accepted:0,dispatch_ready:true,
+      expect(plan).toMatchObject({quantity,cartons,lot_code:code,method:'sea',revision:1,accepted:0,dispatch_ready:true,
         lot_id:input.lot_id,label_id:input.label_id,pickup_on:input.pickup_on,china_address:input.china_address,
         destination_address:input.destination_address,recipient:input.recipient,phone:input.phone,
         instruction_ref:input.instruction_ref,evidence,reports:[]})
