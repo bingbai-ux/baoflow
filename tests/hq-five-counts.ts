@@ -15,8 +15,13 @@ export async function observeDesk(page:Page){
     if(kind==='actions'||kind==='edits')count[kind]++
   })
   await page.addInitScript(()=>{
-    if(location.origin!=='http://127.0.0.1:3200'||location.pathname.endsWith('/login'))return
-    const emit=(window as unknown as {__baoMeasure:(kind:keyof Counts)=>Promise<void>}).__baoMeasure
+    if(location.origin!=='http://127.0.0.1:3200')return
+    // Sign-in and the assigned queue can share a document (router.push).
+    // Ignore login interactions at event time, not at document creation.
+    function emit(kind:keyof Counts){
+      if(location.pathname.endsWith('/login'))return
+      return (window as unknown as {__baoMeasure:(kind:keyof Counts)=>Promise<void>}).__baoMeasure(kind)
+    }
     document.addEventListener('click',event=>{
       if(event.isTrusted&&event.target instanceof Element&&event.target.closest(
         'button,a[href],summary,input[type="checkbox"],input[type="radio"],[role="button"]'))void emit('actions')
